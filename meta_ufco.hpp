@@ -113,7 +113,7 @@ constexpr u32 reply_for(u32 instr, u64 st) noexcept {
       p |= static_cast<u32>(word::stage_v(st)) << sh;
       sh += 8;
     }
-    return meta_isa32::encode(meta_isa32::f_ack, p);
+    return meta_isa32::make_qack(p);
   }
   // ACK: mirror the requested gates, reason ok, timer slots running.
   const u8 mirror = (fam == meta_isa32::f_gates ||

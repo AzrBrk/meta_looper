@@ -201,7 +201,8 @@ struct forward_walker<S, true> {
   }
 };
 
-template <class Cond, class Rec, class Gen>
+template <meta_loop64::window_fn_t Cond, meta_objects::meta_object_t Rec,
+          meta_objects::meta_object_t Gen>
 struct looper {
   using init = meta_loop64::state<
       lw::make(meta_core64::gates::defaults, 0, 0, 0, 0), 0, Rec, Gen, Cond>;

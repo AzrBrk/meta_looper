@@ -3,7 +3,7 @@
 // ============================================================================
 // meta_core64: the 64-bit control plane, single-register edition.
 //
-// Two words, no u128, no composite values:
+// Two words, no class-type 128-bit value, no composite values:
 //   looper word : GATES(8) WINDOW(8) T0C(8) T1C(8) POS(32)
 //   user word   : MAIL(16) USER(48)
 //
@@ -312,13 +312,47 @@ constexpr u8 reason_of(u64 looper, u16 mail) noexcept {
   return select8(isa::d_arm_v(d) & full, isa::reason_timer, isa::d_reason_v(d));
 }
 
+// ===== value-plane protocol: window Fn =====
+// The second callback protocol of this library. A window Fn is NOT a meta
+// function (it has no `apply`), so it is checked by its own concept instead of
+// `meta_function_t`; see AGENTS.md rule 9.
+//
+//   template <u8 Window, u64 L, u64 U, class Obj>
+//   static constexpr u64 value;
+//
+// Obj stays unconstrained here on purpose: this layer only forwards it to the
+// Fn, it never inspects it. The loop layer (meta_loop64) binds real meta
+// objects and constrains them there.
+namespace details {
+// Structural stand-in used only to instantiate a Fn's signature check. It
+// models the shape every window Fn must accept: a meta object with a payload.
+struct window_probe_payload {};
+struct window_probe_function {
+  template <class...>
+  using apply = window_probe_payload;
+};
+struct window_probe_object {
+  template <class...>
+  using meta_set = window_probe_object;
+  template <class...>
+  using apply = window_probe_object;
+  using function = window_probe_function;
+  using type = window_probe_payload;
+};
+}  // namespace details
+
+template <class Fn>
+concept window_fn_t = requires {
+  Fn::template value<u8{0}, u64{0}, u64{0}, details::window_probe_object>;
+};
+
 // ===== communicate: bounded handshake, one u64 out =====
 // UFun holds the user's reaction:
 //   template<u8 Window, u64 LooperWord, u64 Uword, class Obj>
 //   static constexpr u64 value;
 // It sees the ACK inside Uword during the exchange. The function returns the
 // user's final request word; the caller applies it once with `apply`.
-template <u64 L, u64 U, class Obj, class UFun, std::size_t Fuel = 2,
+template <u64 L, u64 U, class Obj, window_fn_t UFun, std::size_t Fuel = 2,
           u32 PrevKey = 0xFFFF'FFFF>
 consteval u64 communicate() {
   constexpr u16 mail = uw::mail_v(U);

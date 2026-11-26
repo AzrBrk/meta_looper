@@ -20,6 +20,8 @@
 
 #include <cstdint>
 
+#include "meta_objects.hpp"
+
 namespace meta_chunk64 {
 
 using u64 = std::uint64_t;
@@ -35,12 +37,12 @@ concept chunked_able_c = requires { typename T::template chunk<u64{0}>; };
 constexpr u64 next_segment(u64 states) noexcept { return states + 1; }
 
 namespace details {
-template <class Obj, u64 States, bool Chunked>
+template <meta_objects::meta_object_t Obj, u64 States, bool Chunked>
 struct chunk_object_impl {
   using type = Obj;   // payload has no chunk: leave the object alone
 };
 
-template <class Obj, u64 States>
+template <meta_objects::meta_object_t Obj, u64 States>
 struct chunk_object_impl<Obj, States, true> {
   using type = typename Obj::template meta_set<
       typename Obj::type::template chunk<States>>;
@@ -50,7 +52,7 @@ struct chunk_object_impl<Obj, States, true> {
 // Chunk one boundary: returns the object with its payload replaced by
 // `Payload::chunk<States>`, or the object unchanged when the payload is not
 // chunked_able.
-template <class Obj, u64 States>
+template <meta_objects::meta_object_t Obj, u64 States>
 using chunk_object = typename details::chunk_object_impl<
     Obj, States, chunked_able_c<typename Obj::type>>::type;
 

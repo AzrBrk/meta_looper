@@ -22,12 +22,14 @@ namespace meta_loop64 {
 using meta_core64::u8;
 using meta_core64::u16;
 using meta_core64::u64;
+using meta_core64::window_fn_t;
 namespace lw = meta_core64::lw;
 namespace gates = meta_core64::gates;
 namespace isa = meta_core64::isa;
 namespace uw = meta_core64::uw;
 
-template <u64 Lv, u64 Uv, class Rec, class Gen, class Fn>
+template <u64 Lv, u64 Uv, meta_objects::meta_object_t Rec,
+          meta_objects::meta_object_t Gen, window_fn_t Fn>
 struct state {
   static constexpr u64 L = Lv;
   static constexpr u64 U = Uv;
@@ -36,26 +38,44 @@ struct state {
   using fn  = Fn;
 };
 
+// Value-plane condition carrier: a seed user word plus a window Fn. It is
+// deliberately NOT a meta object (no `apply` / `meta_set`), so the type-plane
+// protocol can never mistake it for one; see AGENTS.md rule 9.
+template <u64 Seed, window_fn_t Fn>
+struct window_condition {
+  static constexpr u64 seed = Seed;
+  using function = Fn;
+};
+
+template <class T>
+concept window_condition_t =
+    requires {
+      T::seed;
+      typename T::function;
+    } && window_fn_t<typename T::function>;
+
 // Lazy "advance only when asked", so a false gate never instantiates the
 // not-taken branch. G_INITIALIZE (the init gate) takes precedence over the
 // ordinary advance/receive gates: it re-initializes the object instead of
 // advancing or receiving (design: meta_states_looper.md "初始化／重置指令").
-template <bool Init, bool Advance, class Gen>
+template <bool Init, bool Advance, meta_objects::meta_object_t Gen>
 struct gen_action { using type = Gen; };
-template <bool Advance, class Gen>
+template <bool Advance, meta_objects::meta_object_t Gen>
 struct gen_action<true, Advance, Gen> {
   using type = meta_objects::meta_object_initialize<Gen>;
 };
-template <class Gen>
+template <meta_objects::meta_object_t Gen>
 struct gen_action<false, true, Gen> { using type = meta_invoke<Gen>; };
 
-template <bool Init, bool Receive, class Rec, class Gen>
+template <bool Init, bool Receive, meta_objects::meta_object_t Rec,
+          meta_objects::meta_object_t Gen>
 struct rec_action { using type = Rec; };
-template <bool Receive, class Rec, class Gen>
+template <bool Receive, meta_objects::meta_object_t Rec,
+          meta_objects::meta_object_t Gen>
 struct rec_action<true, Receive, Rec, Gen> {
   using type = meta_objects::meta_object_initialize<Rec>;
 };
-template <class Rec, class Gen>
+template <meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
 struct rec_action<false, true, Rec, Gen> {
   using type = meta_objects::meta_object_invoke<Rec, Gen>;
 };

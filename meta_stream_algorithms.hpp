@@ -13,14 +13,14 @@ template<class Receiver>
 concept payload_receiver_t = initialized_meta_object_t<Receiver> &&
                              !meta_states_object_t<Receiver>;
 
-template<class Fn>
+template<meta_function_t Fn>
 struct transform_fn {
   template<class State, class Input>
   using apply = meta_invoke<Fn, Input>;
 };
 
 // filter: the receiver keeps its control as a single u64 word (0 = dropped,
-// 1 = kept) instead of the old u128. When the predicate fails the receiver is
+// 1 = kept) instead of the old 128-bit carrier. When the predicate fails the receiver is
 // not updated; filter_condition_fn then clears PIPE_EMIT in post_rec so the
 // swallowed value never reaches downstream.
 template<class Receiver, u64 Control>
@@ -29,7 +29,7 @@ struct filter_state {
   static constexpr u64 control = Control;
 };
 
-template<class Pred>
+template<meta_function_t Pred>
 struct filter_receive_fn {
   template<class State, class Input>
   using apply = typename decltype([] {
@@ -53,7 +53,7 @@ struct filter_ret {
 // left to the default: this node's own observe only matters if it is the output
 // node, and the emit bit is what actually filters a middle node.
 struct filter_condition_fn {
-  template<u8 Window, u64 L, u64 U, class Obj>
+  template<u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     u64 w = meta_stream64::ops::yield(U);
     if constexpr (Window == post_rec_exec) {
@@ -70,7 +70,7 @@ struct filter_condition_fn {
 
 struct take_tag {};
 
-// take: control is a single u64 = remaining receives (the old u128 .low/.high
+// take: control is a single u64 = remaining receives (the old 128-bit .low/.high
 // consumed/remaining pair collapses to one word).
 template<class Receiver, u64 Control>
 struct take_state {
@@ -97,7 +97,7 @@ struct take_ret {
 };
 
 struct take_condition_fn {
-  template<u8 Window, u64 L, u64 U, class Obj>
+  template<u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     if constexpr (Window == pre_rec_exec) {
       static_assert(requires {

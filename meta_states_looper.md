@@ -65,7 +65,7 @@ namespace meta_states
 
 ### 常用别名
 
-- `meta_states::u8 / u16 / u64 / u128`
+- `meta_states::u8 / u16 / u64`
 - `meta_states::flags_operator`
 - `meta_states::meta_empty_o`
 - `meta_states::meta_object`
@@ -83,13 +83,19 @@ namespace meta_states
 
 ## 3. 最重要的概念：flags
 
-`meta_states` 使用结构化类型 `meta_objects::u128` 作为 flags，含 `low`、`high`
-两个 `uint64_t` 成员，可作为非类型模板参数；它不是编译器原生 `__int128`。
-控制布局保持在低 64 位，高 64 位（bits 64..127）供用户存放状态；
-例外是 `stream_states_co`，它把最高字节 bits 120..127 收作自己的保留区
-（见第 9 节的流条件说明）。
+两字模型里没有 128 位载体：looper 控制字与用户字各是一个原生 `u64`。
 
-### 3.1 控制位（低 64 位中的最高 8 位，即 bits 56..63）
+```
+looper word (u64): GATES(8) WINDOW(2) TARGET0(3) TARGET1(3) T0C(8) T1C(8) POS(32)
+user word   (u64): MAIL(16) USER(48)
+```
+
+`meta_states_object` 的 flags 是单个 `u64`（或 `segment_bank`）。用户状态放在
+user word 的 USER 区；`stream_states_co` 在入口一次性算好 8 bit 状态块放在
+bits 32..39，用户 Fn 只能打自己的标记（例如 `print` 用 bits 40/41/42）。
+类类型 128 位载体及其头文件已从仓库移除。
+
+### 3.1 控制位（looper word 的 GATES 字节，bits 0..7）
 
 这些位是 looper 识别的控制位：
 
@@ -235,10 +241,9 @@ int main() {}
 
 ### 5.3 阶段分派怎么发生
 
-`state_fn<Executor>` 从 `Flags` 的 user 字段高半字节读取窗口号，调用
-`meta_invoke<Executor, std::integral_constant<u8, Stage>, Flags, Object>`。
-返回结果必须有 `::value`；返回完整 flags 时应使用 `auto` 或 `u128`，
-不能缩窄成 `u64`，否则会丢失高 64 位用户状态。
+`state_fn<Executor>` 调用 `meta_invoke<Executor, std::integral_constant<u8, Stage>, ...>`。
+返回结果必须有 `::value`；两字模型下条件 Fn 返回的是 user word（`u64`），
+用户状态写进 USER 区，不要把控制字和用户字混在一个返回值里。
 
 ---
 
@@ -256,10 +261,9 @@ using cond = meta_states::make_condition<my_exec>;
 using cond = meta_states::make_condition<my_exec, some_flags>;
 ```
 
-第二个参数的类型是 `u128`；`u64` 常量（包括默认的 `condition_seed`）可以隐式转换。
-例如 `meta_states::u128{meta_states::condition_seed, 7}` 将低半部设为种子，
-高半部设为用户状态 7。组合完整 flags 时不要先缩窄成 `u64`，
-清位优先用 `opDeact<Mask>`；直接取反掩码时先扩为 `u128`，避免误清高半部。
+第二个参数的类型是 `u64`（或 `segment_bank`）；默认 `condition_seed` 也是 `u64`。
+用户状态直接放在 USER 区（例如 `u64{7} << 32`），不要试图把控制字和用户字
+拼成一个 128 位值。
 
 ---
 
@@ -562,12 +566,13 @@ looper_controlled_bit<Target>
 
 ## 13. 可运行的有限流示例
 
-> 本节剩余部分是旧 u128 引擎的描述。两字模型下 `stream_states_co` 的停流规则见下面
-> 「两字模型：流停止规则」；其余沿用本节的用户 Fn 协议与示例精神。
+> 本节剩余部分是旧 128 位引擎的描述（该引擎已随两字模型迁移移除）。两字模型下
+> `stream_states_co` 的停流规则见下面「两字模型：流停止规则」；其余沿用本节的
+> 用户 Fn 协议与示例精神。
 
 ### 两字模型：流停止规则
 
-`stream_states_co`（= `meta_stream64::stream_cond64`）的停流只靠下面三条规则，全部是
+`stream_states_co`（其窗口 Fn 是 `meta_stream64::stream_cond64`）的停流只靠下面三条规则，全部是
 **用户条件（condition）该做的**，引擎（`meta_loop64`）不硬编码任何一条。流不一定有
 `eol`（`meta_repeat_istream` 等无限流就没有），所以 `eol` 之外不能假设“流总会结束”。
 
@@ -589,31 +594,32 @@ looper_controlled_bit<Target>
 
 ### 入口形状：Condition 是 MSO，种子由它自己携带
 
-`meta_states_looper` 的公共入口与 u128 时代一致，仍然是四个参数、`Condition` 受
-`meta_states_object_t` 约束：
+`meta_states_looper` 的公共入口与两字模型一致，仍然是四个参数、`Condition` 受
+`meta_loop64::window_condition_t` 约束：
 
 ```cpp
-template<meta_states_object_t Condition, meta_object_t Receiver,
+template<meta_loop64::window_condition_t Condition, meta_object_t Receiver,
          meta_object_t Generator = meta_empty_o,
          class DriverPolicy = default_driver_policy<meta_states_looper_budget>>
 struct meta_states_looper;
 ```
 
-**不存在单独的 `u64 seed` 参数**。初始 user word 就是 `Condition::flags::value`，
-用户窗口 Fn 就是 `Condition::function`。`meta_states_object<Flags, Fn>` 本身就是
-「Fn + 初始 flags」的合体，把这两半拆成两个参数会把对象拆开（AGENTS.md 硬性规则 5）。
+**不存在单独的 `u64 seed` 参数**。初始 user word 就是 `Condition::seed`，
+用户窗口 Fn 就是 `Condition::function`。`meta_loop64::window_condition<Seed, Fn>` 本身就是
+「Fn + 初始 seed」的合体，把这两半拆成两个参数等于把载体拆开。
 
-因此所有 condition 都是 MSO：
+条件载体**不是元对象**（AGENTS.md 硬性规则 9）：它只有 `seed` 和 `function`，
+没有 `apply` / `meta_set`，所以类型面协议不可能把它误当成 MSO。MSO 的 `Fn` 必须满足
+`meta_function_t`；值面 Fn（`value` 协议）只能放进 `window_condition`。
 
 | 名称 | 形态 |
 |---|---|
-| `meta_ios::stream_states_co<Fn, Seed = u64{0}>` | `meta_states_object<Seed, stream_cond64<Fn>>` |
+| `meta_ios::stream_states_co<Fn, Seed = u64{0}>` | `meta_loop64::window_condition<Seed, stream_cond64<Fn>>` |
 | `meta_ios::stream_run<Fn, Rec, Gen>` | 入口算好 `stream_seed_word<Gen, Rec>()`，用带该 seed 的 `stream_states_co` 启动 |
-| `meta_ios::node_con<Fn, Advance>` 等 | `meta_states_object<u64{0}, node_con_t<Fn, ...>>` |
-| `meta_states::exactly_at_co<I>` | `meta_states_object<u64{0}, stream_cond64<exactly_at<I>>>` |
+| `meta_ios::node_con<Fn, Advance>` 等 | `meta_loop64::window_condition<u64{0}, node_con_t<Fn, ...>>` |
+| `meta_states::exactly_at_co<I>` | `meta_loop64::window_condition<u64{0}, stream_cond64<exactly_at<I>>>` |
 
-注意 `meta_states_object` 的 flags 必须显式写成 `u64{0}`；写裸 `0` 会被 normalize 成
-`u128{0,0}`，`Condition::flags::value` 就不再是 u64。`stream_run` 是唯一知道
+注意 `window_condition` 的种子（`Condition::seed`）始终是 `u64`。`stream_run` 是唯一知道
 Generator/Receiver 类型的入口，所以只有它把完整 8 bit 块烘进 seed；`stream_states_co<>`
 的默认 seed 为 0，此时 `pre_gen` 仍会按对象类型动态补 `no_generator`。
 
@@ -659,9 +665,8 @@ static_assert((result::states::get<meta_states::u8, meta_states::user_shift>
 `state_fn` 与用户 Fn 不需要转发执行标记。
 融合窗口路径与 `user_flags_control_o` 共用位运算控制函数，不额外实例化 control MSO。
 
-基础 bank 适配保留旧 `user_flags_control_o`，并在同一内部命名空间提供
-`bank_user_flags_control_o<N>`（`N >= 2`）。显式调用该 bank MSO 时，第 0 段提供
-控制窗口号；用户 Condition 仍是 `u128`。结算结果导入 bank 第 0、1 段，其他段保持不变。
+基础 bank 适配未接入当前两字引擎：控制字始终是 `u64`，bank 只作为独立的宽状态载体。
+`bank_user_flags_control_o` 与固定双段桥接实验已随 128 位载体一起退役。
 `enter_window<Stage, Condition, BankControl>` 支持此路径：调用保留 MSO 观察者协议，
 随后显式投影前两段，通过 `meta_transfer_object` 写回旧 Condition。
 这只是固定双段互操作，不提供 high 请求位、动态段映射或跨窗口持久 bank 状态。
@@ -678,7 +683,7 @@ static_assert((result::states::get<meta_states::u8, meta_states::user_shift>
 ### TODO: bank 通讯与域映射（2026-11-04）
 
 - [ ] 将 banker 元对象状态真正穿过四个窗口、循环迭代和结束路径，保存完整 bank；
-  不再从条件 high 重建 bank，默认旧 `u128` 路径保持兼容。
+  不再从条件 high 重建 bank；bank 只作为独立宽状态载体。
 - [ ] 在 `bank_user_flags_control_o` 的 function 中实现装载、提交与固定额外段映射；
   bank 只保留存储原语，不承担通讯或授权协议。
 - [ ] 让真实 `run<stream_states_co<条件>, meta_aligned_iterator<>,
@@ -696,15 +701,14 @@ static_assert((result::states::get<meta_states::u8, meta_states::user_shift>
 - [ ] 继续定位无类型列表时的调度实例化成本；只有出现可验证改善，再恢复 deep_smoke。
   空 `type_list` 替换目前没有收益，不作为恢复依据。
 
-bank 与旧 `u128` 控制结算共用 `user_flags_control::settle_low`，只对原生 `u64` 更新 position、
-timer、失败标志和阶段镜像；high 与其他段不参加运算。旧算法保存在
-`bench/legacy_control_reference.hpp` 中作差分与性能对照，不属于公开接口。
+bank 只作为独立的宽状态载体；控制结算只对原生 `u64` 更新 position、timer、失败标志和
+阶段镜像。`bench/legacy_control_reference.hpp` 已随 128 位载体一起删除。
 `examples/test_smoke.cpp` 默认执行 256 轮整数源与 `meta_iterator`，可通过
 `BENCH_ROUNDS` 调整规模。`BENCH_KIND=1/2/3` 分别测试 `exp_list` 输出、无成员
 `type_list` 输出和 `meta_aligned_iterator`，不使用 `meta_istream`。
 
 本次测量与说明保存在 `bench/results/segment-bank-2026-11-04/`。256 轮、各 3 次的
-同版本控制算法对照中，共享内核的 `u128` 中位耗时相对旧控制表达式降低约
+同版本控制算法对照中，共享内核的中位耗时相对旧控制表达式降低约
 GCC 3.1%、Clang 3.5%，峰值内存变化很小；bank 差值更小且不稳定，不能据此宣称
 数量级提升。旧参考只冻结控制表达式，仍共用现有计时器原语和外层 looper。
 512 轮默认 iterator 的最终峰值约为 GCC 1233 MiB、Clang 689 MiB。
@@ -759,30 +763,27 @@ int main() {
 
 ## 14. 进阶：手工拼 flags
 
-如果你已经理解布局，也可以直接操作 `flags_operator`：
+如果你已经理解布局，也可以直接操作 `flags_operator`（载体是单个 `u64`）：
 
 ```cpp
 #include "meta_states.hpp"
 
 using namespace meta_states;
 
-using f0 = flags_operator<u128{condition_seed, 7}>;
-using tagged = f0::field_or<u8, user_shift, 3>;
-using cleared_stage = tagged::field_and<u8, user_shift, 0x0F>;
-using f1 = cleared_stage::field_or<u8, user_shift, pre_rec_exec>;
-using f2 = f1::opSet<G_FINISH>;
+using f0 = flags_operator<u64{0x1234}>;      // one native u64 carrier
+using tagged = f0::field_or<u8, 8, 3>;
+using cleared = tagged::field_and<u8, 8, 0x0F>;
+using f1 = cleared::field_or<u8, 8, 2>;
 
-static_assert(f2::get<u8, user_shift> == (pre_rec_exec | 3));
-static_assert(f2::get<u64, 64> == 7);
-static_assert(f2::test<G_FINISH>);
-static_assert(f2::get<u16, position_shift> == 0);
+static_assert(f1::get<u8, 8> == 6);
+static_assert(f1::get<u16, 0> == 0x1234);
 
 int main() {}
 ```
 
-通常阶段由 looper 维护，不需要手工推进。上例仅演示如何保留低半字节后
-替换阶段镜像，并且保留高 64 位。`set<u64, 0, G_FINISH>` 会覆盖整个低 64 位，
-不是“仅置 FINISH 位”；应使用 `opSet<G_FINISH>`。
+通常阶段由 looper 维护，不需要手工推进。上例仅演示字段写入与清除；
+`set<u64, 0, G_FINISH>` 会覆盖整个低 64 位，不是"仅置 FINISH 位"；
+要只置位用 `opSet<G_FINISH>`。
 
 常见操作有：
 

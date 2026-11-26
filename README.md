@@ -22,8 +22,7 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 | `meta_function_series.hpp` | `function_series`：多段 binder（连续 aligned_range 缓冲 + `meta_pipe` 偏移表）+ 返回值 aligned_range 缓冲；`link_f` / `series_bind` / `series_cat` / `_continue` / `drive` / `for_each` / `for_each_forward` / `run_loop`；`series[I]` 运行期子链视图 |
 | `winapi_series.hpp` | 可组合 WinAPI series：module / register / create / show / message loop，`window_series` / `window_loop_series` |
 | `winapi_ui.hpp` | 组件化 UI：默认绑定组件、标准控件、`place` / `with_child` / `run`；参见 [组件用法](winapi_ui.md) |
-| `meta_objects.hpp` | 元对象协议：`meta_object` / `meta_states_object` / `meta_ret_object` / `meta_empty_o` / `flags_operator` |
-| `meta_uint128.hpp` | 通用 128 位结构化整数：位运算、移位、模加减；不包含 looper 布局 |
+| `meta_objects.hpp` | 元对象协议：`meta_object` / `meta_states_object` / `meta_ret_object` / `meta_empty_o` / `flags_operator`（u64 或 `segment_bank` 载体） |
 | `meta_invoke_protocols.hpp` | `meta_invoke` / `invoke_if` 等调用协议 |
 | `meta_utilities.hpp` | `exp_list`、`exp_select` / `exp_select_from`、`take`、`exp_size`、`length_*`、`value_is` 等基础件 |
 | `meta_debug_type_name.hpp` | 调试用可读类型名：`type_name<T>()`（constexpr）、`META_TYPE_NAME` / `META_SHOW_TYPE` 宏、`demangle`（还原 `typeid().name()`） |
@@ -118,7 +117,7 @@ driver 使用独立的 MSO flags，普通条件函数不能写入它。显式传
   不自动初始化或解包；读取对方状态须显式使用 `Object::flags`。
   普通非 MSO 接收器仍依协议投影 payload/ret/flags，`meta_produce_t<MSO>`
   仍返回 flags。pipe main 使用 `meta_invoke` 接收完整输出对象，与观察者语义一致。
-  自定义窗口 control 的第二参数也改为完整 condition，应读取 `Condition::flags`。
+  自定义窗口 control 的第二参数也改为完整 condition 载体，应读取 `Condition::seed`。
 - 自定义 control / DriverPolicy 是显式扩展边界；保留其调用协议，不把数据 MSO
   的布局误当成条件或 driver 布局。字段保护范围见上表。
 
@@ -127,7 +126,7 @@ driver 使用独立的 MSO flags，普通条件函数不能写入它。显式传
 
 ### 值级控制快路径
 
-内部控制优先在 `u128`（必要时直接使用其 `low` / `high`）上计算：
+内部控制优先在两个原生 u64 字上计算（looper word 与 user word）：
 计时器压制和递减、position 回绕、窗口推进、driver 预算与计数器更新、
 stream 决定归一化、pipe main 记账均不再通过连续的 `flags_operator` 类型变换。
 窗口把用户调用后的核心字段恢复和轮尾结算合并计算，最后才经
@@ -237,7 +236,7 @@ using loop = meta_states::run<meta_ios::stream_states_co<>,
 |---|---|
 | `transform<Fn>` | 每次接收输出 `meta_invoke<Fn, Input>`，Fn 是一元元函数 |
 | `filter<Pred, Receiver=meta_iterator>` + `filter_con<Advance=false>` | 只对实际收到的输入调用一元 Pred；不通过时不更新内部 Receiver，也不发射，源仍推进 |
-| `take<N, Receiver=meta_iterator>` + `take_con<Advance=false>` | 最多实际接收 N 次；计数属于 receiver 的独立 u128，不使用轮数或调度器 position |
+| `take<N, Receiver=meta_iterator>` + `take_con<Advance=false>` | 最多实际接收 N 次；计数属于 receiver 的独立 u64，不使用轮数或调度器 position |
 | `fold<Initial, Fn>` | 以 `meta_invoke<Fn, State, Input>` 累积；每次接收仍输出当前累计结果 |
 | `collect<List=exp_list<>>` | 保留到达顺序及 List 模板，将每个产物作为一个元素收集（不自动展开列表） |
 
@@ -309,7 +308,6 @@ Clang 18.1.3、默认模板深度、上述 syntax-only 选项，每项交替三�
 上层负载持续观察，不与旧 API 的此表混算。
 
 回归验证：Clang 18 的 21 项非压力 smoke、GCC 14 的 20 项均通过；
-GCC 14 的 `flags128_smoke` 保留既有解析问题，未计入通过数。
 两种编译器均通过独立头文件/包含顺序检查，以及上述四组、空源
 `(0,1,1,0)` 和 64 节点 `(1,64,1,1)` 共六组参数矩阵。
 本次未运行 `deep_smoke`。
@@ -1349,32 +1347,30 @@ series 的额外开销主要是每段的存活位检查、返回值写入缓冲�
 （WinAPI 例子里 `CreateWindowExA` 的真实开销远大于它）。
 吞吐对比只用于同机同编译选项的相对判断，不外推到别的机器。
 
-## 128-Bit Flags
+## Flags Carriers
 
-`flags_operator<Value>` 和 `meta_states_object<Value, Fn>` 的 `Value` 使用
-`meta_objects::u128`。这是由 `low` / `high` 两个公开 `uint64_t` 成员组成的
-C++20 structural type，不依赖 `__int128`，也不包含控制字段定义。
-`u128{low, high}` 构造完整值，单个整数参数仍然表示低 64 位。
+`flags_operator<Value>` and `meta_states_object<Value, Fn>` accept two carriers:
 
-looper 的原有布局保留在 bits 0..63，bits 64..127 留给用户状态
-（用 `stream_states_co` 时 bits 120..127 是流控制的保留区，见 "Stream Conditions"）：
+- `u64`: one native word; every bit operation is a native integer op. The looper and
+  every stream carry **two explicit u64 words** (looper word + user word) instead of a
+  single 128-bit value.
+- `segment_bank<N>`: N independent u64 segments for wide state; there is deliberately
+  no implicit conversion between the bank and the u64 carrier.
+
+The former class-type 128-bit carrier has been removed from the
+repository together with its header. Code that used to spell a two-word
+literal now passes the two u64 words separately (or uses a `segment_bank` when the
+state really needs more than 64 bits).
 
 ```cpp
-using seeded = flags_operator<condition_seed>::set<u64, 64, 42>;
-using next = seeded::inc<u64, 64>;
-static_assert(next::get<u64, 64> == 43);
+using seeded = flags_operator<condition_seed>::set<u64, 8, 42>;
+using next = seeded::inc<u64, 8>;
+static_assert(next::get<u64, 8> == 43);
 static_assert(next::get<u64, 0> == condition_seed);
 ```
 
-字段允许跨越 64 位边界，完整字段可使用 `set<u128, 0, u128{low, high}>`。
-位操作的掩码也支持完整 128 位，如 `opSet<(u128{1} << 127)>`。
-`inc` / `dec` 截断在字段内部，`add_at` / `sub_at` 允许跨字段进借位；
-完整加减按模 2^128 计算。移位量达到 128 时结果为零。
-
-迁移时，返回完整 flags 的 `value` 应声明为 `auto` 或 `u128`，不能继续声明为
-`u64`。读取低 64 位用 `get<u64, 0>` 或显式 `static_cast<u64>(value)`。
-清除低位掩码优先使用 `opDeact<Mask>`；直接对 `u64` 掩码取反再与完整值相与
-只会保留低 64 位。现有低位门位常量和定时器目标编码不变。
+`inc` / `dec` truncate inside the field; `add_at` / `sub_at` let carries and borrows
+leak into adjacent fields. Shifts past 64 are rejected at the field definition.
 
 ## 类型列表原语（`meta_utilities.hpp`）
 
@@ -1450,7 +1446,6 @@ g++ -std=c++23 -O2 -I. -o abi_switch examples/abi_switch_smoke.cpp \
     assemble/abi_switch_win64.s assemble/abi_switch_probe_win64.s && ./abi_switch
 g++ -std=c++23 -O2 -I. -o execution_context examples/execution_context_smoke.cpp && ./execution_context
 g++ -std=c++23 -O2 -I. -o type_name examples/type_name_smoke.cpp && ./type_name
-g++ -std=c++23 -Wall -Wextra -pedantic-errors -I. -fsyntax-only examples/uint128_smoke.cpp examples/flags128_smoke.cpp examples/looper128_smoke.cpp
 
 # 尺寸 / 吞吐对照
 g++ -std=c++23 -O2 -falign-functions=64 -falign-loops=32 -I. \

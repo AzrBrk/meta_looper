@@ -62,6 +62,51 @@
      “一次摊开整包”时，让接收器（ostream）把每轮产物收成 `exp_list`，再对那份列表做一次
      variadic 展开（例：`meta_ios::meta_pipe<istream>::all_to<receiver>::run<ostream>`）。
 
+9. **模板参数优先用 concept 约束，不要写裸 `class` / `typename`；元对象协议里的 `Fn`
+   必须是 `meta_function_t`；接收元对象的模板参数必须是 `meta_object_t` 或其子集
+   concept。** 约束写在声明处（`template <meta_function_t Fn, class...
+   Args>`、`template <meta_object_t OBJ>`），让重载与偏特化在约束阶段就把不合法候选排除掉，
+   而不是进到类体/函数体再 `static_assert` 炸硬错误，也不要靠注释约定。
+   - 元对象（`meta_objects.hpp`）收到的 `Fn` / initializer / 回调一律要求 `meta_function_t`
+     （即类类型且提供可绑定的 `template apply`，见 `meta_invoke_protocols.hpp`）；需要初始化
+     的还要满足 `object_initializer` / `ret_object_initializer`（`has_initializer` +
+     `is_meta_function_v`，后者就是 `meta_function_t` 的变量模板形式），流控制对象另按
+     `meta_states_object_t` / `pure_meta_object_t`。元对象自身也满足 `meta_function_t`，
+     所以 `Fn` 位直接传整个元对象是允许的（但仍须 `meta_invoke` 整个对象，见规则 5）。
+   - **模板参数就是用来接元对象时，必须用 `meta_object_t` 或它的子集 concept 约束**：
+     `pure_meta_object_t`（无 flags / ret / timer 的纯对象）、`meta_ret_object_t`（带 `ret`）、
+     `meta_timer_object_t`（带 `timer`）、`meta_states_object_t`（带 `flags`，即 MSO）。
+     按实际能力选**最窄**的那个：只接受 MSO 就直接写 `meta_states_object_t`，别再写
+     `meta_object_t` + 体内判断；只接受纯对象写 `pure_meta_object_t`。这样不合规的对象在
+     约束阶段就被排除，而不是进到 `meta_invoke` / `meta_object_invoke` 里变成歧义或硬错误。
+     注意 `pure_meta_object_t` 是“排除 flags / ret / timer 之后的补集”，不是“任意元对象”的
+     宽松写法；要接受任意元对象时写 `meta_object_t`。偏特化里的对象参数同样适用
+     （如 `template <pure_meta_object_t From_T, meta_object_t To_T>`）。
+   - **值面（value plane）用 `window_fn_t`，绝不能用 `meta_function_t`**：值面 Fn 是
+     `template <u8 Window, u64 L, u64 U, class Obj> static constexpr u64 value`
+     （`meta_core64::window_fn_t`，见 `meta_core64.hpp`）。64 位引擎的 `communicate` /
+     `stream_cond64` / 各 stream 条件走的是这条协议，**它们不是元对象**：值面条件一律用
+     `meta_loop64::window_condition<Seed, Fn>`（满足 `window_condition_t`，只有 `seed` +
+     `function`，没有 `apply` / `meta_set`），**禁止**再用 `meta_states_object` 承载值面 Fn。
+     MSO 的 `Fn` 已被约束为 `meta_function_t`；值面 Fn 现在连 `meta_states_object<Flags, Fn>`
+     都构造不出来（别名替换阶段软失败），所以“半 MSO”不会再出现。`meta_states_looper` /
+     `meta_states::run` 只接受 `window_condition_t`，接线用 `meta_ios::stream_states_co` /
+     `meta_ios::node_con` 这类现成别名。
+   - 以下位置**无法**用 concept 表达，必须在声明处写注释说明，不得当成漏约束：
+     `meta_core64::communicate` 的 `Obj` 在本层只透传给 Fn、从不检查（core64 不依赖
+     `meta_objects`），真实对象由 `meta_loop64` / `meta_states_looper` 绑定时约束；
+     允许 `void` 占位的参数（如 `meta_ufco` 的 `Obj = void`）不约束，占位不是元对象；
+     `meta_stream` 里 `Con = void` / `Branch = void` 这类由内部 `select_if_t` 兜底的占位参数
+     同理。
+   - **不符合 `meta_function_t` 的实参一律不允许进入元对象协议**：函数指针、非类类型、带
+     重载/有歧义 `apply` 的类型都会让 `meta_object_invoke` / `invoke_object_if` /
+     `meta_invoke` / `initialize` 走到错误分支或产生协议歧义。模板模板参数要先包成
+     `meta_quote::unary` / `binary` / `bind_binary`（或自写一个带 `apply` 的元函数）再传。
+   - 新增 binder / series / looper 回调、`detail` 工具时，同样先加 concept 卡参数，再在体内
+     直接使用；能复用 `meta_function_t`、`meta_object_t`、`meta_states_object_t`、
+     `pure_meta_object_t`、`meta_ret_object_t`、`meta_timer_object_t`、`flags_operator_type`、
+     `no_arguments`、`this_ref` 等现成 concept 就不要自造 `is_xxx_v` + `static_assert` 组合。
+
 ## 先找框架原语，再写新代码
 
 这个仓库的底层是一套完整的元编程库。新增 binder / series / 流式组合之前，先确认现有原语

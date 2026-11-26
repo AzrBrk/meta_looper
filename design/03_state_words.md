@@ -2,7 +2,7 @@
 
 ## 目的
 
-确定重构后的状态表示：两个 64 位字，全部运算为原生 u64，u128 从 looper 路径退役。
+确定重构后的状态表示：两个 64 位字，全部运算为原生 u64；类类型 128 位载体已从仓库整体删除。
 
 ## 结论
 
@@ -39,10 +39,10 @@
 用户明确要求：`POS` 占位放 looper word，位置信息从 looper word 读；`index_of` 作为 wrapper
 改从 looper word 读取，调用点语义不变。u16 → u32 同时消除了溢出。
 
-### u128 的退役范围
+### 128 位类类型载体的退役范围
 
-- looper 路径（`meta_states_looper` / `stream_states_co` / `meta_pack_stream`）不再引用 u128；
-- `flags_operator<u128>` 保留（pipe 尚未重构），但 looper 不依赖；
+- looper 路径（`meta_states_looper` / `stream_states_co` / `meta_pack_stream`）不再引用该类载体；
+- 该类载体及其头文件已从仓库整体删除，pipe 也已完成两字迁移；
 - `flags_operator<u64>` 不提供 `.high`，避免掩盖 128 位误用。
 
 ## 待定

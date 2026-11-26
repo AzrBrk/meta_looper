@@ -41,7 +41,7 @@ decltype(auto) import_callable(Binder&& binder) {
 template <std::size_t Index>
 struct argument_condition {
   template <meta_core64::u8 Window, meta_core64::u64 L, meta_core64::u64 U,
-            class Obj>
+            meta_objects::meta_object_t Obj>
   static constexpr meta_core64::u64 value = [] {
     meta_core64::u64 w = meta_stream64::ops::yield(U);
     if constexpr (Window == meta_states::pre_rec_exec) {

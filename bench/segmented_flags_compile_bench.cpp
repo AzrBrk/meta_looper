@@ -24,16 +24,18 @@
 #define BENCH_VERIFY 0
 #endif
 
+// Kinds: 0 = one u64 word, 2 = segment bank (direct), 3 = segment bank (window).
+// The former 128-bit carrier kinds are retired with the class-type carrier itself.
+static_assert(BENCH_KIND == 0 || BENCH_KIND == 2 || BENCH_KIND == 3,
+              "BENCH_KIND must be 0 (u64), 2 (bank direct) or 3 (bank window)");
+
 namespace segmented_compile_bench {
 using word_type = std::uint64_t;
-using meta_objects::meta_op_bits::u128;
 using segmented_flags_prototype::segment_bank;
 using segmented_flags_prototype::segment_window;
 
 #if BENCH_KIND == 0
 using storage = word_type;
-#elif BENCH_KIND == 1 || BENCH_KIND == 4
-using storage = u128;
 #else
 using storage = segment_bank<BENCH_SEGMENTS>;
 #endif
@@ -45,8 +47,6 @@ constexpr word_type seed(std::size_t index) {
 constexpr storage initial() {
 #if BENCH_KIND == 0
   return seed(0);
-#elif BENCH_KIND == 1 || BENCH_KIND == 4
-  return {seed(0), seed(1)};
 #else
   storage result{};
   for (std::size_t index = 0; index < BENCH_SEGMENTS; ++index)
@@ -60,15 +60,6 @@ constexpr word_type mix(word_type value, std::size_t iteration) {
   value |= value >> (iteration % 37 + 3);
   value &= ~(word_type{iteration} << (iteration % 50));
   return value ^ (word_type{iteration} * 2654435761ull);
-}
-
-constexpr word_type wide_mix(word_type value, std::size_t iteration) {
-  u128 wide{value};
-  wide = wide ^ (wide << (iteration % 61 + 1));
-  wide = wide & u128{~word_type{0}};
-  wide = wide | (wide >> (iteration % 37 + 3));
-  wide = wide & ~(u128{iteration} << (iteration % 50));
-  return static_cast<word_type>(wide ^ u128{word_type{iteration} * 2654435761ull});
 }
 
 constexpr bool upper_selected([[maybe_unused]] std::size_t operation) {
@@ -90,10 +81,9 @@ constexpr storage advance(storage state, std::size_t round) {
     [[maybe_unused]] const auto iteration = round * operations + operation;
 #if BENCH_KIND == 0
     word_type& current = state;
-#elif BENCH_KIND == 1 || BENCH_KIND == 4
-    word_type& current = upper_selected(operation) ? state.high : state.low;
 #elif BENCH_KIND == 2
-    word_type& current = state.segments[upper_selected(operation) ? BENCH_SEGMENTS - 1 : 0];
+    word_type& current =
+        state.segments[upper_selected(operation) ? BENCH_SEGMENTS - 1 : 0];
 #else
 #if BENCH_SWITCH == 1
     window.select<0>();
@@ -104,9 +94,7 @@ constexpr storage advance(storage state, std::size_t round) {
     word_type& current = window.value;
 #endif
 #if BENCH_WORK == 0
-  current = seed(0) ^ word_type{round + 1};
-#elif BENCH_KIND == 1
-    current = wide_mix(current, iteration);
+    current = seed(0) ^ word_type{round + 1};
 #else
     current = mix(current, iteration);
 #endif
@@ -138,13 +126,12 @@ constexpr storage reference() {
     for (std::size_t operation = 0; operation < operations; ++operation) {
 #if BENCH_KIND == 0
       word_type& current = state;
-#elif BENCH_KIND == 1 || BENCH_KIND == 4
-      word_type& current = upper_selected(operation) ? state.high : state.low;
 #else
-      word_type& current = state.segments[upper_selected(operation) ? BENCH_SEGMENTS - 1 : 0];
+      word_type& current =
+          state.segments[upper_selected(operation) ? BENCH_SEGMENTS - 1 : 0];
 #endif
 #if BENCH_WORK == 0
-  current = seed(0) ^ word_type{round + 1};
+      current = seed(0) ^ word_type{round + 1};
 #else
       current = mix(current, round * operations + operation);
 #endif
@@ -158,8 +145,6 @@ static_assert(result::value == reference());
 constexpr word_type digest() {
 #if BENCH_KIND == 0
   return result::value;
-#elif BENCH_KIND == 1 || BENCH_KIND == 4
-  return result::value.low ^ result::value.high;
 #else
   word_type value = 0;
   for (auto segment : result::value.segments) value ^= segment;

@@ -171,7 +171,13 @@ struct reject {
   template<class>
   using apply = std::false_type;
 };
-struct invalid_receiver_fn;
+// A meta object that is still not a payload receiver: `meta_states_object`
+// requires a meta function, and the receiver concepts reject the resulting MSO
+// (it is an MSO, not a payload).
+struct invalid_receiver_fn {
+  template <class...>
+  using apply = std::false_type;
+};
 using rejecting_filter = filter<reject, meta_object<char, invalid_receiver_fn>>;
 using no_matches = meta_pipe<index_sequence_istream<7>>
     ::all_to<rejecting_filter, con<filter_con<true>>>

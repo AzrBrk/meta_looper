@@ -55,9 +55,13 @@ using meta_quote::bind_binary;
 using meta_quote::binary;
 using meta_quote::unary;
 
+
+template<std::size_t I>
+using stream_timer = meta_objects::to_timer<meta_objects::meta_empty_o, I>;
 // The payload declares "I am done": the looper and conditions use it to detect
 // the end of a stream instead of guessing the payload shape (list length,
 // counter, ...).
+
 template <bool End, class EndType = end_of_list>
 struct end_of_stream {
   static constexpr bool end = End;

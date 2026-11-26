@@ -24,8 +24,7 @@
 | `meta_objects.hpp` | +164 −0 | 新增 `flags_operator<u64>` 载体、`meta_states_object_impl<u64>`、`normalize_flags` 保留 u64、`is_flags_operator` u64 特化；u64 不提供 `.high` |
 | `meta_states_looper.hpp` | 改动较大 | driver 状态压成 u64（`remaining` u8 + `phase` u8）；新增 `for_each_void` / `for_each_forward_void` |
 | `examples/driver_flags_smoke.cpp` | 重写 | 按新 driver 布局重写，`static_assert` 已通过 |
-| `examples/flags128_smoke.cpp` | 1 处 | `flags_operator<0>` → `flags_operator<u128{0}>` |
-| `meta_states.hpp` | 1 处 | 同上 |
+| `meta_states.hpp` | 1 处 | `flags_operator<0>` → `flags_operator<u64{0}>` |
 | `meta_core64.hpp` | 新增（319 行） | chunk 内部的控制面：两字布局、打包 `decode`（一个 u64）、`apply`/`communicate` 单字进出；无任何结构体值 |
 | `test/core64_test.cpp` | 新增 | 正向断言 + 6 个负例（非法指令 / 不收敛）；只 include `meta_core64.hpp` |
 | `meta_stream64.hpp` | 新增 | `stream_cond64<Fn>`（流规则）+ `ops::` 指令构造便利函数；Fn 直接返回 user word（方案 A） |
@@ -37,7 +36,7 @@
 
 **尚未做**：
 
-- 9 处 `flags_operator<condition_seed>` / `flags_operator<counted::value.low>` 等未迁移到 `u128{...}`，u64 载体落地后这些示例**预期编译失败**；
+- 类类型 128 位载体已从仓库整体删除；`flags_operator<condition_seed>` / `flags_operator<counted::value.low>` 等一律落在 `u64` 载体上；
 - `stream_states_co` 未按 v2 重写；
 - looper `step / chunk / driver` 未切到“双字 + `communicate`”；
 - `meta_states_looper.md` §19 仍描述旧的 128 位 driver 布局；

@@ -11,7 +11,8 @@
 // meta_states: the public face of the two-word looper (meta_states_looper).
 //
 // One round is four monitor windows around the generator and receiver calls.
-// A condition is a plain Fn:
+// A condition is a value-plane Fn (`meta_core64::window_fn_t`) wrapped in the
+// `meta_loop64::window_condition<Seed, Fn>` carrier:
 //
 //   template <u8 Window, u64 L, u64 U, class Obj>
 //   static constexpr u64 value;
@@ -27,7 +28,9 @@
 //     template <u64 L, u64 U, class Obj>
 //     static constexpr u64 value = ...;          // return a user word
 //   };
-//   using cond = make_condition<states_executor<my_exec>>;
+//   using cond = make_condition<states_executor<my_exec>>;   // a value Fn
+//   using entry = stream_states_co<cond>;                   // the carrier
+//   using result = run<entry, receiver, generator>::type;
 // ============================================================================
 
 namespace meta_states {
@@ -65,7 +68,7 @@ using meta_states_looper_details::post_rec_exec;  // 3
 // Pass-through window: want the default gates, leave USER alone.
 template <u8 Window>
 struct ret_origin {
-  template <u64 L, u64 U, class Obj>
+  template <u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = meta_stream64::ops::yield(U);
 };
 
@@ -73,9 +76,9 @@ struct ret_origin {
 using meta_objects::states_executor;
 
 // Wrap an executor (a window dispatcher) into a condition Fn.
-template <class Executor>
+template <meta_core64::window_fn_t Executor>
 struct make_condition {
-  template <u8 Window, u64 L, u64 U, class Obj>
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = Executor::template value<Window, L, U, Obj>;
 };
 
@@ -90,11 +93,15 @@ using meta_states_control::skip;
 using meta_states_control::yield;
 using meta_states_control::stop;
 
-template <class Condition, class Receiver, class Generator = meta_empty_o>
+template <meta_loop64::window_condition_t Condition,
+          meta_objects::meta_object_t Receiver,
+          meta_objects::meta_object_t Generator = meta_empty_o>
 using looper = meta_states_looper_details::meta_states_looper<
     Condition, Receiver, Generator>;
 
-template <class Condition, class Receiver, class Generator = meta_empty_o,
+template <meta_loop64::window_condition_t Condition,
+          meta_objects::meta_object_t Receiver,
+          meta_objects::meta_object_t Generator = meta_empty_o,
           class... Args>
 using run = meta_states_looper_details::meta_states_for<
     Condition, Receiver, Generator, Args...>;
@@ -189,12 +196,11 @@ constexpr u64 set_suppression_timer(u64 word, u8 count) noexcept {
 
 // ===== 7) Observe-exactly / args_at =====
 
-// Observe exactly one round (POS == I) and stop right after. The condition is a
-// meta states object (its `flags` is the seed, here zero; `function` is the Fn).
+// Observe exactly one round (POS == I) and stop right after. The condition is
+// the value-plane carrier (seed zero + the stream Fn); see AGENTS.md rule 9.
 template <u64 I>
-using exactly_at_co =
-    meta_objects::meta_states_object<u64{0}, meta_stream64::stream_cond64<
-                                               meta_stream64::exactly_at<I>>>;
+using exactly_at_co = meta_loop64::window_condition<
+    u64{0}, meta_stream64::stream_cond64<meta_stream64::exactly_at<I>>>;
 
 // args_at<I>(args...) -> the I-th argument, preserving value category. The
 // index_sequence_istream drives exactly sizeof...(Tys) rounds; exactly_at_co<I>
@@ -209,5 +215,48 @@ constexpr decltype(auto) args_at(Tys&&... args) {
           },
           std::forward<Tys>(args)...);
 }
+
+// ============================================================================
+// ignore_rounds<First, Last, Mask>
+//
+// 在【闭区间】[First, Last] 的每一轮里，把 Mask 指定的门位从条件返回的字里清掉；
+// 区间外原样放行（等价于回到默认门位）。
+//
+//   - 只有 POS 比较 + mask8 + 与或，没有 `?:` / `if constexpr` 分支；
+//   - Mask 是编译期常量，不产生任何新的模板实例化；
+//   - Mask 可取任意门位组合（gen / rec / obs / init / consume / fwd ...），
+//     不再有"最多两位"的限制。
+//
+// 语义提醒（门位在哪里被读）：
+//   gen / init / cont      -> pre_gen（窗口 0）
+//   rec / init / obs / consume -> pre_rec（窗口 2）
+//   obs 只影响"观察回调"，窗口 2 的 rec 照常把值收进接收器；
+//   cont 被清掉会当场结束本轮并停机。
+// ============================================================================
+template <meta_core64::u32 First, meta_core64::u32 Last,
+          meta_core64::u8 Mask = meta_core64::gates::rec>
+struct ignore_rounds {
+  static_assert(First <= Last, "ignore_rounds: First must not exceed Last");
+  static_assert(Mask != 0, "ignore_rounds: Mask must select at least one gate");
+
+  template <meta_core64::u8 Window, meta_core64::u64 L, meta_core64::u64 U,
+            meta_objects::meta_object_t Obj>
+  static constexpr meta_core64::u64 value = [] {
+    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+    // 闭区间判定 -> 0xFF / 0x00，再与 Mask 相与，得到本轮的 drop 掩码。
+    const bool inside = (pos >= First) & (pos <= Last);
+    const meta_core64::u8 drop =
+        static_cast<meta_core64::u8>(Mask & meta_core64::mask8(inside));
+    return meta_stream64::ops::set_gates(meta_stream64::ops::yield(U),
+                                         meta_core64::u8{0}, drop);
+  }();
+};
+
+// 旧拼写的半开区间语义：[I, I + count)，count 必须 >= 1。
+template <std::size_t I, meta_core64::u8 count,
+          meta_core64::u8 Mask = meta_core64::gates::rec>
+using ignore_for = ignore_rounds<static_cast<meta_core64::u32>(I),
+                                 static_cast<meta_core64::u32>(I) + count - 1,
+                                 Mask>;
 
 }  // namespace meta_states

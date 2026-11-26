@@ -19,7 +19,7 @@
 
 判据（代码可查）：
 
-- `stream_states_co<Fn>` 是 `meta_states_object`，即**一个 condition**；流结束、首轮延迟、
+- `stream_states_co<Fn>` 是值面条件载体（`meta_loop64::window_condition`），即**一个 condition**；流结束、首轮延迟、
   `no_generator`、receiver 初始化失败，全部由它改写门位实现；引擎不认识“流”。
 - 引擎默认 generator 是 `meta_empty_o`：没有源、没有方向、没有结束也能跑轮次。
 - `for` 是 `unchanged` condition，`print` 是需要卡住生成器的策略，两者同一引擎。

@@ -30,8 +30,8 @@
 //   - Total size: meta_pipe runs meta_aligned_iterator<> to the end and reads the last
 //     seek_to's advance_t; max alignment is a plain fold (max_alignof_v).
 //   - type_mask: a direct pack fold over const_convertible, packed into two u64 halves
-//     (low = bits 0..63, high = 64..127). The old 128-bit u128 MSO bitmap is retired (D1);
-//     the two-word shape keeps the 128-type limit with no u128 arithmetic.
+//     (low = bits 0..63, high = 64..127). The old class-type 128-bit MSO bitmap is retired (D1);
+//     the two-word shape keeps the 128-type limit with no class-type arithmetic.
 // ============================================================================
 
 #include <array>
@@ -51,6 +51,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "meta_core64.hpp"
 #include "meta_ios.hpp"
 #include "meta_stream.hpp"
 #include "meta_stream_control.hpp"
@@ -125,10 +126,10 @@ consteval std::size_t field_size() {
 // ============================================================================
 //
 // Bit i is 1 iff Ty[i] is usable as T (identical, or equal after adding const).
-// The bitmap used to be a 128-bit u128 accumulated through an MSO looper; u128
-// is retired (D1), so it is now two plain u64 words built directly over the
+// The bitmap used to be a class-type 128-bit value accumulated through an MSO looper;
+// that carrier is retired (D1), so it is now two plain u64 words built directly over the
 // pack. low holds bits 0..63, high bits 64..127, which keeps the 128-type limit
-// without any u128 arithmetic.
+// without any class-type arithmetic.
 
 namespace mask_details {
 
@@ -143,7 +144,7 @@ inline constexpr bool const_convertible =
     (std::is_const_v<std::remove_reference_t<T>> ||
      !std::is_const_v<std::remove_reference_t<U>>);
 
-// The 128-bit match bitmap as two u64 halves (u128 retired; D1).
+// The 128-bit match bitmap as two u64 halves (class-type carrier retired; D1).
 struct type_mask {
   std::uint64_t low = 0;
   std::uint64_t high = 0;
@@ -668,24 +669,25 @@ struct aligned_layout {
   }
 };
 
-// Slot coordinate table: seek_to already carries the absolute offset and the type, so destruction
-// lets it do the work instead of re-running the type stream to find which type a cell holds.
-template <class SeekList, class IndexSeq>
-struct slot_table;
-
-template <class... Seek, std::size_t... I>
-struct slot_table<exp_list<Seek...>, std::index_sequence<I...>> {
-  static void destroy_at(std::size_t index, std::byte* base_ptr) {
-// The matched cell is destroyed; the fold boolean result is unused and discarded explicitly.
-// [[maybe_unused]] cannot express this (it does not apply to statements), and Clang
-// -Wunused-value wants the result cast to void.
-    (void)((index == I ? (Seek{}.destroy(base_ptr), true) : false) || ...);
-  }
-};
-
 // Every entry in the coordinate table remembers its cell type (seek_to<absolute offset, T>::type).
 template <class Seek>
 using seek_type = typename Seek::type;
+
+// One destroy thunk per coordinate: seek_to already carries offset and type, so
+// the thunk only fills in the base pointer. exp_list::for_each maps every seek to
+// its thunk and to<> packs them, giving the run-time index an O(1) indirect call
+// instead of a compare chain (the same shape as operation_tables below).
+template <class Seek>
+struct seek_destroyer {
+  static void destroy(std::byte* base_ptr) { Seek{}.destroy(base_ptr); }
+};
+
+template <class... Destroyer>
+struct destroy_table {
+  using fn = void (*)(std::byte*);
+  inline static constexpr std::array<fn, sizeof...(Destroyer)> value{
+      &Destroyer::destroy...};
+};
 
 }  // namespace layout_detail
 
@@ -775,8 +777,11 @@ class type_safe_aligned_reverse_iterator {
   using reversed_types =
       typename seek_list::template for_each<layout_detail::seek_type>;
   using proxy_type = typename reversed_types::template to<aligned_iterator_storage>;
-  using slot_table =
-      layout_detail::slot_table<seek_list, std::index_sequence_for<Ty...>>;
+// Reverse slot j -> its destroy thunk (built from the already reversed table).
+  using destroyer_list =
+      typename seek_list::template for_each<layout_detail::seek_destroyer>;
+  using destroy_table =
+      typename destroyer_list::template to<layout_detail::destroy_table>;
 
   std::byte* base_ptr_{nullptr};
 // Reverse index: 0 = the last cell of the layout, sizeof...(Ty) = rend.
@@ -807,7 +812,9 @@ class type_safe_aligned_reverse_iterator {
     return storage_;
   }
 
-// Destroys the object on the current slot: the coordinate object carries offset and type.
+// Destroys the object on the current slot: one indirect call through the reverse
+// slot's destroy thunk, so the run-time reverse index costs a table load, not a
+// walk over the slots.
   void destroy() {
     using storage_type = proxy_type;
     if (reverse_index_ >= sizeof...(Ty)) {
@@ -816,7 +823,7 @@ class type_safe_aligned_reverse_iterator {
     if (base_ptr_ == nullptr) {
       throw typename storage_type::exception(storage_type::error::null_pointer);
     }
-    slot_table::destroy_at(reverse_index_, base_ptr_);
+    destroy_table::value[reverse_index_](base_ptr_);
   }
 
   type_safe_aligned_reverse_iterator& operator++() {
@@ -992,6 +999,22 @@ auto& get(type_safe_aligned_range<Alignment, Ty...> const& range) noexcept {
 // ============================================================================
 // 6) Construct every element (on exception, clean up the constructed prefix in reverse)
 // ============================================================================
+// The first Count slots are constructed and have to go in reverse: walk the
+// reversed seek table (the same walk destroy_range uses) and destroy only the
+// rounds that belong to those slots. Count is a compile-time constant, so this
+// is a compile-time-expanded loop, not a run-time one.
+template <std::size_t Count, std::size_t Alignment, class... Ty>
+void destroy_constructed(std::byte* data) {
+  using source =
+      meta_iostream::meta_istream<reverse_aligned_offset_stream<Alignment, Ty...>>;
+  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
+                   source>::for_each([data](auto ptr_stream) {
+    if constexpr (ptr_stream.index() >= sizeof...(Ty) - Count) {
+      ptr_stream.object().destroy(data);
+    }
+  });
+}
+
 template <std::size_t Alignment, class... Ty, class... Args>
 void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
                 Args&&... args) {
@@ -1000,26 +1023,16 @@ void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
   auto* data = range.data();
 // Reference slots are normalized to std::reference_wrapper:
 // std::ref(x) / std::cref(x) must be passed here; passing x itself fails to construct.
-// node_con<unchanged, true> keeps stream_cond64's eol stop but undoes its window-2
-// init-failure rule, because meta_aligned_iterator initializes by receiving the
-// first type (it is not pre-initialized like the looper's receivers).
-  meta_states::run<meta_ios::node_con<meta_stream64::unchanged, true>,
+  meta_states::run<meta_ios::stream_states_co<>,
                    meta_aligned_iterator<Alignment>,
                    meta_istream_list<stored_type_t<Ty>...>>::for_each_forward(
       [&range, data]<class Stream, class Arg>(Stream ptr_stream, Arg&& value) {
         try {
           ptr_stream.object().emplace(data, std::forward<Arg>(value));
         } catch (...) {
-// ptr_stream.index() is this round (0-based) slot index; the first index elements are already
-// constructed, so destroy them in reverse and skip the current and later (unconstructed) slots.
-          constexpr auto index = ptr_stream.index();
-          auto destroy_iter = range.rbegin();
-          for (std::size_t i = 0; i < sizeof...(Ty) - index; ++i) {
-            ++destroy_iter;
-          }
-          for (; destroy_iter != range.rend(); ++destroy_iter) {
-            destroy_iter.destroy();
-          }
+// ptr_stream.index() is this round (0-based) slot index: the first index elements are
+// constructed, so destroy exactly those, in reverse.
+          destroy_constructed<ptr_stream.index(), Alignment, Ty...>(data);
           throw;
         }
       },

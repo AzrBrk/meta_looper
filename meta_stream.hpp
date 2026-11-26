@@ -62,14 +62,14 @@ constexpr u64 node_seed_U(bool flush) noexcept {
 // ============================================================================
 // 2) Node condition
 // ============================================================================
-// node_con_t is the raw window Fn; the public aliases wrap it in a meta states
-// object whose `flags` is the seed (zero here: the stream rules latch their own
-// bits) and whose `function` is this Fn. This keeps `meta_states_looper`'s entry
-// taking a meta_states_object_t, the same shape as every other condition.
-template <class Fn, bool Advance, bool Flush>
+// node_con_t is the raw window Fn; the public aliases wrap it in the
+// value-plane condition carrier (seed zero here: the stream rules latch their
+// own bits) plus this Fn. The carrier is not a meta object, so the type-plane
+// protocol never sees a half-usable object (AGENTS.md rule 9).
+template <window_fn_t Fn, bool Advance, bool Flush>
 struct node_con_t {
   static constexpr bool flush = Flush;
-  template <u8 Window, u64 L, u64 U, class Obj>
+  template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     u64 w = meta_stream64::stream_cond64<Fn>::template value<Window, L, U, Obj>;
     if constexpr (!Advance) {
@@ -83,18 +83,18 @@ struct node_con_t {
   }();
 };
 
-template <class Con>
-using node_con_mso = meta_objects::meta_states_object<u64{0}, Con>;
+template <window_fn_t Con>
+using node_con_mso = meta_loop64::window_condition<u64{0}, Con>;
 
 template <bool Advance>
 using default_node_con =
     node_con_mso<node_con_t<meta_stream64::unchanged, Advance, false>>;
-template <class Fn = meta_stream64::unchanged, bool Advance = false>
+template <window_fn_t Fn = meta_stream64::unchanged, bool Advance = false>
 using node_con = node_con_mso<node_con_t<Fn, Advance, false>>;
-template <class Fn = meta_stream64::unchanged, bool Advance = false>
+template <window_fn_t Fn = meta_stream64::unchanged, bool Advance = false>
 using wait_for_end_con = node_con_mso<node_con_t<Fn, Advance, true>>;
 // Node 0: wait-for-end while also advancing the source generator.
-template <class Fn = meta_stream64::unchanged>
+template <window_fn_t Fn = meta_stream64::unchanged>
 using wait_for_end_advance_con = node_con_mso<node_con_t<Fn, true, true>>;
 
 // ============================================================================
@@ -195,9 +195,9 @@ struct branch_rec<pipe_nodes<Head, Rest...>> {
 //   !HasValue: upstream is alive but produced nothing this round (a filter
 //     swallowed) -> skip receiving AND observing while staying alive, so the
 //     swallowed value neither reaches the receiver nor fires a callback.
-template <class Con, bool UpstreamDied, bool HasValue>
+template <meta_loop64::window_condition_t Con, bool UpstreamDied, bool HasValue>
 struct node_step_cond {
-  template <u8 Window, u64 L, u64 U, class Obj>
+  template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     u64 w = Con::function::template value<Window, L, U, Obj>;
     // A swallowed value (filter, or upstream died without a flush) never

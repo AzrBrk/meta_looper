@@ -18,7 +18,7 @@ using namespace meta_iostream;
 // model expresses "stop after N rounds" directly (OBS only matters for for_each,
 // not for the meta_ostream collection below).
 template<std::size_t times>
-struct stream_timer{
+struct local_stream_timer{
     template<meta_core64::u8 Window, meta_core64::u64 L, meta_core64::u64 U,
              class Obj>
     static constexpr meta_core64::u64 value = []{
@@ -36,7 +36,7 @@ struct stream_timer{
 namespace test{
     template<class TL, std::size_t N>
     using make_TL_N_times = typename run<
-        stream_states_co<stream_timer<N>>, 
+        stream_states_co<local_stream_timer<N>>, 
         meta_ostream<>, 
         meta_repeat_istream<TL>>::type::to_t;
     template<template<typename ...> class TL, typename ...Tys>
@@ -53,3 +53,4 @@ namespace test{
 int main(){
 
 }
+

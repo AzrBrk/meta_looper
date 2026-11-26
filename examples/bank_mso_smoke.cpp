@@ -13,11 +13,11 @@ struct identity {
 };
 
 static_assert(std::same_as<meta_states_object<7, identity>,
-                           meta_states_object<u128{7}, identity>>);
+                           meta_states_object<u64{7}, identity>>);
 static_assert(std::same_as<meta_states_object<true, identity>,
-                           meta_states_object<u128{1}, identity>>);
+                           meta_states_object<u64{1}, identity>>);
 static_assert(std::same_as<meta_states_object<-1, identity>,
-                           meta_states_object<u128{~u64{0}}, identity>>);
+                           meta_states_object<u64{~u64{0}}, identity>>);
 
 constexpr auto seed = [] {
   segment_bank<16> state{};

@@ -23,37 +23,44 @@ inline constexpr auto starts = [] {
   return result;
 }();
 
-template <class... F>
-using parameter_list = typename meta_states::run<
+// Concatenate type lists: the source emits one list per round and meta_jostream
+// flattens it, so this needs no index either.
+template <class... List>
+using flatten = typename meta_states::run<
     meta_ios::stream_states_co<>, meta_iostream::meta_jostream<exp_list<>>,
-    meta_iostream::meta_istream_list<typename callable_info<F>::argument_types...>>
-    ::type::to_t;
+    meta_iostream::meta_istream_list<List...>>::type::to_t;
+
+template <class... F>
+using parameter_list = flatten<typename callable_info<F>::argument_types...>;
 
 }
 
-template <class Range, std::size_t Begin, class F, class Parameters,
-          std::size_t StageId = 0>
-class shared_function_binder;
+// One stage: the callable plus the slice of the argument stack it consumes. Its
+// parameter list and slot count are a function of F (callable_info<F>), so
+// neither is a template argument.
+template <class Range, std::size_t Begin, class F, std::size_t StageId = 0>
+class shared_function_binder {
+  using parameters = typename shared_details::callable_info<F>::argument_types;
 
-template <class Range, std::size_t Begin, class F, class... Parameters,
-          std::size_t StageId>
-class shared_function_binder<Range, Begin, F, exp_list<Parameters...>, StageId> {
  public:
   using range_type = Range;
+  // The stage's parameter list, exposed so the series can concatenate the slices.
+  using argument_types = parameters;
   static constexpr std::size_t argument_begin = Begin;
-  static constexpr std::size_t argument_end = Begin + sizeof...(Parameters);
+  static constexpr std::size_t argument_end = Begin + exp_size<parameters>;
 
   explicit shared_function_binder(F callable) : callable_(std::move(callable)) {}
 
   decltype(auto) operator()(Range range) {
-    return invoke(range, std::index_sequence_for<Parameters...>{});
+    return invoke(range, detail::slot_indices<exp_size<parameters>>{});
   }
 
  private:
-  template <std::size_t... Index>
-  decltype(auto) invoke([[maybe_unused]] Range range, std::index_sequence<Index...>) {
-    return std::invoke(callable_, detail::call_argument<Parameters>(
-        range.template get<Begin + Index>())...);
+  template <class... Index>
+  decltype(auto) invoke([[maybe_unused]] Range range, exp_list<Index...>) {
+    return std::invoke(callable_,
+        detail::call_argument<exp_select<Index::value, parameters>>(
+            range.template get<Begin + Index::value>())...);
   }
 
   [[no_unique_address]] F callable_;
@@ -61,54 +68,79 @@ class shared_function_binder<Range, Begin, F, exp_list<Parameters...>, StageId> 
 
 namespace shared_details {
 
-template <class Parameters, class Sequence, class... F>
-class series;
+// Layout of a parameter list derived from the callables: an empty signature
+// keeps the placeholder cell, so slot_list_t decides lazily.
+template <class List>
+using layout_of = detail::aligned_slot_layout<0, detail::slot_list_t<List>>;
 
-template <class... Parameters, std::size_t... Stage, class... F>
-class series<exp_list<Parameters...>, std::index_sequence<Stage...>, F...>
-    : private shared_function_binder<
-          typename detail::aligned_slot_layout<0, ::select_if_t<
-              sizeof...(Parameters) == 0,
-              ::always_fn<exp_list<detail::no_argument_slot>>,
-              ::always_fn<exp_list<detail::slot_type_t<Parameters>...>>>>::range_type,
-          starts<F...>[Stage], F, typename callable_info<F>::argument_types, Stage>... {
-  using slots = ::select_if_t<sizeof...(Parameters) == 0,
-      ::always_fn<exp_list<detail::no_argument_slot>>,
-      ::always_fn<exp_list<detail::slot_type_t<Parameters>...>>>;
+// One stage base. Its begin offset comes from the callable pack and its stage
+// number is "bases collected so far" (this_list::length), so neither an index
+// list nor the parameter list is a template argument anywhere.
+template <class Callables>
+struct stage_base_of;
+
+template <class... F>
+struct stage_base_of<exp_list<F...>> {
+  template <class this_list, class Fn>
+  using apply = shared_function_binder<
+      typename layout_of<parameter_list<F...>>::range_type,
+      starts<F...>[this_list::length], Fn, this_list::length>;
+};
+
+template <class Callables>
+struct stage_bases;
+
+template <class... F>
+struct stage_bases<exp_list<F...>> {
+  using type = typename meta_ios::meta_pipe<meta_iostream::meta_istream_list<F...>>
+      ::template all_to<meta_iostream::meta_transform_ostream<
+          exp_list<>, stage_base_of<exp_list<F...>>>>
+      ::template run<>::type::to_t;
+};
+
+// The stage bases unpacked into real bases. Each base carries its own parameter
+// slice, and concatenating the slices gives the series' full argument list, so
+// only the bases are passed in.
+template <class Bases>
+class series_impl;
+
+template <class... Base>
+class series_impl<exp_list<Base...>> : private Base... {
+  using parameters = flatten<typename Base::argument_types...>;
+  using slots = detail::slot_list_t<parameters>;
   using layout = detail::aligned_slot_layout<0, slots>;
 
  public:
   using range_type = typename layout::range_type;
-  static constexpr std::size_t total_args = sizeof...(Parameters);
-  static constexpr std::size_t stage_count = sizeof...(F);
+  static constexpr std::size_t total_args = exp_size<parameters>;
+  static constexpr std::size_t stage_count = sizeof...(Base);
   static constexpr std::size_t stack_bytes = total_args == 0 ? 0 : layout::bytes;
 
   template <std::size_t Index>
-  using binder_type = shared_function_binder<range_type, starts<F...>[Index],
-      exp_select<Index, exp_list<F...>>,
-      typename callable_info<exp_select<Index, exp_list<F...>>>::argument_types, Index>;
+  using binder_type = exp_select<Index, exp_list<Base...>>;
 
-  explicit series(F... callable)
-      : shared_function_binder<range_type, starts<F...>[Stage], F,
-        typename callable_info<F>::argument_types, Stage>(std::move(callable))... {}
+  template <class... F>
+    requires(sizeof...(F) == sizeof...(Base))
+  explicit series_impl(F&&... callable)
+      : Base(std::forward<F>(callable))... {}
 
-  series(series const&) = delete;
-  series(series&&) = delete;
-  series& operator=(series const&) = delete;
-  series& operator=(series&&) = delete;
+  series_impl(series_impl const&) = delete;
+  series_impl(series_impl&&) = delete;
+  series_impl& operator=(series_impl const&) = delete;
+  series_impl& operator=(series_impl&&) = delete;
 
-  ~series() { destroy(std::make_index_sequence<total_args>{}); }
+  ~series_impl() { destroy(detail::reverse_slot_indices<total_args>{}); }
 
   template <class... Args>
     requires(sizeof...(Args) == total_args)
   void initialize(Args&&... args) {
     if (initialized_) throw exception{error::argument_overflow};
     try {
-      initialize_slots(std::make_index_sequence<total_args>{},
+      initialize_slots(detail::slot_indices<total_args>{},
                        std::forward<Args>(args)...);
       initialized_ = true;
     } catch (...) {
-      destroy(std::make_index_sequence<total_args>{});
+      destroy(detail::reverse_slot_indices<total_args>{});
       throw;
     }
   }
@@ -128,7 +160,7 @@ class series<exp_list<Parameters...>, std::index_sequence<Stage...>, F...>
  private:
   template <std::size_t Index, class Arg>
   void initialize_slot(Arg&& arg) {
-    using parameter = exp_select<Index, exp_list<Parameters...>>;
+    using parameter = exp_select<Index, parameters>;
     using cursor = typename layout::template cursor<Index>;
     using slot = typename cursor::type;
     static_assert(detail::slot_bindable_v<parameter, Arg&&>);
@@ -142,20 +174,24 @@ class series<exp_list<Parameters...>, std::index_sequence<Stage...>, F...>
     ++constructed_;
   }
 
-  template <std::size_t... Index, class... Args>
-  void initialize_slots(std::index_sequence<Index...>, Args&&... args) {
-    (initialize_slot<Index>(std::forward<Args>(args)), ...);
+  template <class... Index, class... Args>
+  void initialize_slots(exp_list<Index...>, Args&&... args) {
+    (initialize_slot<Index::value>(std::forward<Args>(args)), ...);
   }
 
-  template <std::size_t... Index>
-  void destroy(std::index_sequence<Index...>) noexcept {
-    ([&] {
-      constexpr auto reverse = total_args - 1 - Index;
-      if (reverse < constructed_) {
-        using cursor = typename layout::template cursor<reverse>;
-        cursor{}.destroy(storage_.data());
-      }
-    }(), ...);
+  template <std::size_t Index>
+  void destroy_slot(std::size_t constructed) noexcept {
+    if (Index < constructed) {
+      using cursor = typename layout::template cursor<Index>;
+      cursor{}.destroy(storage_.data());
+    }
+  }
+
+// meta_rostream hands the slots back last-first, so constructed_[0, n) is torn
+// down in reverse construction order.
+  template <class... Reverse>
+  void destroy(exp_list<Reverse...>) noexcept {
+    (destroy_slot<Reverse::value>(constructed_), ...);
     constructed_ = 0;
   }
 
@@ -164,15 +200,28 @@ class series<exp_list<Parameters...>, std::index_sequence<Stage...>, F...>
   bool initialized_{};
 };
 
+// The public type carries only the callables: the parameter list and the
+// per-stage bases are derived from them, so nothing deducible is written into
+// the class name.
+template <class... F>
+using stage_bases_of = typename stage_bases<exp_list<F...>>::type;
+
+template <class... F>
+  requires(sizeof...(F) > 0)
+class series : public series_impl<stage_bases_of<F...>> {
+  using base = series_impl<stage_bases_of<F...>>;
+
+ public:
+  explicit series(F... callable) : base(std::move(callable)...) {}
+};
+
 }
 
 template <class... F>
   requires(sizeof...(F) > 0)
 auto link_shared(F&&... callable) {
-  return shared_details::series<
-      shared_details::parameter_list<std::decay_t<F>...>,
-      std::index_sequence_for<F...>, std::decay_t<F>...>(
-          std::forward<F>(callable)...);
+  return shared_details::series<std::decay_t<F>...>(
+      std::forward<F>(callable)...);
 }
 
 }

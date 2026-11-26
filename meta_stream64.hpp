@@ -27,6 +27,7 @@ using meta_core64::mask8;
 using meta_core64::mask64;
 using meta_core64::select8;
 using meta_core64::select64;
+using meta_core64::window_fn_t;
 
 namespace ops {
 
@@ -110,7 +111,7 @@ constexpr u64 yield(u64 word) noexcept {
 
 // The default user Fn: it wants the default gates and leaves USER alone.
 struct unchanged {
-  template <u8 Window, u64 L, u64 U, class Obj>
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = ops::yield(U);
 };
 
@@ -147,7 +148,7 @@ inline constexpr meta_core64::u64 rec_no_arg_bit   = meta_core64::u64{1} << 36;
 // type traits the drop mask used to re-evaluate per window into plain bits:
 // "uninitialized" and "cannot no-arg initialize" are type facts, so they are
 // computed here, once, and never again inside the wrapper.
-template <class Gen, class Rec>
+template <meta_object_t Gen, meta_object_t Rec>
 constexpr meta_core64::u64 stream_seed() {
   constexpr bool gen_has_init = has_initializer<typename Gen::function>;
   constexpr bool gen_can_noarg =
@@ -183,7 +184,7 @@ constexpr u8 drop(u8 g, u8 bits) noexcept { return static_cast<u8>(g & ~bits); }
 // blending happens at the call site. L is the looper word (window 0 reads POS,
 // window 3 reads window 2's latched gates byte); U is the user word (the 8-bit
 // stream state block lives in its USER field).
-template <u8 Window, class Obj>
+template <u8 Window, meta_object_t Obj>
 constexpr u8 drop_mask(meta_core64::u64 L, meta_core64::u64 U) noexcept {
   if constexpr (Window == 0) {
     if constexpr (meta_timer_object_t<Obj>) {
@@ -249,9 +250,9 @@ constexpr u64 override_gates(u64 word, u8 g) noexcept {
 }  // namespace details
 
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
-template <class Fn = unchanged>
+template <window_fn_t Fn = unchanged>
 struct stream_cond64 {
-  template <u8 Window, u64 L, u64 U, class Obj>
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
     using namespace meta_core64;
     u64 word = Fn::template value<Window, L, U, Obj>;
@@ -283,7 +284,7 @@ struct stream_cond64 {
 // after (CONT is cleared at POS == I + 1). This is the args_at building block.
 template <u64 I>
 struct exactly_at {
-  template <u8 W, u64 L, u64 U, class Obj>
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
     u64 w = ops::yield(U);
     if constexpr (W == 2) {

@@ -41,7 +41,7 @@ static_assert((word::gates_v(F_arm2::flags::value) & (u8{1} << 6)) == 0);
 // QUERY: reply packs only what was asked.
 constexpr u64 st = word::with_pos(meta_ufco::seed, 42);
 constexpr u32 rep_pos = meta_ufco::reply_for(make_query(q_pos), st);
-static_assert(is_ack(rep_pos));
+static_assert(is_qack(rep_pos));
 static_assert((payload_of(rep_pos) & 0xFFFF) == 42);
 static_assert(((payload_of(rep_pos) >> 16) & 0xFFFF) == 0);  // nothing else packed
 

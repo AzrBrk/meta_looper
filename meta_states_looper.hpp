@@ -34,8 +34,8 @@ namespace meta_loop {
 namespace meta_states_looper_bits {
 // ============================================================================
 // Two-word control plane (design/03_state_words.md). Looper-owned state is one
-// native u64; u128 is retired from the looper path (D1: class-type u128 bit ops
-// are an order of magnitude slower than native u64).
+// native u64; the class-type 128-bit carrier is retired from the looper path
+// (D1: its bit ops are an order of magnitude slower than native u64).
 //
 //   looper word : GATES(8) WINDOW(8) T0C(8) T1C(8) POS(32)
 //   user word   : MAIL(16) USER(48)
@@ -663,14 +663,15 @@ struct flags_driver {
 // ========================================================================
 // Public entries; the shapes are unchanged.
 // ========================================================================
-template<meta_states_object_t Condition, meta_object_t Receiver,
+template<meta_loop64::window_condition_t Condition, meta_object_t Receiver,
          meta_object_t Generator = meta_empty_o,
          class DriverPolicy = default_driver_policy<meta_states_looper_budget>>
 struct meta_states_looper {
   using main_condition = Condition;
-  // The condition carries its own initial user word in the MSO `flags` (seed)
-  // and its window Fn in `function`; the entry does not take a separate u64.
-  static constexpr u64 seed_user = Condition::flags::value;
+  // The condition carries its own initial user word (`seed`) and its window Fn
+  // (`function`); the entry does not take a separate u64. This is the value
+  // plane: the carrier is deliberately not a meta object (AGENTS.md rule 9).
+  static constexpr u64 seed_user = Condition::seed;
 
   template<class... Args>
   struct apply {
@@ -715,24 +716,25 @@ struct meta_states_looper {
       ::template decide<Decision>;
 };
 
-template <class Condition, class Receiver, class Generator, class... ARG_Tys>
+template <meta_loop64::window_condition_t Condition, meta_object_t Receiver,
+          meta_object_t Generator, class... ARG_Tys>
 using meta_states_looper_t = typename meta_invoke<
     meta_states_looper<Condition, Receiver, Generator>, ARG_Tys...>::type;
 
-template <class Condition, class Receiver, class Generator, class DriverPolicy,
-          class... ARG_Tys>
+template <meta_loop64::window_condition_t Condition, meta_object_t Receiver,
+          meta_object_t Generator, class DriverPolicy, class... ARG_Tys>
 using meta_states_looper_with_policy_t = typename meta_invoke<
     meta_states_looper<Condition, Receiver, Generator, DriverPolicy>,
     ARG_Tys...>::type;
 
-// The meta_for counterpart of meta_looper: the condition is a window Fn and the
-// Generator defaults to meta_empty_o (the "no generator" spelling).
-template <class Con, meta_object_t To, meta_object_t From = meta_empty_o,
-          class... Args>
+// The meta_for counterpart of meta_looper: the condition is a window Fn carrier
+// and the Generator defaults to meta_empty_o (the "no generator" spelling).
+template <meta_loop64::window_condition_t Con, meta_object_t To,
+          meta_object_t From = meta_empty_o, class... Args>
 using meta_states_for = meta_invoke<meta_states_looper<Con, To, From>, Args...>;
 
-template <class Con, meta_object_t To, meta_object_t From,
-          class DriverPolicy, class... Args>
+template <meta_loop64::window_condition_t Con, meta_object_t To,
+          meta_object_t From, class DriverPolicy, class... Args>
 using meta_states_for_with_policy =
     meta_invoke<meta_states_looper<Con, To, From, DriverPolicy>, Args...>;
 }  // namespace meta_states_looper_details

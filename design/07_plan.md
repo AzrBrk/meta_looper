@@ -13,7 +13,7 @@
 | 2 | `test/communicate_test.cpp`：`Fuel=1` 收敛、`Fuel=2` 修正一次、`Fuel=0` 触发 `static_assert`（负例 `#ifdef` 隔开） | 同上 |
 | 3 | **基本完成**：`meta_looper64` 数据驱动跑到结束、产物 `::type`、`for_each` 与 `for_each_forward` 均返回最后观察值并支持 stop/skip/yield；跳过由 `OBS` 门位控制，`test/looper64_test.cpp` 覆盖全部 | 待做：payload 边界驱动的 chunk/resume（不用轮次预算） |
 | 4 | **已完成（窗口级）**：`meta_stream64.hpp` 的 `stream_cond64<Fn>` + `ops::` 便利函数；首轮延迟用 `POS == 0` 表达，不再需要 delay 位 | `test/stream64_test.cpp`：延迟/空源/timer 结束/eol/初始化失败/指令保留与改写/USER 隔离 |
-| 5 | 清账：looper 路径 `grep u128` 为零；`meta_states_looper.md` 同步；迁移 9 处调用点 | 文档与代码一致 |
+| 5 | 清账：全仓 128 位类载体为零；`meta_states_looper.md` 同步；迁移 9 处调用点 | 文档与代码一致 |
 
 ### 测试清单（新建，不碰现有 examples）
 

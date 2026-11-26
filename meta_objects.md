@@ -25,7 +25,7 @@
 | `meta_object<OBJ, F>` | `::type` | `apply<A...>` → `meta_object<meta_invoke<F, OBJ, A...>, F>` |
 | `meta_ret_object<OBJ, F, Ret>` | `::type` + `::ret` | 更新状态用 `F`，对外产出 `::ret = Ret<OBJ>`（状态与结果分离） |
 | `meta_timer_object<N, ...>` | `::type` + `::timer` | 带计数/中断判定的对象；`::timer` 为 false（计数归零 / `break_f` 命中）后不能再 `apply`，`stream_states_co` 用它判流结束 |
-| `meta_states_object<Flags, Fn>`（MSO） | `::flags` | 以 `u128` 或 `segment_bank<N>` 为状态；`Fn::apply<flags, objects...>::value` 给出新 flags。**观察者** |
+| `meta_states_object<Flags, Fn>`（MSO） | `::flags` | 以 `u64` 或 `segment_bank<N>` 为状态；`Fn::apply<flags, objects...>::value` 给出新 flags。**观察者**。`Fn` 必须满足 `meta_function_t`；值面（`value` 协议）条件不要用 MSO，用 `meta_loop64::window_condition` |
 | `meta_empty_o` 等 | — | 占位对象 |
 
 统一接口（`meta_object_t` 概念）：`meta_set<T>`（换载荷）、`apply<...>`、`function`。
@@ -34,18 +34,18 @@
 
 ### 2.1 MSO 的双载体
 
-`meta_states_object` 入口接受 `auto Flags`。整数种子继续规范化为旧 `u128`，
-因此 `meta_states_object<7, Fn>` 与 `meta_states_object<u128{7}, Fn>` 是同一类型。
-`u128` 与旧 `flags_operator` 的算法保持原有实现。
+`meta_states_object` 入口接受 `auto Flags`。整数种子统一规范化为单个 `u64`，
+因此 `meta_states_object<7, Fn>` 与 `meta_states_object<u64{7}, Fn>` 是同一类型。
+`flags_operator<u64>` 的位运算全部是原生整数操作。
+
+类类型 128 位载体及其头文件已从仓库移除；
+需要宽状态时使用 `segment_bank`，或由调用方显式携带两个 `u64` 字。
 
 新载体为 `meta_objects::segment_bank<N, std::uint64_t>`，`N > 0`；只存独立的
-64 位段，不提供全宽整数运算或隐式 `u128` 转换。bank MSO 使用
+64 位段，不提供全宽整数运算或隐式跨载体转换。bank MSO 使用
 `bank_flags_operator<State>`，其 `value` 是完整 bank，并符合 `flags_operator_type`。
-bank 的 `apply` 和 `meta_set` 只接受同载体、同容量结果；旧 MSO 不隐式切换成 bank。
-当前 looper 的条件、driver 和控制布局仍使用 `u128`，尚未接入 bank 映射。
-基础互操作提供 `bank.import_u128(value)` 和 `bank.export_u128()`，要求至少两个段。
-导入只更新第 0、1 段，保留其余段；导出显式投影这两个段，不改变 bank 容量。
-`meta_objects::bank_u128_flags<State>` 是对应的旧 flags 类型，不提供隐式跨载体 `meta_set`。
+bank 的 `apply` 和 `meta_set` 只接受同载体、同容量结果；u64 MSO 不隐式切换成 bank。
+当前 looper 的条件、driver 和控制布局都落在两个显式 `u64` 字上，不使用 bank。
 
 bank 值接口：`read(index)`、`write(index, value)`、`update(index, mask, bits)` 为
 `constexpr`；越界在运行期抛 `std::out_of_range`，编译期求值时被拒绝。

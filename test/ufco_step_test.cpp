@@ -6,12 +6,15 @@
 using namespace meta_isa32;
 using namespace meta_looper;
 using namespace meta_iostream;
+using exp_utilities::exp_list;
 
-// Condition sees ONLY the USER word, a window tag and the object.
+// Condition sees ONLY its own user bits; it emits a program (one GATES here).
 struct yield_cond {
-  template <class UFlags, class Window, class Obj>
+  template <class Flags, class W, class Obj>
   struct apply {
-    static constexpr u64 value = u64{make_gates(gates::defaults)} << 32;
+    static constexpr u64 value = Flags::value & 0xFFFF'FFFFull;
+    using program = exp_list<instr<make_gates(gates::defaults)>>;
+
   };
 };
 using cond_o = meta_objects::meta_states_object<u64{0}, yield_cond>;
@@ -20,15 +23,14 @@ using gen2 = index_sequence_istream<2>;
 using S0 = state<meta_ufco::control_o, cond_o, meta_iterator, gen2>;
 using st0 = step<S0>;
 
-// The window logic ran and the loop wants to continue.
 static_assert(st0::entered);
 static_assert(st0::cont);
-static_assert(st0::observed);   // OBS + CONT
-static_assert(st0::consume);    // CONSUME default
-static_assert(!st0::swap_);     // FWD on
+static_assert(st0::observed);
+static_assert(st0::consume);
+static_assert(!st0::swap_);
 
-// Gates come from UFCO's high byte, not from the condition's raw word.
-static_assert(lw::gates_v(st0::e0::L1) == gates::defaults);
+// Gates come from UFCO's high byte after executing the program.
+static_assert(lw::gates_v(st0::e0::state) == gates::defaults);
 
 // Generator advanced; receiver received.
 static_assert(std::is_same_v<typename st0::gen1, meta_invoke<gen2>>);
@@ -40,8 +42,7 @@ static_assert(lw::stage_v(st0::L) == lw::stage_pre_gen);
 static_assert((lw::gates_v(st0::L) & gates::finish) == 0);
 static_assert((lw::gates_v(st0::L) & gates::fwd) == 0);
 
-// The condition's USER word keeps the 32 user bits and receives the ACK.
-static_assert((st0::e0::U2 & 0xFFFF'FFFFull) == 0);            // user flags preserved
-static_assert(is_ack(static_cast<u32>(st0::e0::U2 >> 32)));    // reply in instruction slot
+// The condition keeps its own user bits; the window committed them.
+static_assert((st0::e0::cond::flags::value & 0xFFFF'FFFFull) == 0);
 
 int main() { return 0; }

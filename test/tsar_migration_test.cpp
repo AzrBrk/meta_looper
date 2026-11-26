@@ -1,4 +1,4 @@
-// Migration check for type_safe_aligned_iterator.hpp (two-word / u128-free).
+// Migration check for type_safe_aligned_iterator.hpp (two-word / 128-bit-free).
 // Verifies field_size, type_mask_series (now two u64), and the runtime walkers
 // initialize / get<I> / destroy_range.
 #include "type_safe_aligned_iterator.hpp"
@@ -10,7 +10,7 @@
 
 using namespace type_safe_aligned;
 
-// ---- field_size: total aligned size (no u128, no old looper) ----
+// ---- field_size: total aligned size (no 128-bit carrier, no old looper) ----
 static_assert(field_size<0, int, double, char>() == 24);          // 17 rounded to 8
 static_assert(field_size<1, int, double, char>() == 13);          // packed, no tail pad
 

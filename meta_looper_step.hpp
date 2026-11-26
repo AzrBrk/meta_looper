@@ -24,26 +24,74 @@ using meta_isa32::u32;
 using meta_isa32::u64;
 namespace g = meta_isa32::gates;
 namespace lw = meta_isa32::word;
+using exp_utilities::exp_list;
 
 template <u8 W>
-struct window_tag {};
-
-// One window: condition -> UFCO -> reply. The condition re-sees U2 next window.
-template <class UFCO, class Cond, class Obj, u8 W>
-struct exchange {
-  using C1 = meta_invoke<Cond, window_tag<W>, Obj>;
-  static constexpr u64 U1 = C1::flags::value;
-  static constexpr u32 instr = static_cast<u32>(U1 >> 32);
-  using F1 = meta_invoke<UFCO, meta_objects::flags_operator<U1>, Obj>;
-  static constexpr u64 L1 = F1::flags::value;
-  static constexpr u32 reply = meta_ufco::reply_for(instr, L1);
-  static constexpr u64 U2 =
-      (U1 & 0xFFFF'FFFFull) | (u64{reply} << 32);
-  using cond = typename C1::template meta_set<meta_objects::flags_operator<U2>>;
-  using ufco = F1;
+struct window_tag {
+  static constexpr u8 value = W;
 };
 
-template <class UFCO, class Cond, class Rec, class Gen>
+// One instruction bound to the window's object. V-class instructions go to
+// UFCO; QUERY is handled by exec_program as a load.
+template <u32 I, meta_objects::meta_object_t Obj>
+struct apply_instr {
+  template <class F>
+  using apply =
+      meta_invoke<F, meta_objects::flags_operator<(u64{I} << 32)>, Obj>;
+};
+
+// Execute a program against (UFCO, user), in order.
+//
+//   QUERY is a LOAD, not a request: it writes the packed reply into the
+//   condition's user word and the program keeps going. Every other instruction
+//   is applied to UFCO. There is no phase, no re-invocation, and the program's
+//   length is the number of instructions.
+template <meta_objects::meta_states_object_t UFCO, u64 User, meta_objects::meta_object_t Obj, class P>
+struct exec_program;
+
+template <meta_objects::meta_states_object_t UFCO, u64 User, meta_objects::meta_object_t Obj>
+struct exec_program<UFCO, User, Obj, exp_list<>> {
+  using ufco = UFCO;
+  static constexpr u64 user = User;
+};
+
+template <meta_objects::meta_states_object_t UFCO, u64 User, meta_objects::meta_object_t Obj,
+          class First, class... Rest>
+struct exec_program<UFCO, User, Obj, exp_list<First, Rest...>> {
+  static constexpr u32 iv = First::value;
+  static constexpr bool is_query =
+      (meta_isa32::family_of(iv) == meta_isa32::f_query);
+  // QUERY overwrites the condition's user word with the reply.
+  static constexpr u64 user1 =
+      is_query ? (u64{meta_ufco::reply_for(iv, UFCO::flags::value)} & 0xFFFF'FFFFull)
+               : User;
+  using ufco1 =
+      select_if_t<is_query, always_fn<UFCO>, apply_instr<iv, Obj>, UFCO>;
+  using tail = exec_program<ufco1, user1, Obj, exp_list<Rest...>>;
+  using ufco = typename tail::ufco;
+  static constexpr u64 user = tail::user;
+};
+
+// One window: the condition runs once and emits a program; the program is
+// folded in order. No phase and no retry.
+template <meta_objects::meta_states_object_t UFCO, meta_objects::meta_states_object_t Cond,
+          meta_objects::meta_object_t Obj, u8 W>
+struct window {
+  using Fn = typename Cond::function;
+  using Fresh = meta_objects::flags_operator<
+      (Cond::flags::value & 0xFFFF'FFFFull)>;
+  using A = meta_invoke<Fn, Fresh, window_tag<W>, Obj>;
+  using exec = exec_program<UFCO, (A::value & 0xFFFF'FFFFull), Obj,
+                            typename A::program>;
+  using ufco = typename exec::ufco;
+  static constexpr u64 state = ufco::flags::value;
+  using cond = typename Cond::template meta_set<
+      meta_objects::flags_operator<exec::user>>;
+};
+
+template <meta_objects::meta_states_object_t UFCO,
+          meta_objects::meta_states_object_t Cond,
+          meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
 struct state {
   using ufco = UFCO;
   using cond = Cond;
@@ -59,8 +107,8 @@ struct step {
   using Gen = typename S::gen;
 
   // window 0: pre_gen
-  using e0 = exchange<UFCO, Cond, Gen, 0>;
-  static constexpr u8 g0 = lw::gates_v(e0::L1);
+  using e0 = window<UFCO, Cond, Gen, 0>;
+  static constexpr u8 g0 = lw::gates_v(e0::state);
   static constexpr bool entered = (g0 & g::cont) != 0;
   static constexpr bool fin0 = (g0 & g::finish) != 0;
   static constexpr bool enter1 = entered && !fin0;
@@ -69,8 +117,8 @@ struct step {
                                                 Gen>::type;
 
   // window 1: post_gen
-  using e1 = exchange<typename e0::ufco, typename e0::cond, gen1, 1>;
-  static constexpr u8 g1 = lw::gates_v(e1::L1);
+  using e1 = window<typename e0::ufco, typename e0::cond, gen1, 1>;
+  static constexpr u8 g1 = lw::gates_v(e1::state);
   static constexpr bool fin1 = enter1 && (g1 & g::finish) != 0;
   static constexpr bool enter2 = enter1 && !fin1;
   static constexpr bool halt1 = !enter2 || (g1 & g::cont) == 0;
@@ -78,8 +126,8 @@ struct step {
       static_cast<u8>(~meta_core64::select8(halt1, g::stop_mask, u8{0}));
 
   // window 2: pre_rec
-  using e2 = exchange<typename e1::ufco, typename e1::cond, Rec, 2>;
-  static constexpr u8 g2 = static_cast<u8>(lw::gates_v(e2::L1) & mask1);
+  using e2 = window<typename e1::ufco, typename e1::cond, Rec, 2>;
+  static constexpr u8 g2 = static_cast<u8>(lw::gates_v(e2::state) & mask1);
   using rec1 = typename meta_loop64::rec_action<enter2 && (g2 & g::init) != 0,
                                                 enter2 && (g2 & g::rec) != 0,
                                                 Rec, gen1>::type;
@@ -90,9 +138,9 @@ struct step {
       static_cast<u8>(~meta_core64::select8(halt2, g::stop_mask, u8{0}));
 
   // window 3: post_rec
-  using e3 = exchange<typename e2::ufco, typename e2::cond, rec1, 3>;
+  using e3 = window<typename e2::ufco, typename e2::cond, rec1, 3>;
   static constexpr u8 g3 =
-      static_cast<u8>(lw::gates_v(e3::L1) & mask1 & mask2);
+      static_cast<u8>(lw::gates_v(e3::state) & mask1 & mask2);
 
   static constexpr u8 final_g =
       meta_core64::select8(fin0, g0,
@@ -111,13 +159,18 @@ struct step {
       static_cast<u8>(final_g & ~(g::finish | g::fwd));
   static constexpr u64 L = lw::with_pos(
       lw::with_stage_nibble(
-          lw::with_gates(lw::tick(e3::L1), settled_gates),
+          lw::with_gates(lw::tick(e3::state), settled_gates),
           lw::stage_pre_gen),
-      lw::pos_v(e3::L1) + 1);
+      lw::pos_v(e3::state) + 1);
 
   using next_rec = select_if_t<swap_, always_fn<gen1>, always_fn<rec1>>;
   using next_gen = select_if_t<swap_, always_fn<rec1>, always_fn<gen1>>;
-  using next = state<typename e3::ufco, typename e3::cond, next_rec, next_gen>;
+  // The round's settlement (POS, tick, stage, one-shot control bits) is written
+  // back into the UFCO carrier; the condition keeps only its USER word.
+  using next_ufco =
+      typename e3::ufco::template meta_set<meta_objects::flags_operator<L>>;
+  using next = state<next_ufco, typename e3::cond, next_rec, next_gen>;
 };
 
 }  // namespace meta_looper
+

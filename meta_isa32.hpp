@@ -55,7 +55,8 @@ inline constexpr u8 f_gates_arm  = 4;
 inline constexpr u8 f_gates_arm2 = 5;
 inline constexpr u8 f_query      = 6;
 inline constexpr u8 f_ack        = 7;
-inline constexpr u8 f_ext_first  = 8;
+inline constexpr u8 f_qack       = 8;   // reply to a QUERY (packed state fields)
+inline constexpr u8 f_ext_first  = 9;
 
 // ===== instruction word =====
 inline constexpr std::size_t family_shift = 28;
@@ -78,6 +79,7 @@ constexpr bool is_gates_arm(u32 i)  noexcept { return family_of(i) == f_gates_ar
 constexpr bool is_gates_arm2(u32 i) noexcept { return family_of(i) == f_gates_arm2; }
 constexpr bool is_query(u32 i)      noexcept { return family_of(i) == f_query; }
 constexpr bool is_ack(u32 i)        noexcept { return family_of(i) == f_ack; }
+constexpr bool is_qack(u32 i)       noexcept { return family_of(i) == f_qack; }
 
 // ===== payload field accessors =====
 // gates-bearing families: payload[7:0]
@@ -99,7 +101,7 @@ constexpr u8 t0_target_of(u32 i) noexcept {
   return static_cast<u8>((payload_of(i) >> 8) & 0x7);
 }
 constexpr u8 t0_count_of(u32 i) noexcept {
-  return static_cast<u8>((payload_of(i) >> 11) & 0x1F);
+  return static_cast<u8>((payload_of(i) >> 11) & 0x1F);//11111
 }
 constexpr u8 t1_target_of(u32 i) noexcept {
   return static_cast<u8>((payload_of(i) >> 16) & 0x7);
@@ -157,12 +159,21 @@ constexpr u32 make_gates_arm2(u8 g, u8 t0t, u8 t0c, u8 t1t, u8 t1c) noexcept {
                                   (u32{t1t} << 16) | (u32{t1c} << 19));
 }
 constexpr u32 make_query(u8 bitmap) noexcept { return encode(f_query, bitmap); }
+constexpr u32 make_qack(u32 packed) noexcept { return encode(f_qack, packed); }
 constexpr u32 make_ack(u8 mirror, u8 reason, bool t0run, bool t1run) noexcept {
   return encode(f_ack, u32{mirror} | (u32{reason} << 8) | (u32{t0run} << 11) |
                            (u32{t1run} << 12));
 }
 
-// ===== validity (out-of-range is a compile error, never truncation) =====
+// ===== instruction program =====
+// A program is a type-level list of these; the looper executes it with a
+// compile-time for_each, so its length is never a "retry budget".
+template <u32 Encoded>
+struct instr {
+  static constexpr u32 value = Encoded;
+};
+
+// validity (out-of-range is a compile error, never truncation)
 constexpr bool valid(u32 instr) noexcept {
   const u8 fam = family_of(instr);
   const u32 p = payload_of(instr);
@@ -180,6 +191,7 @@ constexpr bool valid(u32 instr) noexcept {
            t1_count_of(instr) >= 1;
   if (fam == f_query) return (p & 0xFF) != 0;
   if (fam == f_ack) return true;
+  if (fam == f_qack) return true;
   return false;  // EXT is unregistered
 }
 

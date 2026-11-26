@@ -110,7 +110,25 @@ target 从编译期类型变成运行时值后必须占 3 位；要满 16 位计
 | 5 | `GATES_ARM2` | `[7:0]` gates，`[10:8]` t0t，`[15:11]` t0c，`[18:16]` t1t，`[23:19]` t1c | gates 一致 + 两个 count ≥ 1 |
 | 6 | `QUERY` | `[7:0]` bitmap | bitmap ≠ 0 |
 | 7 | `ACK` | `[7:0]` mirror，`[10:8]` reason，`[11]` t0 run，`[12]` t1 run | 仅 looper 写 |
-| 8..15 | `EXT` | 未注册 | 使用即 `static_assert` |
+| 8 | `QACK` | 按 `QUERY` 位图紧凑打包的状态字段 | 仅 looper 写；与 `ACK` 区分 |
+| 9..15 | `EXT` | 未注册 | 使用即 `static_assert` |
+
+### USER word 的位分配
+
+`U` 的低 32 位是 condition 自己的状态，其中流层（`meta_stream_ufco`）自持 **bits 0..7**：
+
+| bit | 名称 | 含义 |
+|---|---|---|
+| 0 | `no_gen` | 生成器是 `meta_empty_o`（pre_gen 置位） |
+| 1 | `gen_uninit` | 生成器是未初始化元对象（入口类型事实） |
+| 2 | `rec_uninit` | 接收器是未初始化元对象 |
+| 3 | `gen_no_arg` | 生成器不能无参初始化 |
+| 4 | `rec_no_arg` | 接收器不能无参初始化 |
+| 5 | `started` | 已过首轮（首轮延迟用） |
+| 6 | `rec_latched` | pre_rec 本轮真的接收了（post_rec 规则用） |
+| 7 | `dropped` | 首轮 delay 已锁存（窗口内握手幂等） |
+
+bits 8..31 留给用户 Fn 自己的标记；流层每窗口重写 bits 0..7，用户写不进去。
 
 ### `call` 式隐式微操作
 
@@ -134,16 +152,26 @@ bit4 给了 → STAGE  (8)
 
 一次查询里要的字段总和 ≤ 28 位（PAYLOAD 宽度），超出即 `static_assert`。
 
-## 握手（保留）
+## 窗口协议：program + 两相查询（没有重试预算）
+
+旧模型的往返是为了「从 U 重建 L」。L 现在由 UFCO 独占，收敛没有意义，所以没有
+`Fuel`、没有「条件重复自己」的判据。一个窗口就是：
 
 ```
-condition.apply(U, Obj) -> U'         // U' 指令槽是本窗口请求
-decode(U') -> 动作 / 查询
-  动作族: UFCO.apply(state, instr) -> state' ；回执 = ACK(mirror, reason, t0,t1 run)
-  QUERY : state 不变；回执 = 按 bitmap 打包状态字段
-回执写回 U' 指令槽 -> U''
-condition 再看 U''，可改写指令；key 相同即收敛；Fuel 上限（默认 2）
+A = Fn(flags & 0xFFFFFFFF, Window, Obj)     // 一次调用，没有相位
+for_each instr in A::program:
+    QUERY   → user = QACK(按该指令 payload bitmap 打包状态)   // load，程序继续
+    其他     → state = UFCO(state, instr)
+cond = Cond::meta_set<A::value 或 QUERY 载入的 user>
 ```
+
+- 查询**不是请求**，是 `load`：`QUERY` 把回执写进条件自己的用户字，程序继续往下执行；
+  不重新调用条件，没有 phase、没有重试预算，`query_p` / `gates_p` 这种拆分也就不存在了。
+- 需要「按读到的值决定后续指令」时，用条件自己的位做判断（如轮次计数），或者让
+  load 的结果在**下一个窗口**被条件读到——这正是用户字跨窗口持久的意义。
+- `program` 是 `exp_list<instr<u32>...>`：`exec_program` 用编译期 fold 顺序执行，
+  **长度就是程序长度**，一个窗口可以多条指令。
+- `A::value` 是该窗口条件自己的 32 位状态；指令走 `program`，不写进 flags。
 
 ## step 的四窗口流程
 
@@ -152,20 +180,16 @@ template <class UFCO, class Condition, class Receiver, class Generator>
 struct meta_states_looper_step;
 
 每窗口（Window 是 looper 自己知道的窗口号）:
-  1. U1 = Condition::function::apply<U0, Window, Obj>    // 只看 USER word
-  2. instr = U1 的高 32 位（低 32 位是条件私有标志，原样保留）
-     动作族: L1 = UFCO::function::apply<L0, U1, Receiver>
-             reply = ACK(instr 镜像, reason, t0 run, t1 run)
-     QUERY : L1 = L0
-             reply = 按 bitmap 从 L0 打包 POS/GATES/TIMER/STAGE
-  3. U2 = U1 的指令槽换成 reply                        // condition 下一轮看到结果
-  4. gates = L1 >> 56                                 // 从 UFCO 高八位读动作
+  1. A = Fn(cond_flags & 0xFFFFFFFF, Window, Obj)   // 只看用户位
+     若 A::query：QACK 回执后再调一次（最多一次）
+  2. state = exec_program(state, A::program)         // 编译期 fold，长度=程序长度
+  3. cond  = Cond::meta_set<A::value>                // 只提交用户位
+  4. gates = state >> 56                             // UFCO 高八位 = 本窗口动作
   5. 执行: GEN/INIT → 推进/初始化 generator
            REC/INIT → 接收/初始化 receiver
            OBS      → 本轮可观察
            CONSUME  → 消费实参
            CONT 清  → 停机
-  6. 收敛条件: 新指令 key 与上一条相同；否则 Fuel-1 再问一次
 ```
 
 ## 影响与迁移

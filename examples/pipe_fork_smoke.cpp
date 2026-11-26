@@ -123,7 +123,7 @@ struct preserve_flags {
   using apply = Flags;
 };
 using observer = meta_objects::meta_states_object<
-    meta_objects::u128{7, 42}, preserve_flags>;
+    meta_objects::u64{7}, preserve_flags>;
 using timed_receiver = meta_objects::meta_timer_object<
     8, latest_type, always_fn<std::false_type>>;
 using protocol_pipe = meta_pipe<source>::all_to<observer>
