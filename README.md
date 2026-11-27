@@ -957,13 +957,29 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 （`const std::byte*` → `const T*`），用 `if constexpr` 而不是 `std::conditional_t`：
 只有被选中的分支实例化，所有访问只在这一处算偏移；`advance_t` 仍然只是纯加法。
 
-列表迭代器（`is_list_iter`）的"结束"是独立状态 `is_list_end`：没有下标、没有越界选择、
-再推一步还是自己。旧实现让反向 `next` 从 0 减到 `size_t(-1)` 再用回绕值判结束，
-`is_list_iter<-1>` 里还留着 `exp_select<-1, TL>` 这种非法下标。`length` 走 `exp_size`
-协议（有 `::length` 就直接用），报的是"含当前元素还剩几个"，与 `meta_istream`
-（`pop_front`，payload 长度即剩余数）对齐，所以 `states.left()` 正反两个方向都随推进递减。
+列表迭代器（`is_list_iter`）就是 `meta_istream` 的本体：payload 是用户列表的重新标记
+（`is_list<Tys...>`，初始化时不复制、不重拼），每轮只推进游标。它的"结束"是独立状态
+`is_list_end`：没有下标、没有越界选择、再推一步还是自己。旧实现让反向 `next` 从 0 减到
+`size_t(-1)` 再用回绕值判结束，`is_list_iter<-1>` 里还留着 `exp_select<-1, TL>` 这种非法下标。
+`length` 走 `exp_size` 协议（有 `::length` 就直接用），报的是"含当前元素还剩几个"，
+所以 `states.left()` 正反两个方向都随推进递减。取元素走 `element_at`：有
+`__type_pack_element`（GCC/Clang）时是一次包展开，否则回落到 `exp_select_from` 的二分 drop。
 `meta_aligned_iterator` 的 `initialize` 必须用 `!no_arguments` 挡掉无参哨兵，否则
 `initialize` 会被判成"可无参初始化"，把哨兵当成第一个元素类型。
+
+这一形态取代了旧的 `meta_istream`（每轮 `pop_front`，把尾巴重拼成一个更短的 `exp_list`），
+也顺带吃掉了原来那个未被使用的 `meta_bistream`（它的游标思路就是新实现）。同一条
+`run<stream_states_co<>, meta_iterator, ...>` 负载的实测（GCC 16.2，`-std=c++23
+-fsyntax-only`，取 2-3 次最好值）：
+
+| 列表长度 | 旧 `pop_front` | 新游标（`exp_select_from`） | 新游标（`__type_pack_element`） |
+|---|---|---|---|
+| 256  | 2.95s | 2.99s | 2.74s |
+| 1024 | 12.6s，模板实例化 2430M | 10.8s | **9.3s，1053M** |
+| 2048 | 32.1s | 23.1s | **18.2s** |
+
+差距随列表长度放大；短列表（个位数元素，如 `pipe_smoke` / `composition_smoke` 里的用例）
+基本持平（±5% 以内，落在噪声范围）。
 
 ## 函数绑定与函数链：`function_binder` / `function_series`
 

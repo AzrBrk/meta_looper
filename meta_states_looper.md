@@ -809,9 +809,10 @@ int main() {}
 
 ### 15.1 读取流
 
-- `meta_istream<TL>`：从类型列表前往后读
-- `meta_ristream<TL>`：名字意在逆序读取，但当前实现复用了 `list_dec`（pop_front），ret 却取 `pop_last`；不能当成正确的逐元素逆序流使用
-- `meta_transform_istream<TL, F>`：读取时先对 `front` 做变换
+- `meta_istream<TL, direction = true>`：游标遍历，`payload = is_list<Tys...>`，
+  每轮只推进下标 `is_list_iter<I, direction, payload>`，读值才 `element_at`；
+  `direction = false` 从尾到头
+- `meta_transform_istream<TL, F>`：同一条游标遍历，读取时先对元素做变换 `F`
 - `meta_index_istream<start>`：永不结束，持续吐递增下标
 - `index_sequence_istream<Len>`：吐 `0..Len-1`，到头结束
 - `meta_repeat_istream<T>`：永不结束，重复吐同一个类型
@@ -886,9 +887,13 @@ payload 可以是计数器等非列表状态；通用层不应假设存在 `fron
 几条实现约定：
 
 - `meta_istream`（带初始化器版）构造时不碰用户的类型列表：第一次调用时由 `initialize`
-  现场把用户列表**拷贝**成 `exp_list` 作 payload，之后只在 payload 上 `pop_front` / `front`。
+  把用户列表**重新标记**成 payload `is_list<Tys...>`（同一份元素包，不复制、不重拼），
+  之后每轮只推进游标 `is_list_iter<I, direction, payload>`，读值时才 `element_at`
+  （有 `__type_pack_element` 就是一次包展开，否则回落到 `exp_select_from` 的二分 drop）。
   所以用户列表原样不动，喂 `exp_list`、`std::tuple`、`std::variant` 这类"类型列表形状"都行，
   且初始状态是"未初始化"，由 looper 的无参初始化协议接管。
+  这一版取代了旧的 `pop_front` 形态（每轮把尾巴重新拼成一个更短的 `exp_list`）：1024/2048 轮
+  下旧形态要多花约 1.35–1.75x 的编译时间、2.3x 的模板实例化内存（见 README 的同名小节）。
 - `add_front` 把 T 插到任意"类型列表形状"的前面并保留它原来的模板（不强行变成
   `exp_list`）；每步都前插，所以最终列表是到达顺序的逆序（适合逆序析构）。
 - 过滤类 ostream 的两个分支都做成 thunk：谓词为假时 `add_f` 不会被实例化；谓词为真才收下，

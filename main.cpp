@@ -6,6 +6,7 @@
 #include "meta_stream.hpp"
 #include "meta_stream64.hpp"
 #include "meta_stream_control.hpp"
+#include "meta_utilities.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -96,8 +97,23 @@ int main() {
   run<stream_states_co<>, stream_timer<3>>::for_each([](auto s){
     std::cout << s.index() << std::endl;
   });
-  
 
+  struct no_in_type{};
+  
+  static_assert(exp_utilities::no_exist<get_type<no_in_type>>);
+  static_assert(meta_objects::uninitialized_meta_object_t<meta_aligned_iterator<>>);
+  static_assert(exp_utilities::no_exist<get_type<meta_aligned_iterator<>>>);
+  
+  using used_aligned_iterator = run<
+    stream_states_co<>, 
+    meta_loop::to_timer<meta_aligned_iterator<>, 3>, 
+    meta_istream_list<int, meta_core64::u32, meta_core64::u64, char>
+    >::type::to;
+
+  using iter = get_type<used_aligned_iterator>;
+  static_assert(!exp_utilities::no_exist<iter>);
+
+  constexpr auto value = iter::value;
   
 
   tsa::destroy_range(R);
