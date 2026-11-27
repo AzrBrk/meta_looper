@@ -559,6 +559,11 @@ looper_controlled_bit<Target>
 - 窗口③置位：在总闸、接收门等条件满足时，**自己的接收仍执行**，只跳过窗口④。
 - 窗口④置位：本来就到轮尾，仍只记账一次。
 
+截断是**实例化层面**的，不只是“结果被忽略”：被跳过的窗口根本不会进入
+（`meta_loop64::window_exchange` 走 `Enter == false` 分支），所以它的
+`communicate` 不会启动，用户条件也不会为该窗口的对象实例化。这也是为什么
+FINISH 重的轮次编译更快。
+
 实际进入的结束窗口负责 position 加 1、tick 和阶段复位；被截断的窗口不再重复结转。
 `G_FINISH` 本身不是跳过回调的门，是否回调仍取决于观察条件。
 
@@ -618,6 +623,8 @@ struct meta_states_looper;
 | `meta_ios::stream_run<Fn, Rec, Gen>` | 入口算好 `stream_seed_word<Gen, Rec>()`，用带该 seed 的 `stream_states_co` 启动 |
 | `meta_ios::node_con<Fn, Advance>` 等 | `meta_loop64::window_condition<u64{0}, node_con_t<Fn, ...>>` |
 | `meta_states::exactly_at_co<I>` | `meta_loop64::window_condition<u64{0}, stream_cond64<exactly_at<I>>>` |
+| `meta_states::ignore_rounds_co<First, Last, Mask>` | `meta_loop64::window_condition<u64{0}, stream_cond64<ignore_rounds<First, Last, Mask>>>`（闭区间抑制门位） |
+| `meta_states::ignore_for_co<I, Count, Mask>` | 同上，区间写成半开 `[I, I + Count)`；`Mask` 默认 `G_CALL_RECEIVER` |
 
 注意 `window_condition` 的种子（`Condition::seed`）始终是 `u64`。`stream_run` 是唯一知道
 Generator/Receiver 类型的入口，所以只有它把完整 8 bit 块烘进 seed；`stream_states_co<>`
@@ -1189,6 +1196,10 @@ pipe 的预算按节点数自适应（`clamp(256 / (节点数 + 4), 1, 64)`）�
 - `any_observes` / `any_within` 是惰性判断：`Current` 为真时不再实例化 `Rest::observes`。
   直接写 `Current || Rest::observes` 时编译器为了拿到成员仍然会实例化 `Rest`，即使 `||`
   在常量求值时短路。
+- 同理，`meta_loop64::window_exchange<Enter, ...>` 把“这一窗口是否进入”做成模板参数：
+  `Enter == false` 时 `communicate` 根本不被指名，被截断的窗口既不跑握手也不调用用户
+  条件。窗口②的进入条件是 `!fin0`、窗口③是 `!fin0 && !fin1`、窗口④是
+  `!fin0 && !fin1 && !fin2`——只看 FINISH；关总闸（不置 FINISH）仍然照旧走完后续窗口。
 - driver 是一个 MSO，128 位 flags 就是它的寄存器（低 64 数据/计数器，高 64 控制/状态），
   布局由 `driver_control` 定义。
 - 字节级 SWAR：`zero_byte_flags` 用每个字节的 0x80 位精确表示"该字节为 0"，借位不会串到

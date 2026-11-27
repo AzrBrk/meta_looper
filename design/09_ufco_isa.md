@@ -1,5 +1,12 @@
 # 09 UFCO 与 32 位指令
 
+> **状态：沙盒（暂停）**。这套设计（32 位指令 + UFCO + 程序式窗口）已整体移到
+> `looper_core/`（`meta_isa32.hpp` / `meta_ufco.hpp` / `meta_looper_step.hpp` /
+> `meta_stream_ufco.hpp` 与对应测试），**根目录不参与构建**。原因：UFCO 那条路
+> 的类型实例化明显多于 16 位 MAIL，方案还没定稿，先回到 16 位把主路径跑顺。
+> 本文件保留为设计记录；重新启动时按它 + `04_isa.md` 的位图继续。
+> 下文的路径写法（`meta_isa32` 等）现在都要加上 `looper_core/` 前缀。
+
 ## 目的
 
 把 looper 的状态从 condition 里收回到 looper 自己持有的 MSO（`user_flags_control_o`，下称 UFCO），
@@ -145,12 +152,14 @@ bitmap：`bit0 POS`、`bit1 GATES`、`bit2 TIMER0`、`bit3 TIMER1`、`bit4 STAGE
 ```
 bit0 给了 → POS    (16)
 bit1 给了 → GATES  (8)
-bit2 给了 → TIMER0 (count8 + target3, 11)
-bit3 给了 → TIMER1 (11)
+bit2 给了 → TIMER0 (16，整槽 = count13 + target3)
+bit3 给了 → TIMER1 (16)
 bit4 给了 → STAGE  (8)
 ```
 
-一次查询里要的字段总和 ≤ 28 位（PAYLOAD 宽度），超出即 `static_assert`。
+`reply_for` 只是顺序移位拼接，**不校验总宽**；`PAYLOAD` 只有 28 位，超出部分会被截掉，
+所以组合要自己保证放得下（单个 `POS + TIMER0` 就已经 32 位，实际只用单字段查询）。
+位图与打包顺序的图见 `04_isa.md`。
 
 ## 窗口协议：program + 两相查询（没有重试预算）
 

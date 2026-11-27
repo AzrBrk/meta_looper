@@ -103,7 +103,8 @@ driver 使用独立的 MSO flags，普通条件函数不能写入它。显式传
   `end_of_list` 检测。已有产物的源首轮保留当前值；未初始化源通过调用初始化。
   无源场景由流控制分别处理有无初始化能力的 receiver。
 - 一轮顺序：`pre_gen` →（推进）→ `post_gen` → `pre_rec` →（接收）→ `post_rec`。
-  `G_CONTINUE` 关闭不等于跳过其余条件窗口；`G_FINISH` 才截短窗口链。
+  `G_CONTINUE` 关闭不等于跳过其余条件窗口；`G_FINISH` 才截短窗口链（被截断的窗口
+  连 `communicate` 都不进，条件也就不会为它实例化）。
   在 `pre_gen` / `post_gen` 设置 FINISH 会阻止本轮接收；在 `pre_rec` 设置
   FINISH 不撤销接收，但跳过 `post_rec`。FINISH 在轮尾消费。
 - looper 回调要求窗口①允许进入、窗口③采样的有效 `G_CONTINUE | G_NOT_SKIP`

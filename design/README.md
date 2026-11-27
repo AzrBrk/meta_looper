@@ -7,11 +7,12 @@
 | `01_concept.md` | 框架定位：引擎 / 策略 / 用法、三个平面、能力与代价 | 🟡 草案 |
 | `02_chunk_protocol.md` | chunk 是“进程续跑点”而非列表切片；五条不变量；driver 的 boundary/resume | 🟡 草案 |
 | `03_state_words.md` | 两个 u64 字：looper word 与 user word；掩码保护与复原 | 🟡 草案 |
-| `04_isa.md` | FAMILY/ARG、8 个门位（含 `OBS`）、6 条指令、ACK | 🟡 草案 |
+| `04_isa.md` | 两套指令编码的位布局（LSB 图）：16 位 MAIL（`meta_core64`，当前主路径）+ 32 位 `meta_isa32`（沙盒，含 ARM/ARM2、GATES_ARM/GATES_ARM2、QUERY/QACK） | 🟡 草案 |
 | `05_communicate.md` | 窗口内握手、`Fuel=2`、收敛规则、回执覆盖 | 🟡 草案 |
 | `06_migration.md` | 旧 API → 新模型的映射；当前未提交改动清单 | 🟡 草案 |
 | `07_plan.md` | 阶段 0–5、验收标准、测试清单、暂缓项 | 🟡 草案 |
 | `08_decisions.md` | 决策记录，含被否方案与理由 | 🟡 草案 |
+| `09_ufco_isa.md` | 32 位指令 + UFCO 的程序式窗口设计（**已移入 `looper_core/` 沙盒，暂停**：实例化偏多，待重新设计） | 🟡 草案 |
 
 图例：✅ 定稿（可据此写代码） / 🟡 草案（待审） / ⬜ 未开始
 

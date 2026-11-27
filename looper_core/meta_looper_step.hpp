@@ -35,7 +35,7 @@ struct window_tag {
 
 // One instruction bound to the window's object. V-class instructions go to
 // UFCO; QUERY is handled by exec_program as a load.
-template <u32 I, class Obj>
+template <u32 I, meta_objects::meta_object_t Obj>
 struct apply_instr {
   template <class F>
   using apply =
@@ -48,16 +48,19 @@ struct apply_instr {
 //   condition's user word and the program keeps going. Every other instruction
 //   is applied to UFCO. There is no phase, no re-invocation, and the program's
 //   length is the number of instructions.
-template <class UFCO, u64 User, class Obj, class P>
+template <meta_objects::meta_states_object_t UFCO, u64 User,
+          meta_objects::meta_object_t Obj, class P>
 struct exec_program;
 
-template <class UFCO, u64 User, class Obj>
+template <meta_objects::meta_states_object_t UFCO, u64 User,
+          meta_objects::meta_object_t Obj>
 struct exec_program<UFCO, User, Obj, exp_list<>> {
   using ufco = UFCO;
   static constexpr u64 user = User;
 };
 
-template <class UFCO, u64 User, class Obj, class First, class... Rest>
+template <meta_objects::meta_states_object_t UFCO, u64 User,
+          meta_objects::meta_object_t Obj, class First, class... Rest>
 struct exec_program<UFCO, User, Obj, exp_list<First, Rest...>> {
   static constexpr u32 iv = First::value;
   static constexpr bool is_query =
@@ -75,7 +78,9 @@ struct exec_program<UFCO, User, Obj, exp_list<First, Rest...>> {
 
 // One window: the condition runs once and emits a program; the program is
 // folded in order. No phase and no retry.
-template <class UFCO, class Cond, class Obj, u8 W>
+template <meta_objects::meta_states_object_t UFCO,
+          meta_objects::meta_states_object_t Cond,
+          meta_objects::meta_object_t Obj, u8 W>
 struct window {
   using Fn = typename Cond::function;
   using Fresh = meta_objects::flags_operator<
@@ -89,7 +94,9 @@ struct window {
       meta_objects::flags_operator<exec::user>>;
 };
 
-template <class UFCO, class Cond, class Rec, class Gen>
+template <meta_objects::meta_states_object_t UFCO,
+          meta_objects::meta_states_object_t Cond,
+          meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
 struct state {
   using ufco = UFCO;
   using cond = Cond;

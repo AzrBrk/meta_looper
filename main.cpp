@@ -1,7 +1,6 @@
 #include "meta_core64.hpp"
 #include "meta_ios.hpp"
 #include "meta_iostream.hpp"
-#include "meta_isa32.hpp"
 #include "meta_objects.hpp"
 #include "meta_states.hpp"
 #include "meta_stream.hpp"
@@ -37,7 +36,7 @@ static_assert(f_size == sizeof(CMP_S));
 template<std::size_t I>
 struct break_at{
   template<auto W, auto L, auto U, class Obj>
-  static constexpr meta_isa32::u64 value = []{
+  static constexpr meta_core64::u64 value = []{
     constexpr auto w = meta_stream64::ops::yield(U);
     constexpr auto pos = static_cast<std::size_t>(meta_core64::lw::pos_v(L));
     if constexpr (pos == I) return meta_stream64::ops::stop(w);
@@ -91,6 +90,11 @@ int main() {
   meta_istream_list<int, char, std::string>>
   ::for_each([&R](auto ptr_stream){
       std::cout << ptr_stream.object().get(R.data()) << std::endl;
+  });
+  
+
+  run<stream_states_co<>, stream_timer<3>>::for_each([](auto s){
+    std::cout << s.index() << std::endl;
   });
   
 

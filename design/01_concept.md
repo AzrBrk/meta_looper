@@ -47,9 +47,11 @@
 原样保留**（`int&` / `const int&` / `int&&` / `std::string&&` 均有断言）。机制：
 
 1. `exactly_at_co<I>` 只在第 I 轮观察，第 I+1 轮停止；
-2. `for_each_forward` + `G_CONSUME` 每轮消耗一个实参，同一泛型 lambda 被实例化成不同签名；
-3. 回调 `-> decltype(auto)` 原样转发；
-4. 只有第 I 轮贡献返回类型。
+2. 轮次由接收器侧的 `stream_timer<sizeof...(args)>` 倒数提供，不需要
+   `index_sequence` / `index_sequence_istream` 生成器；
+3. `for_each_forward` + `G_CONSUME` 每轮消耗一个实参，同一泛型 lambda 被实例化成不同签名；
+4. 回调 `-> decltype(auto)` 原样转发；
+5. 只有第 I 轮贡献返回类型。
 
 运行时循环做不到：body 只有一个签名、异构实参进不了同一循环、返回类型声明时已固定。
 

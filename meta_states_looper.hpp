@@ -174,10 +174,11 @@ template <class State>
 struct meta_states_looper_state {};
 
 // ============================================================================
-// One round: the four-window step, built on meta_loop64::step (which runs
-// meta_core64::communicate per window). It exposes the same names the chunked
-// driver depends on: continue_ / observe_ / consume_ / condition / receiver /
-// generator / stage.
+// One round: the four-window step, built on meta_loop64::step (each entered
+// window runs meta_core64::communicate; a G_FINISH truncates the remaining
+// windows at instantiation time, so their handshakes never happen). It exposes
+// the same names the chunked driver depends on: continue_ / observe_ /
+// consume_ / condition / receiver / generator / stage.
 // ============================================================================
 template <class State, class Driver = void, class... Args>
 struct meta_states_looper_step {

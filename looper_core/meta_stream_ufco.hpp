@@ -39,7 +39,7 @@ inline constexpr u8 stop_mask =
     static_cast<u8>(g::cont | g::rec | g::gen);
 
 // Per-window drop mask. Only type facts and the owned bits are read.
-template <u8 W, class Obj>
+template <u8 W, meta_objects::meta_object_t Obj>
 constexpr u8 drop_mask(u32 own) noexcept {
   if constexpr (W == 0) {
     if constexpr (meta_objects::meta_timer_object_t<Obj>) {
@@ -154,7 +154,7 @@ struct first_gates_of<exp_list<F, R...>> {
 
 // The default user Fn: default gates, user bits untouched, no query.
 struct unchanged {
-  template <class Flags, class W, class Obj>
+  template <class Flags, class W, meta_objects::meta_object_t Obj>
   struct apply {
     static constexpr u64 value = Flags::value & 0xFFFF'FFFFull;
     using program = exp_list<meta_isa32::instr<meta_isa32::make_gates(g::defaults)>>;
@@ -165,9 +165,9 @@ struct unchanged {
 // The stream wrapper. `value` is the new user state; `program` is the window's
 // instruction list after the stream rules are applied. User bits 0..7 can never
 // be written by the inner Fn.
-template <class Fn = unchanged>
+template <meta_function_t Fn = unchanged>
 struct stream_cond {
-  template <class Flags, class W, class Obj>
+  template <class Flags, class W, meta_objects::meta_object_t Obj>
   struct apply {
     using inner = meta_invoke<Fn, Flags, W, Obj>;
     static constexpr u8 Wv = W::value;

@@ -3,10 +3,15 @@
 // ============================================================================
 // meta_loop64: one round of the new model, plus a bounded driver for tests.
 //
-// A round is four windows. Each window calls `communicate` (which returns the
-// user's final request word) and then applies that one instruction to the
-// looper word. The gates decide whether the generator advances / the receiver
-// runs; the post_rec gates decide whether the loop continues.
+// A round is four windows. A window that is entered calls `communicate` (which
+// returns the user's final request word) and then applies that one instruction
+// to the looper word. The gates decide whether the generator advances / the
+// receiver runs; the post_rec gates decide whether the loop continues.
+//
+// G_FINISH truncates the window chain: once a window sets it, the remaining
+// windows are not entered at all, so their `communicate` (and therefore the
+// condition Fn instantiated for their object) never happens. The round tail
+// already selects the finishing window's gates, so nothing is lost.
 //
 // Layering: this is the LOOP layer. It knows words, gates, and the meta-object
 // protocol - it does NOT know about streams. The condition is whatever Fn the
@@ -94,6 +99,26 @@ constexpr u64 settle(u64 looper, u64 user_word) noexcept {
   return meta_core64::apply(looper, uw::mail_v(user_word));
 }
 
+// One window of the round. `Enter == false` means an earlier window already
+// finished the round: no handshake is run, so `communicate` is never
+// instantiated for this window's object, and neither word changes. The round
+// tail selects the finishing window's result anyway (meta_states_looper.md §12
+// lists the truncation points).
+template <bool Enter, u64 Looper, u64 PrevRequest,
+          meta_objects::meta_object_t Obj, window_fn_t Fn>
+struct window_exchange {
+  static constexpr u64 request = PrevRequest;
+  static constexpr u64 looper  = Looper;
+};
+
+template <u64 Looper, u64 PrevRequest, meta_objects::meta_object_t Obj,
+          window_fn_t Fn>
+struct window_exchange<true, Looper, PrevRequest, Obj, Fn> {
+  static constexpr u64 request =
+      meta_core64::communicate<Looper, PrevRequest, Obj, Fn>();
+  static constexpr u64 looper = settle(Looper, request);
+};
+
 template <class S>
 struct step {
   using Fn = typename S::fn;
@@ -112,8 +137,8 @@ struct step {
   static constexpr u8 g0 = lw::gates_v(L0a);
 
   // G_CONTINUE is the master gate; G_FINISH ends the round at the window that
-  // sets it (later windows' actions are truncated, the bit is consumed at the
-  // round tail). A finishing pre_gen window also suppresses its own advance.
+  // sets it (later windows are never entered, the bit is consumed at the round
+  // tail). A finishing pre_gen window also suppresses its own advance.
   static constexpr bool entered = (g0 & gates::cont) != 0;
   static constexpr bool fin0 = (g0 & gates::finish) != 0;
   static constexpr bool enter1 = entered && !fin0;
@@ -121,12 +146,13 @@ struct step {
                                    (g0 & gates::gen) != 0 && !fin0,
                                    typename S::gen>::type;
 
-  // window 1: post_gen sees the advanced generator
+  // window 1: post_gen sees the advanced generator; skipped when window 0
+  // finished the round.
   static constexpr u64 L1 = lw::with_window(L0a, 1);
   static constexpr u64 U1 = uw::with_mail(R0, mail_nop);
-  static constexpr u64 R1 =
-      meta_core64::communicate<L1, U1, gen1, cond>();
-  static constexpr u64 L1a = settle(L1, R1);
+  using w1 = window_exchange<!fin0, L1, U1, gen1, cond>;
+  static constexpr u64 R1 = w1::request;
+  static constexpr u64 L1a = w1::looper;
   static constexpr u8 g1_raw = lw::gates_v(L1a);
   static constexpr bool fin1 = enter1 && (g1_raw & gates::finish) != 0;
   static constexpr bool enter2 = enter1 && !fin1;
@@ -137,14 +163,15 @@ struct step {
       static_cast<u8>(~meta_core64::select8(halt1, gates::stop_mask, u8{0}));
   static constexpr u8 g1 = static_cast<u8>(g1_raw & mask1);
 
-  // window 2: pre_rec sees the receiver, and its gates decide the receive
+  // window 2: pre_rec sees the receiver, and its gates decide the receive;
+  // skipped when window 0 or 1 finished the round.
   static constexpr u64 L2 = lw::with_window(L1a, 2);
   static constexpr u64 U2 = uw::with_mail(R1, mail_nop);
-  static constexpr u64 R2 =
-      meta_core64::communicate<L2, U2, typename S::rec, cond>();
+  using w2 = window_exchange<!fin0 && !fin1, L2, U2, typename S::rec, cond>;
+  static constexpr u64 R2 = w2::request;
   static constexpr u64 L2a =
-      lw::with_gates(settle(L2, R2),
-                     static_cast<u8>(lw::gates_v(settle(L2, R2)) & mask1));
+      lw::with_gates(w2::looper,
+                     static_cast<u8>(lw::gates_v(w2::looper) & mask1));
   static constexpr u8 g2 = lw::gates_v(L2a);
   // G_INITIALIZE takes precedence over receive; a finish in an earlier window
   // suppresses the receive entirely.
@@ -154,12 +181,13 @@ struct step {
   static constexpr bool fin2 = enter2 && (g2 & gates::finish) != 0;
   static constexpr bool enter3 = enter2 && !fin2;
 
-  // window 3: post_rec sees the updated receiver; its gates decide the loop
+  // window 3: post_rec sees the updated receiver; its gates decide the loop.
+  // Skipped when an earlier window finished the round.
   static constexpr u64 L3 = lw::with_window(L2a, 3);
   static constexpr u64 U3 = uw::with_mail(R2, mail_nop);
-  static constexpr u64 R3 =
-      meta_core64::communicate<L3, U3, rec1, cond>();
-  static constexpr u64 L3a = settle(L3, R3);
+  using w3 = window_exchange<!fin0 && !fin1 && !fin2, L3, U3, rec1, cond>;
+  static constexpr u64 R3 = w3::request;
+  static constexpr u64 L3a = w3::looper;
   static constexpr bool halt2 = !enter3 || (g2 & gates::cont) == 0;
   static constexpr u8 mask2 =
       static_cast<u8>(~meta_core64::select8(halt2, gates::stop_mask, u8{0}));

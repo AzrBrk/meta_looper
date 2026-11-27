@@ -61,6 +61,84 @@ static_assert(std::is_same_v<typename stf::next::rec, meta_iterator>); // 不接
 static_assert(lw::pos_v(stf::next::L) == 1);   // 只记账一次
 static_assert((lw::gates_v(stf::next::L) & gates::finish) == 0);  // 一次性
 
+// ---------- G_FINISH 短路：被截断的窗口连 communicate 都不再实例化 ----------
+// 条件在“不该进入的窗口”上故意不可编译：引擎只要还给它一次实例化机会，编译就炸。
+template <u8 W>
+struct window_must_not_run {
+  static_assert(W > 3, "truncated window was entered");
+  static constexpr u64 value = 0;
+};
+
+// 窗口①置位：跳过窗口②③④。同步清 CONT/REC/GEN 让本轮就是最后一轮
+// （门位必须自洽，否则 communicate 的 valid() 会先拒掉这条指令）。
+struct finish_at_pre_gen_trap {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W != 0) {
+      return window_must_not_run<W>::value;
+    } else {
+      return ops::set_gates(ops::yield(U), gates::finish,
+                            static_cast<u8>(gates::cont | gates::rec |
+                                            gates::gen));
+    }
+  }();
+};
+
+using S_trap0 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                      gen2, stream_cond64<finish_at_pre_gen_trap>>;
+using stf0 = step<S_trap0>;
+static_assert(stf0::fin0 && !stf0::enter1);
+static_assert(!stf0::cont);                        // 本轮结束
+static_assert(lw::pos_v(stf0::next::L) == 1);
+static_assert(std::is_same_v<typename stf0::next::gen, gen2>);  // 不推进
+static_assert((lw::gates_v(stf0::next::L) & gates::finish) == 0);  // 一次性
+
+// 窗口②置位：跳过窗口③④。
+struct finish_at_post_gen_trap {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W > 1) {
+      return window_must_not_run<W>::value;
+    } else if constexpr (W == 0) {
+      return ops::yield(U);
+    } else {
+      return ops::set_gates(ops::yield(U), gates::finish,
+                            static_cast<u8>(gates::cont | gates::rec |
+                                            gates::gen));
+    }
+  }();
+};
+
+using S_trap1 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                      gen2, stream_cond64<finish_at_post_gen_trap>>;
+using stf1 = step<S_trap1>;
+static_assert(!stf1::fin0 && stf1::fin1 && !stf1::enter2);
+static_assert(!stf1::cont);
+static_assert(std::is_same_v<typename stf1::next::rec, meta_iterator>);  // 不接收
+
+// 窗口③置位：只跳过窗口④，自己的接收仍执行。
+struct finish_at_pre_rec_trap {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 3) {
+      return window_must_not_run<W>::value;
+    } else if constexpr (W < 2) {
+      return ops::yield(U);
+    } else {
+      return ops::set_gates(ops::yield(U), gates::finish,
+                            static_cast<u8>(gates::cont | gates::rec |
+                                            gates::gen));
+    }
+  }();
+};
+
+using S_trap2 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                      gen2, stream_cond64<finish_at_pre_rec_trap>>;
+using stf2 = step<S_trap2>;
+static_assert(!stf2::fin0 && !stf2::fin1 && stf2::fin2 && !stf2::enter3);
+static_assert(!stf2::cont);
+static_assert(lw::pos_v(stf2::next::L) == 1);
+
 // ---------- G_FINISH 在 post_rec 置位：本来就到轮尾 ----------
 struct finish_at_post_rec {
   template <u8 W, u64 L, u64 U, class Obj>

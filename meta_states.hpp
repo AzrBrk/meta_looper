@@ -2,7 +2,7 @@
 
 #include "meta_states_looper.hpp"
 #include "meta_stream64.hpp"
-#include "meta_iostream.hpp"   // index_sequence_istream (args_at)
+#include "meta_iostream.hpp"   // stream_timer (args_at)
 
 #include <bit>       // std::countr_zero (set_suppression_timer)
 #include <utility>   // std::forward (args_at)
@@ -194,7 +194,12 @@ constexpr u64 set_suppression_timer(u64 word, u8 count) noexcept {
       word, count, static_cast<u8>(std::countr_zero(TargetBit)));
 }
 
-// ===== 7) Observe-exactly / args_at =====
+// ===== 7) exactly_at / ignore rounds / args_at =====
+
+// The raw Fns live in meta_stream64 (next to exactly_at); re-exported here so a
+// meta_states user can spell them without the stream namespace.
+using meta_stream64::ignore_for;
+using meta_stream64::ignore_rounds;
 
 // Observe exactly one round (POS == I) and stop right after. The condition is
 // the value-plane carrier (seed zero + the stream Fn); see AGENTS.md rule 9.
@@ -202,61 +207,36 @@ template <u64 I>
 using exactly_at_co = meta_loop64::window_condition<
     u64{0}, meta_stream64::stream_cond64<meta_stream64::exactly_at<I>>>;
 
+// ignore_rounds_co<First, Last, Mask> / ignore_for_co<I, Count, Mask>: the same
+// carrier shape for the ignore-rounds Fn, so either can be handed straight to
+// run<...> / looper<...> as a condition:
+//
+//   run<ignore_for_co<0, 2>, Receiver, Generator>
+//
+// The default Mask is G_CALL_RECEIVER: the generator still advances, nothing is
+// received, and no round is observed during the ignored range.
+template <u32 First, u32 Last, u8 Mask = meta_core64::gates::rec>
+using ignore_rounds_co = meta_loop64::window_condition<
+    u64{0}, meta_stream64::stream_cond64<
+                meta_stream64::ignore_rounds<First, Last, Mask>>>;
+
+template <std::size_t I, u8 count, u8 Mask = meta_core64::gates::rec>
+using ignore_for_co = meta_loop64::window_condition<
+    u64{0}, meta_stream64::stream_cond64<
+                meta_stream64::ignore_for<I, count, Mask>>>;
+
 // args_at<I>(args...) -> the I-th argument, preserving value category. The
-// index_sequence_istream drives exactly sizeof...(Tys) rounds; exactly_at_co<I>
-// observes only round I, and for_each_forward hands that round its argument.
+// stream_timer receiver drives exactly sizeof...(Tys) rounds (no index sequence
+// needed: it counts down one per round); exactly_at_co<I> observes only round I,
+// and for_each_forward hands that round its argument.
 template <u64 I, class... Tys>
 constexpr decltype(auto) args_at(Tys&&... args) {
-  return run<exactly_at_co<I>, meta_empty_o,
-             meta_iostream::index_sequence_istream<sizeof...(Tys)>>
+  return run<exactly_at_co<I>, meta_iostream::stream_timer<sizeof...(Tys)>>
       ::for_each_forward(
           [](auto, auto&& value) -> decltype(auto) {
             return std::forward<decltype(value)>(value);
           },
           std::forward<Tys>(args)...);
 }
-
-// ============================================================================
-// ignore_rounds<First, Last, Mask>
-//
-// 在【闭区间】[First, Last] 的每一轮里，把 Mask 指定的门位从条件返回的字里清掉；
-// 区间外原样放行（等价于回到默认门位）。
-//
-//   - 只有 POS 比较 + mask8 + 与或，没有 `?:` / `if constexpr` 分支；
-//   - Mask 是编译期常量，不产生任何新的模板实例化；
-//   - Mask 可取任意门位组合（gen / rec / obs / init / consume / fwd ...），
-//     不再有"最多两位"的限制。
-//
-// 语义提醒（门位在哪里被读）：
-//   gen / init / cont      -> pre_gen（窗口 0）
-//   rec / init / obs / consume -> pre_rec（窗口 2）
-//   obs 只影响"观察回调"，窗口 2 的 rec 照常把值收进接收器；
-//   cont 被清掉会当场结束本轮并停机。
-// ============================================================================
-template <meta_core64::u32 First, meta_core64::u32 Last,
-          meta_core64::u8 Mask = meta_core64::gates::rec>
-struct ignore_rounds {
-  static_assert(First <= Last, "ignore_rounds: First must not exceed Last");
-  static_assert(Mask != 0, "ignore_rounds: Mask must select at least one gate");
-
-  template <meta_core64::u8 Window, meta_core64::u64 L, meta_core64::u64 U,
-            meta_objects::meta_object_t Obj>
-  static constexpr meta_core64::u64 value = [] {
-    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
-    // 闭区间判定 -> 0xFF / 0x00，再与 Mask 相与，得到本轮的 drop 掩码。
-    const bool inside = (pos >= First) & (pos <= Last);
-    const meta_core64::u8 drop =
-        static_cast<meta_core64::u8>(Mask & meta_core64::mask8(inside));
-    return meta_stream64::ops::set_gates(meta_stream64::ops::yield(U),
-                                         meta_core64::u8{0}, drop);
-  }();
-};
-
-// 旧拼写的半开区间语义：[I, I + count)，count 必须 >= 1。
-template <std::size_t I, meta_core64::u8 count,
-          meta_core64::u8 Mask = meta_core64::gates::rec>
-using ignore_for = ignore_rounds<static_cast<meta_core64::u32>(I),
-                                 static_cast<meta_core64::u32>(I) + count - 1,
-                                 Mask>;
 
 }  // namespace meta_states

@@ -296,4 +296,41 @@ struct exactly_at {
   }();
 };
 
+// Ignore gates over a range of rounds: in every round of the CLOSED range
+// [First, Last] the gates selected by Mask are dropped from the requested
+// word; outside the range the request passes through unchanged (the default
+// gates). The `.co` carriers built on it live in meta_states.hpp.
+//
+//   - only a POS comparison, mask8 and and/or: no `?:`, no `if constexpr`;
+//   - Mask is a compile-time constant, so nothing new gets instantiated;
+//   - Mask may be any gate combination (gen / rec / obs / init / consume / fwd
+//     ...), not just one or two bits.
+//
+// Where the gates are read:
+//   gen / init / cont           -> pre_gen (window 0)
+//   rec / init / obs / consume  -> pre_rec (window 2)
+//   obs only gates the observe callback; window 2's rec still stores the value;
+//   clearing cont ends the round on the spot and halts the loop.
+template <meta_core64::u32 First, meta_core64::u32 Last,
+          u8 Mask = meta_core64::gates::rec>
+struct ignore_rounds {
+  static_assert(First <= Last, "ignore_rounds: First must not exceed Last");
+  static_assert(Mask != 0, "ignore_rounds: Mask must select at least one gate");
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+    // Closed-range test -> 0xFF / 0x00, and-ed with Mask: this round's drop.
+    const bool inside = (pos >= First) & (pos <= Last);
+    const u8 drop = static_cast<u8>(Mask & meta_core64::mask8(inside));
+    return ops::set_gates(ops::yield(U), u8{0}, drop);
+  }();
+};
+
+// Legacy half-open spelling: [I, I + Count), Count must be >= 1.
+template <std::size_t I, u8 Count, u8 Mask = meta_core64::gates::rec>
+using ignore_for = ignore_rounds<static_cast<meta_core64::u32>(I),
+                                 static_cast<meta_core64::u32>(I) + Count - 1,
+                                 Mask>;
+
 }  // namespace meta_stream64

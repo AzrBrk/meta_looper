@@ -26,12 +26,21 @@
 
 ## 当前状态
 
-- 沙盒已就位：`meta_objects` / `meta_invoke_protocols` / `meta_utilities` /
-  `meta_segment_bank` / `meta_iostream` 的副本 + `meta_isa32` / `meta_ufco` /
-  `meta_looper_step` / `meta_stream_ufco` / `loop_actions`（从旧 `meta_loop64` 抽出的
+- **根目录的 32 位那套已经整体搬进来了**（决定：UFCO 路线的类型实例化偏多，设计
+  还没定稿，先让根目录只保留 16 位 MAIL 跑主路径）：
+  - 从根目录移入：`meta_isa32.hpp` / `meta_ufco.hpp` / `meta_looper_step.hpp` /
+    `meta_stream_ufco.hpp`，以及它们的测试（isa32 / ufco_core / ufco_step / ufco_query /
+    ufco_program / stream_ufco / pause_receiver_demo）。
+  - 移入时把根目录较新的**概念约束**（`meta_object_t` / `meta_states_object_t` /
+    `meta_function_t`）补进了副本；`meta_looper_step` 仍用本沙盒的 `loop_actions`
+    与本地 `sel8`，不反向依赖根目录的 `meta_loop64` / `meta_core64`。
+- 沙盒其余件：`meta_objects` / `meta_invoke_protocols` / `meta_utilities` /
+  `meta_segment_bank` / `meta_iostream` 的副本 + `loop_actions`（从旧 `meta_loop64` 抽出的
   对象动作原语，避免拉进 16 位旧 ISA）。
-- 7 个测试在 `-I.` 下全绿（isa32 / ufco_core / ufco_step / ufco_query / ufco_program /
-  stream_ufco / pause_receiver_demo）。
+- 11 个测试在 `looper_core/` 下用 `-I.` 全绿（isa32 / isa32_v2 / ufco_core / ufco_step /
+  ufco_query / ufco_program / stream_ufco / pause_receiver_demo / hub_cmd / hub_round /
+  looper_hub）。
+- 位布局记录在 `design/04_isa.md` 第一节，设计理由在 `design/09_ufco_isa.md`。
 
 ## TODO
 
@@ -43,3 +52,5 @@
 6. [ ] 端口指令 `adv/init/recv` 提升；`step` 门位后处理缩减
 7. [ ] `stream_cond` 占 P1.r0、用户 cond 用 r1..r3；demo 迁移
 8. [ ] 旧路径（`meta_core64`/`meta_loop64`/`meta_stream64`）保留或删除的决策
+9. [ ] **实例化预算**：量出 32 位/UFCO 路径每轮的类型实例化，和 16 位对比，
+   把差距压到可接受再谈回到主路径

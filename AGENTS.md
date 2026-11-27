@@ -95,7 +95,8 @@
    - 以下位置**无法**用 concept 表达，必须在声明处写注释说明，不得当成漏约束：
      `meta_core64::communicate` 的 `Obj` 在本层只透传给 Fn、从不检查（core64 不依赖
      `meta_objects`），真实对象由 `meta_loop64` / `meta_states_looper` 绑定时约束；
-     允许 `void` 占位的参数（如 `meta_ufco` 的 `Obj = void`）不约束，占位不是元对象；
+     允许 `void` 占位的参数（如 `looper_core/meta_ufco.hpp` 的 `Obj = void`）不约束，
+     占位不是元对象；
      `meta_stream` 里 `Con = void` / `Branch = void` 这类由内部 `select_if_t` 兜底的占位参数
      同理。
    - **不符合 `meta_function_t` 的实参一律不允许进入元对象协议**：函数指针、非类类型、带

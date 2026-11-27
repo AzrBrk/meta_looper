@@ -9,6 +9,7 @@
 
 using namespace meta_states;
 using namespace meta_core64;
+using exp_utilities::exp_size;
 
 // ---- timer_target / no_timer_target: target carried as a type ----
 static_assert(timer_target<gates::rec>::bit == gates::rec);
@@ -75,5 +76,40 @@ consteval bool args_at_values() {
   return true;
 }
 static_assert(args_at_values());
+
+// ---- ignore_rounds / ignore_for: gates dropped over a range of rounds ----
+// [1, 2] ignores the REC gate; outside the range the default gates pass through.
+constexpr u64 L_pos1 = lw::make(gates::defaults, 0, 0, 0, 1);
+constexpr u64 L_pos3 = lw::make(gates::defaults, 0, 0, 0, 3);
+static_assert(
+    meta_stream64::ops::gates_of(
+        ignore_for<1, 2>::value<u8{2}, L_pos1, u64{0}, meta_empty_o>) ==
+    static_cast<u8>(gates::defaults & ~gates::rec));
+static_assert(
+    meta_stream64::ops::gates_of(
+        ignore_for<1, 2>::value<u8{2}, L_pos3, u64{0}, meta_empty_o>) ==
+    gates::defaults);
+// The legacy half-open spelling is the closed range [I, I + Count - 1].
+static_assert(std::is_same_v<ignore_for<2, 3>, ignore_rounds<2, 4>>);
+static_assert(std::is_same_v<ignore_for<2, 1, gates::obs>,
+                             ignore_rounds<2, 2, gates::obs>>);
+
+// ---- ignore_for_co / ignore_rounds_co: the carrier entries ----
+static_assert(meta_loop64::window_condition_t<ignore_for_co<0, 2>>);
+static_assert(meta_loop64::window_condition_t<ignore_rounds_co<0, 2>>);
+
+using jostream_co = meta_iostream::meta_jostream<exp_utilities::exp_list<>>;
+using gen3 = meta_iostream::index_sequence_istream<3>;
+using plain_co = meta_loop64::window_condition<u64{0},
+                                               meta_stream64::stream_cond64<>>;
+// Without a condition the three-element source is received three times.
+static_assert(exp_size<typename run<plain_co, jostream_co, gen3>::type::to_t> ==
+              3);
+// Ignoring rounds 0..1 leaves only round 2, ignoring round 1 leaves 0 and 2.
+static_assert(
+    exp_size<typename run<ignore_for_co<0, 2>, jostream_co, gen3>::type::to_t> ==
+    1);
+static_assert(exp_size<typename run<ignore_rounds_co<1, 1>, jostream_co,
+                                    gen3>::type::to_t> == 2);
 
 int main() { return 0; }
