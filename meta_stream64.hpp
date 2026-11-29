@@ -57,14 +57,26 @@ constexpr u64 user(u64 word, u64 bits) noexcept {
   return meta_core64::uw::with_user(word, bits);
 }
 
+// Stage a gate pulse for a window of the current round (f_delay_gates).
+// `stage` is the target window 0..3, `keep` extends it to the rest of the
+// round, `communicate` says whether that window still runs the handshake.
+constexpr u64 delay_gates(u64 word, u8 stage, u8 g, bool keep,
+                          bool communicate) noexcept {
+  return meta_core64::uw::with_mail(
+      word, meta_core64::isa::delay(stage, g, keep, communicate));
+}
+
 // Gates a word is asking for, whatever instruction it carries.
 constexpr u8 gates_of(u64 word) noexcept {
   const u16 mail = meta_core64::uw::mail_v(word);
+  const u16 arg = static_cast<u16>((mail >> 3) & 0x1FFF);
   const u8 family = static_cast<u8>(mail & 0x7);
-  const u8 arg = static_cast<u8>((mail >> 3) & 0xFF);
   const bool explicit_gates = (family == meta_core64::isa::f_gates) |
                               (family == meta_core64::isa::f_gates_arm);
-  return select8(explicit_gates, arg, meta_core64::gates::defaults);
+  return select8(family == meta_core64::isa::f_delay_gates,
+                 static_cast<u8>((arg >> 2) & 0xFF),
+                 select8(explicit_gates, static_cast<u8>(arg),
+                         meta_core64::gates::defaults));
 }
 
 // Adjust the requested gates: `add` is OR-ed in, `drop` is cleared.

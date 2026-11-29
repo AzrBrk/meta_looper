@@ -8,10 +8,21 @@
 // to the looper word. The gates decide whether the generator advances / the
 // receiver runs; the post_rec gates decide whether the loop continues.
 //
+// f_delay_gates stages a gate pulse for a window of the same round: the target
+// window (and, with `keep`, the rest of the round) seeds from that instruction
+// instead of NOP, and `communicate = 0` turns the handshake off for it - the
+// condition Fn is then never instantiated for that window.
+//
 // G_FINISH truncates the window chain: once a window sets it, the remaining
 // windows are not entered at all, so their `communicate` (and therefore the
 // condition Fn instantiated for their object) never happens. The round tail
 // already selects the finishing window's gates, so nothing is lost.
+//
+// Truncation is instantiation saving only: `observed` / `consume` are read from
+// the round's own gate byte (pre_rec when it ran, otherwise the window that
+// ended the round), so FINISH and the non-communicating f_delay_gates windows
+// never change what a for_each / for_each_forward callback is asked to do
+// (AGENTS.md rule 10).
 //
 // Layering: this is the LOOP layer. It knows words, gates, and the meta-object
 // protocol - it does NOT know about streams. The condition is whatever Fn the
@@ -99,24 +110,89 @@ constexpr u64 settle(u64 looper, u64 user_word) noexcept {
   return meta_core64::apply(looper, uw::mail_v(user_word));
 }
 
-// One window of the round. `Enter == false` means an earlier window already
-// finished the round: no handshake is run, so `communicate` is never
-// instantiated for this window's object, and neither word changes. The round
-// tail selects the finishing window's result anyway (meta_states_looper.md §12
-// lists the truncation points).
-template <bool Enter, u64 Looper, u64 PrevRequest,
-          meta_objects::meta_object_t Obj, window_fn_t Fn>
+// ===== f_delay_gates: a gate pulse staged for a window of this round =====
+inline constexpr u16 mail_nop = isa::encode(isa::f_nop, 0);
+
+// A delay instruction reaching its stage window IS that window's pulse; one
+// staged for a later window must leave its staging window alone (NOP pulse).
+constexpr u16 settled_mail(u16 mail, u8 window) noexcept {
+  const bool future = isa::is_delay(mail) && (isa::delay_stage(mail) > window);
+  return meta_core64::select16(future, mail_nop, mail);
+}
+
+// The pending delay covers `window` once its stage window is reached (a stage
+// that already passed applies at the window that stages it).
+constexpr bool delay_fires(u16 mail, bool has_delay, u8 window) noexcept {
+  return has_delay && (isa::delay_stage(mail) <= window);
+}
+// It stays pending while still waiting for its stage window, or when `keep`
+// makes it the policy for the rest of the round.
+constexpr bool delay_survives(u16 mail, bool has_delay, u8 window) noexcept {
+  return has_delay &&
+         ((isa::delay_stage(mail) > window) || isa::delay_keep(mail));
+}
+// `communicate = 0` turns the handshake off for the windows the delay covers.
+constexpr bool delay_negotiates(u16 mail, bool has_delay, u8 window) noexcept {
+  return !delay_fires(mail, has_delay, window) || isa::delay_communicate(mail);
+}
+constexpr u16 delay_seed(u16 mail, bool has_delay, u8 window) noexcept {
+  return meta_core64::select16(delay_fires(mail, has_delay, window), mail,
+                               mail_nop);
+}
+
+// Pending delay after `window`: a freshly staged instruction replaces the
+// pending one, and either way it only survives when it still has windows left
+// to cover - waiting for a future stage window, or `keep` extending it to the
+// rest of the round. A stage that already passed therefore applies at the
+// staging window and is not carried on.
+constexpr u16 next_delay_mail(u16 staged_mail, bool staged,
+                              u16 pending) noexcept {
+  return meta_core64::select16(staged, staged_mail, pending);
+}
+constexpr bool next_delay_has(u16 mail, bool staged, bool has_pending,
+                              u8 window) noexcept {
+  return (staged || has_pending) && delay_survives(mail, true, window);
+}
+
+// One window of the round.
+//   Enter     : false when an earlier window finished the round; a truncated
+//               window runs neither the handshake nor `apply`, and its object
+//               is never instantiated (meta_states_looper.md §12).
+//   Negotiate : false when a pending f_delay_gates instruction covers this
+//               window and asks for no handshake - `communicate` is then not
+//               instantiated for this window's object at all.
+//   Seed      : the mail the window starts from (NOP, or the staged delay).
+// `request` is the raw word the handshake produced (so the step can tell a
+// freshly staged delay); `word` is the settled one the next window inherits.
+template <bool Enter, bool Negotiate, u8 Window, u16 Seed, u64 Looper,
+          u64 PrevRequest, meta_objects::meta_object_t Obj, window_fn_t Fn>
 struct window_exchange {
   static constexpr u64 request = PrevRequest;
+  static constexpr u64 word    = PrevRequest;
   static constexpr u64 looper  = Looper;
+  static constexpr bool staged = false;
 };
 
-template <u64 Looper, u64 PrevRequest, meta_objects::meta_object_t Obj,
-          window_fn_t Fn>
-struct window_exchange<true, Looper, PrevRequest, Obj, Fn> {
+template <bool Negotiate, u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
+          meta_objects::meta_object_t Obj, window_fn_t Fn>
+struct window_exchange<true, Negotiate, Window, Seed, Looper, PrevRequest, Obj,
+                       Fn> {
+  static constexpr u64 seed_word = uw::with_mail(PrevRequest, Seed);
   static constexpr u64 request =
-      meta_core64::communicate<Looper, PrevRequest, Obj, Fn>();
-  static constexpr u64 looper = settle(Looper, request);
+      meta_core64::communicate<Looper, seed_word, Obj, Fn>();
+  static constexpr u16 settled = settled_mail(uw::mail_v(request), Window);
+  static constexpr u64 word    = uw::with_mail(request, settled);
+  static constexpr u64 looper  = settle(Looper, settled);
+  static constexpr bool staged = true;
+};
+
+template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
+          meta_objects::meta_object_t Obj, window_fn_t Fn>
+struct window_exchange<true, false, Window, Seed, Looper, PrevRequest, Obj, Fn> {
+  static constexpr u64 request = uw::with_mail(PrevRequest, Seed);
+  static constexpr u64 word    = request;
+  static constexpr u64 looper  = settle(Looper, settled_mail(Seed, Window));
+  static constexpr bool staged = false;
 };
 
 template <class S>
@@ -125,16 +201,28 @@ struct step {
   using cond = Fn;   // the condition is whatever the state carries
 
   // Each window starts a fresh mail slot: the condition re-issues its policy
-  // every window instead of inheriting the previous window's ACK.
-  static constexpr u16 mail_nop = isa::encode(isa::f_nop, 0);
+  // every window instead of inheriting the previous window's ACK. A window that
+  // a pending f_delay_gates instruction covers seeds with that instruction
+  // instead of NOP. The pending slot is one u16 + one bool per round.
 
-  // window 0: pre_gen sees the generator
+  // window 0: pre_gen sees the generator. No delay can be pending on entry, so
+  // this window always negotiates.
   static constexpr u64 L0 = lw::with_window(S::L, 0);
   static constexpr u64 U0 = uw::with_mail(S::U, mail_nop);
-  static constexpr u64 R0 =
-      meta_core64::communicate<L0, U0, typename S::gen, cond>();
-  static constexpr u64 L0a = settle(L0, R0);
+  using w0 =
+      window_exchange<true, true, 0, mail_nop, L0, U0, typename S::gen, cond>;
+  static constexpr u64 R0 = w0::word;
+  static constexpr u64 L0a = w0::looper;
   static constexpr u8 g0 = lw::gates_v(L0a);
+
+  // Pending delay entering the next window: a freshly staged instruction
+  // replaces the pending one; otherwise it survives only while it still waits
+  // for its stage window, or when `keep` extends it to the rest of the round.
+  static constexpr bool staged0 =
+      w0::staged && isa::is_delay(uw::mail_v(w0::request));
+  static constexpr u16 delay1 = next_delay_mail(uw::mail_v(w0::request), staged0,
+                                                u16{0});
+  static constexpr bool has_delay1 = next_delay_has(delay1, staged0, false, 0);
 
   // G_CONTINUE is the master gate; G_FINISH ends the round at the window that
   // sets it (later windows are never entered, the bit is consumed at the round
@@ -147,11 +235,13 @@ struct step {
                                    typename S::gen>::type;
 
   // window 1: post_gen sees the advanced generator; skipped when window 0
-  // finished the round.
+  // finished the round. A pending delay may also suppress its handshake.
+  static constexpr u16 seed1 = delay_seed(delay1, has_delay1, 1);
   static constexpr u64 L1 = lw::with_window(L0a, 1);
-  static constexpr u64 U1 = uw::with_mail(R0, mail_nop);
-  using w1 = window_exchange<!fin0, L1, U1, gen1, cond>;
-  static constexpr u64 R1 = w1::request;
+  static constexpr u64 U1 = uw::with_mail(R0, seed1);
+  using w1 = window_exchange<!fin0, delay_negotiates(delay1, has_delay1, 1), 1,
+                             seed1, L1, U1, gen1, cond>;
+  static constexpr u64 R1 = w1::word;
   static constexpr u64 L1a = w1::looper;
   static constexpr u8 g1_raw = lw::gates_v(L1a);
   static constexpr bool fin1 = enter1 && (g1_raw & gates::finish) != 0;
@@ -163,12 +253,22 @@ struct step {
       static_cast<u8>(~meta_core64::select8(halt1, gates::stop_mask, u8{0}));
   static constexpr u8 g1 = static_cast<u8>(g1_raw & mask1);
 
+  static constexpr bool staged1 =
+      w1::staged && isa::is_delay(uw::mail_v(w1::request));
+  static constexpr u16 delay2 =
+      next_delay_mail(uw::mail_v(w1::request), staged1, delay1);
+  static constexpr bool has_delay2 =
+      next_delay_has(delay2, staged1, has_delay1, 1);
+
   // window 2: pre_rec sees the receiver, and its gates decide the receive;
   // skipped when window 0 or 1 finished the round.
+  static constexpr u16 seed2 = delay_seed(delay2, has_delay2, 2);
   static constexpr u64 L2 = lw::with_window(L1a, 2);
-  static constexpr u64 U2 = uw::with_mail(R1, mail_nop);
-  using w2 = window_exchange<!fin0 && !fin1, L2, U2, typename S::rec, cond>;
-  static constexpr u64 R2 = w2::request;
+  static constexpr u64 U2 = uw::with_mail(R1, seed2);
+  using w2 = window_exchange<!fin0 && !fin1,
+                             delay_negotiates(delay2, has_delay2, 2), 2,
+                             seed2, L2, U2, typename S::rec, cond>;
+  static constexpr u64 R2 = w2::word;
   static constexpr u64 L2a =
       lw::with_gates(w2::looper,
                      static_cast<u8>(lw::gates_v(w2::looper) & mask1));
@@ -181,12 +281,22 @@ struct step {
   static constexpr bool fin2 = enter2 && (g2 & gates::finish) != 0;
   static constexpr bool enter3 = enter2 && !fin2;
 
+  static constexpr bool staged2 =
+      w2::staged && isa::is_delay(uw::mail_v(w2::request));
+  static constexpr u16 delay3 =
+      next_delay_mail(uw::mail_v(w2::request), staged2, delay2);
+  static constexpr bool has_delay3 =
+      next_delay_has(delay3, staged2, has_delay2, 2);
+
   // window 3: post_rec sees the updated receiver; its gates decide the loop.
   // Skipped when an earlier window finished the round.
+  static constexpr u16 seed3 = delay_seed(delay3, has_delay3, 3);
   static constexpr u64 L3 = lw::with_window(L2a, 3);
-  static constexpr u64 U3 = uw::with_mail(R2, mail_nop);
-  using w3 = window_exchange<!fin0 && !fin1 && !fin2, L3, U3, rec1, cond>;
-  static constexpr u64 R3 = w3::request;
+  static constexpr u64 U3 = uw::with_mail(R2, seed3);
+  using w3 = window_exchange<!fin0 && !fin1 && !fin2,
+                             delay_negotiates(delay3, has_delay3, 3), 3,
+                             seed3, L3, U3, rec1, cond>;
+  static constexpr u64 R3 = w3::word;
   static constexpr u64 L3a = w3::looper;
   static constexpr bool halt2 = !enter3 || (g2 & gates::cont) == 0;
   static constexpr u8 mask2 =
@@ -205,11 +315,22 @@ struct step {
   // whose pre_rec window never ran stays forward.
   static constexpr bool fwd_ = !enter2 || (g2 & gates::fwd) != 0;
   static constexpr bool swap_ = !fwd_ && cont;
-  // Raw pre_rec OBS, before the post_rec CONT gate. The pipe uses this so a
-  // dying flush round (UpstreamDied clears CONT in post_rec) is still observed.
-  static constexpr bool obs = enter2 && (g2 & gates::obs) != 0;
+  // Gates that carry this round's callback decision. They are pre_rec's when it
+  // ran; a round truncated by G_FINISH (or one whose pre_rec window is covered
+  // by a non-communicating f_delay_gates instruction) has no pre_rec handshake,
+  // so the window that ended the round supplies them instead.
+  //
+  // Truncation is an instantiation-saving device: it must never change what the
+  // round asks the callback to do. OBS + CONT decide whether for_each /
+  // for_each_forward runs the callback, CONSUME decides whether for_each_forward
+  // takes an argument, and only the round's own gate byte can clear them
+  // (AGENTS.md rule 10).
+  static constexpr u8 decide_g = enter2 ? g2 : final_g;
+  // Raw OBS, before the post_rec CONT gate. The pipe uses this so a dying flush
+  // round (UpstreamDied clears CONT in post_rec) is still observed.
+  static constexpr bool obs = (decide_g & gates::obs) != 0;
   static constexpr bool observed = obs && cont;
-  static constexpr bool consume = enter2 && (g2 & gates::consume) != 0;
+  static constexpr bool consume = (decide_g & gates::consume) != 0;
 
   // Accounting happens once per round, from the window that actually ended it.
   // G_FINISH and G_FORWARD are one-shot: both are consumed at the round tail.

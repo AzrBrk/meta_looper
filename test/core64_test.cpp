@@ -32,6 +32,44 @@ consteval bool isa_checks() {
 }
 static_assert(isa_checks());
 
+// ---------------- f_delay_gates ----------------
+consteval bool delay_checks() {
+  constexpr u16 m = isa::delay(2, 0x0D, false, false);
+  static_assert(isa::valid(m));
+  static_assert(isa::is_delay(m) && !isa::is_gates(m) && !isa::is_nop(m));
+  static_assert(isa::delay_stage(m) == 2);
+  static_assert(isa::delay_gates(m) == 0x0D);
+  static_assert(!isa::delay_keep(m) && !isa::delay_communicate(m));
+
+  constexpr u16 flags = isa::delay(0, gates::defaults, true, true);
+  static_assert(isa::valid(flags));
+  static_assert(isa::delay_keep(flags) && isa::delay_communicate(flags));
+  static_assert(isa::delay_stage(flags) == 0);
+
+  // Same gate rule as GATES: REC/GEN need CONT.
+  static_assert(!isa::valid(isa::delay(1, gates::rec, false, true)));
+
+  constexpr u64 d = isa::decode(m);
+  static_assert(isa::d_family_v(d) == isa::f_delay_gates);
+  static_assert(isa::d_gates_v(d) == 0x0D);
+  static_assert(isa::d_rebuild_v(d) && !isa::d_arm_v(d));
+  static_assert(isa::d_target_v(d) == 2);   // stage window
+
+  // keep / communicate / stage are part of the request identity.
+  static_assert(isa::key_of(m) != isa::key_of(isa::delay(2, 0x0D, true, false)));
+  static_assert(isa::key_of(m) != isa::key_of(isa::delay(2, 0x0D, false, true)));
+  static_assert(isa::key_of(m) != isa::key_of(isa::delay(1, 0x0D, false, false)));
+
+  // apply() is structural: it rebuilds the gates byte and touches nothing else.
+  constexpr u64 L = lw::make(gates::defaults, 1, 0, 0, 9);
+  constexpr u64 a = apply(L, m);
+  static_assert(lw::gates_v(a) == 0x0D);
+  static_assert(lw::window_v(a) == 1 && lw::pos_v(a) == 9);
+  static_assert(reason_of(L, m) == isa::reason_ok);
+  return true;
+}
+static_assert(delay_checks());
+
 // ---------------- apply ----------------
 consteval bool apply_checks() {
   constexpr u64 L0 = lw::make(0xAA, 2, 0, 0, 41);

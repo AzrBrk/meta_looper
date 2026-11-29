@@ -224,6 +224,12 @@ LSB    A0      A1      A2      A3      A4      A5      A6      A7   MSB
 `OBS` 与 `REC` **正交**：`REC` 置位、`OBS` 清零 = 静默接收（`exactly_at` 的语义）。
 `skip()` = 清 `REC|OBS`；`yield()` = 置 `REC|OBS`，与旧 `SkipMask` 语义一致。
 
+`OBS` / `CONT` / `CONSUME` 是**回调语义位**：`for_each` / `for_each_forward` 是否调用
+回调只看 `OBS` + `CONT`，是否消费一个实参只看 `CONSUME`。能改它们的只有：用户自己的
+门位字节（`NOP` 默认全集 / `GATES` / `GATES_ARM` / `DELAY_GATES` 的 rebuild）、用户装在
+这三位上的压制计时器、以及用户先清 `CONT` 后引擎 latch 的 halt。`G_FINISH` 截断、
+`DELAY_GATES` 的 `communicate = 0` 短路都不得改变它们（AGENTS.md 规则 10）。
+
 ### 指令表
 
 | opcode | 名称 | 约束 |
@@ -233,7 +239,8 @@ LSB    A0      A1      A2      A3      A4      A5      A6      A7   MSB
 | 2 | `TIMER` | `count ≥ 1` |
 | 3 | `GATES_ARM` | `count ∈ [1,3]`（更长计数走 `TIMER`） |
 | 4 | `ACK` | 仅 looper 写（回执） |
-| 5..7 | `EXT` | 未注册，使用即 `static_assert` |
+| 5 | `DELAY_GATES` | `REC/GEN` 需 `CONT`；`A12 = 0` |
+| 6..7 | `EXT` | 未注册，使用即 `static_assert` |
 
 16 位编码装表总是与门位同一条指令（`GATES_ARM`），**没有**独立的 `ARM` / `ARM2`：
 一条指令装两个槽需要的位宽超出 13 位 `ARG`，只有 32 位的 `ARM2` / `GATES_ARM2` 提供。
@@ -297,12 +304,46 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
 
 `A0..A7` = 被接受请求最终的门位镜像（`GATES`/`GATES_ARM` 的掩码、`NOP` 的默认全集、`TIMER` 为 0），`A8..A9` = `reason`，`A10` = 槽 0 在计时，`A11` = 槽 1 在计时，`A12` = 0。只有 looper 写这个字。
 
-**EXT（opcode 5..7）**
+**DELAY_GATES（opcode 5）** —— 把一条门位脉冲预置到**本轮**的某个窗口
+
+```
+bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
+    +-----------+-------+---------------------------+----+----+-------+
+    |    101    | stage |        gates A2..A9       |keep| com|   0   |
+    +-----------+-------+---------------------------+----+----+-------+
+```
+
+`A0..A1` = `stage_window`（目标窗口 0..3）；`A2..A9` = 8 位门位掩码；
+`A10` = `keep`；`A11` = `communicate`；`A12` = 0。
+约束与 `GATES` 相同：`REC`/`GEN` 置位时必须同时置 `CONT`。
+
+语义由 `meta_loop64::step` 执行（说明见 `meta_states_looper.md` §12.5）：
+
+- 在窗口 `w` 发出：`stage <= w` 时这条脉冲在**发出窗口**当场生效；否则发出窗口
+  自己按默认脉冲结算（等同 `NOP`），指令进入 step 的待用槽（一个 `u16` + 一个 `bool`）。
+- 从 `stage` 窗口起，该窗口的种子指令换成这条 `DELAY_GATES`，门位就是 `gates`
+  字节；`keep = 1` 一直覆盖到本轮最后一个窗口，`keep = 0` 只覆盖它首次生效的那一个窗口。
+- `keep = 1` 时这条字节是**本轮剩余窗口的固化门位**：`OBS` / `CONT` / `CONSUME`
+  三个语义位也由它决定（回调是否调用、循环是否继续、是否消费一个实参），
+  `communicate = 0` 短路的只是握手，不是语义。
+- `communicate = 1`：该窗口照常握手，`DELAY_GATES` 先 `apply`、用户指令叠加在它上面
+  （用户 Fn 看到 `L` 里已经是这套门位，`ACK` 的 `mirror` 也回显这套门位；返回原字即
+  "接受"）。`communicate = 0`：该窗口**完全不实例化** `communicate`，直接按这条指令结算。
+  两种情况下 `OBS` / `CONT` / `CONSUME` 都按这条指令的字节参与 `for_each` 判定：
+  短路只省实例化，不改回调语义（AGENTS.md 规则 10）。
+- 一轮只保留一条待用指令：后发的覆盖先发的；指令**不跨轮**。
+
+门位字节是**完整脉冲**：`FWD`（单向，轮尾消费）、`CONT`（总闸）不会自动继承，
+与 `ops::skip()` 必须显式重发 `FWD` 同理。`communicate = 0` 跳过的不仅是用户 Fn，
+还有该窗口的流规则（`stream_cond64` 的 `eol` / 计时器判定）；需要它们就保留
+`communicate = 1`。
+
+**EXT（opcode 6..7）**
 
 ```
 bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
     +-----------+---------------------------------------------------+
-    |  101..111 |                    unregistered                   |
+    |  110..111 |                    unregistered                   |
     +-----------+---------------------------------------------------+
 ```
 
@@ -324,6 +365,8 @@ consteval bool valid(u16 mail);    // 整个指令字，纯布尔掩码
 consteval u64  decode(u16 mail);   // 打包成一个 u64：
                                    //  0..7 gates, 8..15 count, 16..23 target,
                                    //  24..31 family, 32 rebuild, 33 arm, 40..47 reason
+                                   //  DELAY_GATES：count = keep|communicate，
+                                   //               target = stage 窗口（只为请求标识）
 constexpr u8 d_gates_v(u64);       // 全是移位/掩码访问
 constexpr u8 d_count_v(u64);
 constexpr u8 d_family_v(u64);
@@ -331,7 +374,7 @@ constexpr bool d_arm_v(u64);
 ```
 
 没有 `decoded` 结构体、没有 `decode<>` 模板：**N 条指令既不会产生 N 个类型，也不会产生 N 个复合值**；
-调用点用 `static_assert(isa::valid(family, arg))` 校验。
+调用点用 `static_assert(isa::valid(mail))` 校验。
 
 ### 语义规则
 
@@ -341,6 +384,8 @@ constexpr bool d_arm_v(u64);
 3. **组合用专用 opcode**：需要同时表达时新增指令（如 `GATES_ARM`），不扩宽信箱。
 4. **越界即编译错误**：所有约束 `static_assert`，不做截断。
 5. **一条/窗口**：单槽信箱每窗口最多一条请求；`communicate` 允许若干次往返（见 05）。
+6. **预置不改变语义**：`DELAY_GATES` 只是把同一条门位脉冲挪到本轮另一个窗口执行，
+   解码仍然是"重建门位"，没有第二套门位规则；跳不跳握手由 `communicate` 位决定。
 
 ## 待定
 
@@ -349,8 +394,10 @@ constexpr bool d_arm_v(u64);
 - 32 位（沙盒）：`EXT`（FAMILY 9..15）是否开放给外部 trait（还是永久保留）。
 - 32 位（沙盒）：`QACK` 的打包没有宽度校验（`reply_for` 直接移位拼接），是否需要
   在 `valid()` 或 `consteval` 里卡住「字段总宽 ≤ 28」；`reason` 目前恒为 0，是否启用 1/2/3。
-- 16 位：`EXT` 三个 opcode 是否开放给外部 trait（还是永久保留）。
+- 16 位：`EXT` 两个 opcode 是否开放给外部 trait（还是永久保留）。
 - 16 位：`NOP` 默认门位是否包含 `OBS`（当前方案：包含）。
+- 16 位：`DELAY_GATES` 是否需要跨轮持久（`keep` 目前只在本轮内；跨轮要把待用槽放进
+  `meta_loop64::state`）。
 
 ## 关联
 

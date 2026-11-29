@@ -64,6 +64,25 @@ static_assert(lw::target0_v(L_arm) == static_cast<u8>(std::countr_zero(gates::re
 static_assert(lw::gates_v(L_arm) == (gates::defaults & ~gates::rec));  // same-window suppression
 static_assert(effective(L_arm) == (gates::defaults & ~gates::rec));
 
+// ---- suppression timers may clear OBS / CONT / CONSUME (user-controlled) ----
+// A timer is the user's own way to drop a gate: `apply` clears the target bit
+// from the rebuilt gates byte, and the callback decision follows that byte
+// (AGENTS.md rule 10). Arm a 1-round timer on OBS before round 0: round 0 is not
+// observed, and OBS is back once the slot ticks to zero.
+constexpr u64 L_obs_suppressed =
+    apply(lw::make(gates::defaults, 0, 0, 0, 0),
+          uw::mail_v(set_suppression_timer<gates::obs>(uw::make(0, 0), 1)));
+
+using timer_gen = meta_iostream::index_sequence_istream<2>;
+using S_obs_timer = meta_loop64::state<L_obs_suppressed, 0,
+                                       meta_iostream::meta_iterator, timer_gen,
+                                       meta_stream64::unchanged>;
+using st_timer = meta_loop64::step<S_obs_timer>;
+static_assert(!st_timer::observed);   // OBS 被计时器吃掉
+static_assert(st_timer::cont);        // 其它门位不受影响
+using st_timer2 = meta_loop64::step<typename st_timer::next>;
+static_assert(st_timer2::observed);   // 到期后恢复
+
 // ---- exactly_at_co / args_at: the I-th argument, value category intact ----
 static_assert(std::is_same_v<decltype(args_at<1>(1, 2.5, 'k')), double&&>);
 static_assert(std::is_same_v<decltype(args_at<2>(1, 2.5, 'k')), char&&>);

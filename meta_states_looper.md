@@ -365,8 +365,23 @@ run<cond, recv, gen>::for_each(f, args...)
 ```
 
 只在被观察的轮次调用 `f`，不是每个窗口调用一次，也不是每轮必调。
-观察要求窗口①进入、窗口③有效的 `G_CONTINUE | G_NOT_SKIP` 都置位，
-以及窗口④后的有效 `G_CONTINUE` 仍置位。
+**回调是否执行只由本轮门位字节里的 `OBS` 和 `CONT` 决定**：`OBS` 置位、且本轮的
+`CONT` 有效时调用；引擎的其它行为（`G_FINISH` 截断、`f_delay_gates` 的
+`communicate = 0` 短路、chunk 边界）都**只允许省实例化**，不得改变这个判定
+（AGENTS.md 规则 10）。
+
+"本轮门位字节"的来源：窗口③（`pre_rec`）跑过就用窗口③的门位；被 `G_FINISH` 截断、
+或窗口③被一条不握手的 `f_delay_gates` 覆盖时，用**结束本轮的那个窗口**的门位
+（`meta_loop64::step` 的 `decide_g`）。所以 `G_FINISH` 只是"提前收尾"，不是
+"跳过回调"。
+
+能清掉 `OBS` / `CONT` / `CONSUME` 的只有用户自己的东西：
+
+1. 用户指令里的门位字节（`NOP` 的默认全集、`GATES`、`GATES_ARM`、`DELAY_GATES` 的 rebuild）；
+2. 用户装的压制计时器（`set_suppression_timer<Bit>`，`Bit` 正好是这三位之一时）；
+3. 用户更早的窗口清掉 `CONT` 之后、被引擎 latch 住的 halt。
+
+引擎默认的 rebuild / 短路一律照抄用户字节，不会"顺手"把这三个门位清掉。
 
 `f` 的第一个参数一般是当前状态类型对象，后面跟着你传入的额外参数。
 
@@ -378,8 +393,11 @@ run<cond, recv, gen>::for_each_forward(f, first, rest...)
 
 它按轮次消费位置参数：本轮回调使用 `first`，下一轮使用下一个参数。
 默认 **跳过回调的轮次也消耗一个参数**，保留 `args_at` 等逐轮定位行为。
+**是否消耗一个实参只由本轮门位字节里的 `CONSUME` 决定**（`meta_loop64::step` 的
+`consume`），与 `OBS`、`G_FINISH` 截断、`f_delay_gates` 短路无关。
 关闭 `G_CONSUME` 时，本轮保留当前参数（即使本轮执行了回调）；下一轮仍收到它。
-looper 与 `G_NOT_SKIP` 一样在窗口③采样该位的 effective 值，跨 chunk 也遵守这一规则。
+取样的门位字节和 `OBS` 同源（窗口③跑过用它，否则用结束本轮的窗口），跨 chunk 也遵守
+这一规则。
 pipe 的回调属于整条管道，参数消费由本轮 `main_out` flags 中的 `G_CONSUME` 控制，
 不是由任意节点的同名门决定。
 参数耗尽会结束运行期回调展开，但不会替无界的编译期递归建立停止条件。
@@ -565,7 +583,102 @@ looper_controlled_bit<Target>
 FINISH 重的轮次编译更快。
 
 实际进入的结束窗口负责 position 加 1、tick 和阶段复位；被截断的窗口不再重复结转。
-`G_FINISH` 本身不是跳过回调的门，是否回调仍取决于观察条件。
+`G_FINISH` 本身不是跳过回调的门：本轮回调仍由 `OBS` + `CONT` 决定、实参消耗仍由
+`CONSUME` 决定，门位从**结束本轮的那个窗口**取（`meta_loop64::step::decide_g`）。
+换句话说，截断只省实例化，不改变运行期语义；要关回调请自己清 `OBS`/`CONT`
+（AGENTS.md 规则 10）。
+
+---
+
+## 12.5 f_delay_gates：把门位脉冲预置到本轮某个窗口
+
+一条 `GATES` 只能决定**发出它的那个窗口**。想把决定留给本轮后面的窗口（例如在
+`pre_gen` 判定"这一轮不接收"，让 `pre_rec` 照此执行），可以在 `pre_rec` 再判一次
+（代价是那一窗口再实例化一次条件），也可以用 `f_delay_gates` 把门位**预置**下去：
+被预置的窗口可以**完全不跑握手**，于是那个窗口的条件 Fn 根本不会被实例化。
+
+### 编码
+
+`family = 5`（`meta_core64::isa::f_delay_gates`），ARG 13 位：
+
+```
+A0..A1  stage_window   目标窗口 0..3
+A2..A9  gates          8 位门位掩码（与 GATES 同一套，REC/GEN 需 CONT）
+A10     keep           1 = 覆盖到本轮结束；0 = 只覆盖首次生效的那个窗口
+A11     communicate    1 = 该窗口照常握手；0 = 该窗口不握手
+A12                    保留，必须 0
+```
+
+构造用 `meta_stream64::ops::delay_gates(word, stage, gates, keep, communicate)`，
+它返回带着这条指令的 user word（`isa::delay(...)` 只给 16 位 mail）。
+
+### step 里的待用槽
+
+`meta_loop64::step` 每轮维护一个 `u16` 待用指令加一个 `bool`（`delay1/2/3` /
+`has_delay1/2/3`），规则只有四条：
+
+| 情形 | 结果 |
+|---|---|
+| `stage <= 发出窗口` | 当场在发出窗口生效（发出窗口就是它的目标窗口） |
+| `stage > 发出窗口` | 发出窗口按默认脉冲结算（等同 `NOP`），指令进待用槽 |
+| 待用指令覆盖的窗口 | 该窗口的种子 mail 换成这条指令，门位就是 `gates` 字节 |
+| 之后又发一条 | 覆盖待用槽里那条（一轮只保留一条） |
+
+`keep = 0` 时，待用指令在"首次生效的那个窗口"之后立即清掉；`keep = 1` 时一直覆盖到
+窗口 3。**指令不跨轮**：`step` 的窗口 0 永远从 `NOP` 起，`state` 里没有这个槽。
+
+### keep = 1：固化门位（含三个语义位）
+
+`keep = 1` 的那条字节就是**本轮剩余窗口的固化门位**，不是只冻结 `REC/GEN` 之类的执行位：
+
+- `OBS` / `CONT` / `CONSUME` 三个**语义位**同样由它决定——回调是否调用（`OBS`+`CONT`）、
+  循环是否继续（`CONT`）、`for_each_forward` 是否取一个实参（`CONSUME`），
+  与被覆盖的窗口握不握手无关；
+- `communicate = 0` 短路掉的只是握手（省实例化），**不会**把这三位复位成"默认开"或
+  "默认关"；`communicate = 1` 时它是握手种子，只有用户返回自己的门位字节才会覆盖它；
+- 想关掉这三位，就在固化字节里关（这是"用户手动关闭"）；引擎不会替你关。
+
+`keep = 1` + `communicate = 0` 的典型用法就是"这一轮剩下的窗口按我说的走，别再问了"：
+连 `OBS`/`CONSUME` 也按这条字节走，`for_each` / `for_each_forward` 的语义因此可预测。
+
+### communicate 位的两种用法
+
+- `communicate = 1`：先 `apply` 这条指令、再跑握手。条件 Fn 看到的 `L` 里已经是这套
+  门位，`ACK` 的 `mirror` 也回显这套门位；返回原字就是"接受"，返回自己的
+  `GATES`/`TIMER` 就叠加在上面（用户指令优先）。
+- `communicate = 0`：不实例化 `communicate`，直接按这条指令结算。这是这一族的主要
+  价值——省掉一次握手，以及该窗口条件 Fn 的实例化。
+
+### 代价与坑
+
+- `communicate = 0` 跳过的不只是用户 Fn，还有**该窗口的流规则**：`stream_cond64` 在
+  `post_gen` 判 `eol`、在窗口 3 判停流，被预置关掉就都不会跑。需要这些规则时留
+  `communicate = 1`。
+- 门位是**完整脉冲**：`FWD` 在轮尾一次性消费、`CONT` 是总闸，不会因为"上一窗口是它们"
+  就自动保留。和 `ops::skip()` 必须显式重发 `FWD` 是同一个道理。
+- 先前的 halt（窗口 0/1 清了 `CONT`）仍然优先：预置的门位同样要过 `mask1`/`mask2`。
+- 条件要发出**一致**的 delay 字：`communicate` 靠"同一条请求重复"（`isa::key_of`）
+  收敛，每轮都产生同一条指令就不会多花往返。
+
+### 例子
+
+```cpp
+// 下面的 G_* 与 pre_rec_exec 取自 meta_states 命名空间。
+// 窗口①决定：这一轮不接收（REC 掉），并且 pre_rec 窗口不要握手。
+struct no_receive_this_round {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = W == 0
+      ? meta_stream64::ops::delay_gates(
+            U, meta_states::pre_rec_exec,
+            static_cast<u8>(G_CONTINUE | G_CALL_GENERATOR | G_NOT_SKIP |
+                            G_FORWARD | G_CONSUME),
+            /*keep=*/false, /*communicate=*/false)
+      : U;   // 其它窗口没有新指令（返回原字即收敛）
+};
+```
+
+这样 `pre_rec` 的 `communicate` 不会实例化，接收器这一轮不执行，`CONSUME` / `OBS`
+仍按预置的门位记账。
 
 ---
 
@@ -972,6 +1085,13 @@ gates 字节是 looper 的控制区。
 - `clear_timer`
 - `tick_timers`
 - `effective`
+
+### 预置门控（f_delay_gates）
+
+- `isa::delay(stage, gates, keep, communicate)`：编码成 16 位 mail
+- `ops::delay_gates(word, stage, gates, keep, communicate)`：带这条指令的 user word
+- `isa::delay_stage` / `delay_gates` / `delay_keep` / `delay_communicate`：读字段
+- `meta_loop64::step::delay1/2/3` + `has_delay1/2/3`：本轮待用槽
 
 ### 常用元对象流
 

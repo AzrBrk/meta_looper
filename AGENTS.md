@@ -108,6 +108,26 @@
      `pure_meta_object_t`、`meta_ret_object_t`、`meta_timer_object_t`、`flags_operator_type`、
      `no_arguments`、`this_ref` 等现成 concept 就不要自造 `is_xxx_v` + `static_assert` 组合。
 
+10. **`for_each` / `for_each_forward` 的可见性只由门位决定，引擎短路不得改语义。**
+    回调是否执行只看本轮门位字节的 `OBS` + `CONT`；`for_each_forward` 是否消耗一个
+    实参只看本轮的 `CONSUME`。`G_FINISH` 截断、`f_delay_gates` 的 `communicate = 0`
+    不握手短路、chunk 边界、`G_INITIALIZE` 等引擎行为**只允许省实例化**，不得顺带关掉
+    回调或改掉实参消耗；`NOP` 默认全集、`GATES` / `GATES_ARM` / `DELAY_GATES` 的
+    rebuild 也只是照抄用户字节，不得私自清掉这三位。
+    - "本轮门位字节"：窗口③（`pre_rec`）跑过就用它；被 `G_FINISH` 截断、或窗口③被
+      不握手的 `f_delay_gates` 覆盖时，用**结束本轮的那个窗口**的门位
+      （实现：`meta_loop64::step::decide_g` → `obs` / `consume`）。
+    - 允许改变这三位的只有：用户自己的指令字节；用户装的压制计时器
+      （`set_suppression_timer<Bit>` 的 `Bit` 正是这三位之一，`apply` 清掉目标位）；
+      用户更早窗口清 `CONT` 后被 latch 的 halt（`stop_mask`）。
+    - `f_delay_gates` 的 `keep = 1` 字节就是"固化门位"：它覆盖的后续窗口
+      （`communicate = 0` 不握手、`communicate = 1` 作为握手种子）连 `OBS` / `CONT` /
+      `CONSUME` 都按这个字节算；短路只省握手，不得把这三位复位成默认值。
+    - 因为 `for_each` / `for_each_forward` 是桥接**运行期回调**的接口，这三位就是
+      "运行回调时的语义"；破坏它会让 FINISH/延迟预置变成"静默丢回调"，用户看不出来。
+      改这块前先读 `meta_states_looper.md` §9 / §12，改完跑 `test/finish_fwd_test.cpp`、
+      `test/delay_gates_test.cpp`、`test/meta_states_timer_test.cpp`。
+
 ## 先找框架原语，再写新代码
 
 这个仓库的底层是一套完整的元编程库。新增 binder / series / 流式组合之前，先确认现有原语

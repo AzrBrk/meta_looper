@@ -14,6 +14,7 @@
 #include <string>
 #include <type_traits>
 #include <typeinfo>
+#include <bitset>
 
 using namespace meta_ios;
 using namespace meta_states;
@@ -40,11 +41,31 @@ struct break_at{
   static constexpr meta_core64::u64 value = []{
     constexpr auto w = meta_stream64::ops::yield(U);
     constexpr auto pos = static_cast<std::size_t>(meta_core64::lw::pos_v(L));
-    if constexpr (pos == I) return meta_stream64::ops::stop(w);
+    if constexpr (pos == I) return (w & ~0xffff | 0b0000000100000001);
     else return w;
   }(); 
 };
 
+//keep_bits: the bits still on while not at I
+//emit_bits: the final bits emits on at I
+template <u64 I, u8 keep_bits = meta_core64::gates::defaults & ~meta_core64::gates::obs, u8 emit_bits = meta_core64::gates::defaults>
+struct exactly_at_keep_emit {
+  static constexpr meta_core64::u16 gates_instruct = 0b0000000000000001; //shape of f_gates family instruction
+  static constexpr meta_core64::u16 keep_gates_instruct = gates_instruct | (keep_bits << 3);
+  static constexpr meta_core64::u16 emit_gates_instruct = gates_instruct | (emit_bits << 3);
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    u64 w = U & ~0xffff; //clear instruction area;
+    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+    if constexpr (pos == I){
+      return w | emit_gates_instruct | (u64{1} << 41);
+    }
+    else if constexpr (pos == (I + 1) && W == 0){
+      return meta_stream64::ops::stop(w) | (u64{1} << 42);
+    }
+    else return w | keep_gates_instruct | (u64{1} << 40);
+  }();
+};
 
 int main() {
   std::byte data[f_size];
@@ -84,37 +105,22 @@ int main() {
       std::cout << ptr_stream.object().get(R.data()) << std::endl;
   });
 
-  std::cout << "break at second(the second round doesn't happen): " << std::endl;
+  std::cout << "select the I arguments, without tuple:" << std::endl;
+  //with bit finish to optimize window communications, since they're not needed here
+  constexpr auto i = run<
+    stream_states_co<exactly_at_keep_emit<2, 
+                        meta_core64::gates::finish | meta_core64::gates::cont | meta_core64::gates::consume, 
+                        meta_core64::gates::defaults | meta_core64::gates::finish>
+                    >,
+    stream_timer<4>
+  >::for_each_forward([](auto args_stream, auto && arg)->decltype(auto){
+    return decltype(args_stream)::states::U;
+  }, 1, std::string("hello world"), 3, 'k');
+  std::cout << i << std::endl;
+  for(unsigned int k = 0; k < 8; ++k){
+    std::cout << std::bitset<8>((i >>( 8 * k)) & 0xff) << std::endl;
+  }
 
-  meta_states::run<stream_states_co<break_at<1>>, 
-  meta_aligned_iterator<>, 
-  meta_istream_list<int, char, std::string>>
-  ::for_each([&R](auto ptr_stream){
-      std::cout << ptr_stream.object().get(R.data()) << std::endl;
-  });
-  
-
-  run<stream_states_co<>, stream_timer<3>>::for_each([](auto s){
-    std::cout << s.index() << std::endl;
-  });
-
-  struct no_in_type{};
-  
-  static_assert(exp_utilities::no_exist<get_type<no_in_type>>);
-  static_assert(meta_objects::uninitialized_meta_object_t<meta_aligned_iterator<>>);
-  static_assert(exp_utilities::no_exist<get_type<meta_aligned_iterator<>>>);
-  
-  using used_aligned_iterator = run<
-    stream_states_co<>, 
-    meta_loop::to_timer<meta_aligned_iterator<>, 3>, 
-    meta_istream_list<int, meta_core64::u32, meta_core64::u64, char>
-    >::type::to;
-
-  using iter = get_type<used_aligned_iterator>;
-  static_assert(!exp_utilities::no_exist<iter>);
-
-  constexpr auto value = iter::value;
-  
 
   tsa::destroy_range(R);
   

@@ -1,6 +1,7 @@
 #include "meta_stream64.hpp"
 #include "meta_loop64.hpp"
 #include "meta_iostream.hpp"
+#include "meta_ios.hpp"
 
 #include <type_traits>
 
@@ -61,6 +62,10 @@ static_assert(std::is_same_v<typename stf::next::rec, meta_iterator>); // 不接
 static_assert(lw::pos_v(stf::next::L) == 1);   // 只记账一次
 static_assert((lw::gates_v(stf::next::L) & gates::finish) == 0);  // 一次性
 
+// FINISH 只是提前收尾，不改本轮回调语义：收尾窗口的门位就是本轮的门位
+// （OBS + CONT 决定回调，CONSUME 决定参数消耗，AGENTS.md 规则 10）。
+static_assert(stf::obs && stf::observed && stf::consume);
+
 // ---------- G_FINISH 短路：被截断的窗口连 communicate 都不再实例化 ----------
 // 条件在“不该进入的窗口”上故意不可编译：引擎只要还给它一次实例化机会，编译就炸。
 template <u8 W>
@@ -93,6 +98,10 @@ static_assert(lw::pos_v(stf0::next::L) == 1);
 static_assert(std::is_same_v<typename stf0::next::gen, gen2>);  // 不推进
 static_assert((lw::gates_v(stf0::next::L) & gates::finish) == 0);  // 一次性
 
+// 用户自己清了 CONT：回调随之关闭（"手动关闭"），但 CONSUME 仍按收尾窗口的门位
+// 字节算 —— 参数消耗只由 CONSUME 决定，不被截断顺手改掉。
+static_assert(!stf0::observed && stf0::consume);
+
 // 窗口②置位：跳过窗口③④。
 struct finish_at_post_gen_trap {
   template <u8 W, u64 L, u64 U, class Obj>
@@ -115,6 +124,10 @@ using stf1 = step<S_trap1>;
 static_assert(!stf1::fin0 && stf1::fin1 && !stf1::enter2);
 static_assert(!stf1::cont);
 static_assert(std::is_same_v<typename stf1::next::rec, meta_iterator>);  // 不接收
+static_assert(!stf1::observed);        // CONT 被用户清掉 → 不回调
+// CONSUME 仍按收尾窗口的门位字节算（这里用户保留了 CONSUME）：参数消耗只由
+// CONSUME 决定，不被 FINISH 截断"顺手"关掉。
+static_assert(stf1::consume);
 
 // 窗口③置位：只跳过窗口④，自己的接收仍执行。
 struct finish_at_pre_rec_trap {
@@ -155,5 +168,34 @@ using stf3 = step<S_fin3>;
 static_assert(!stf3::fin0 && !stf3::fin1 && !stf3::fin2);
 static_assert(lw::pos_v(stf3::next::L) == 1);
 static_assert((lw::gates_v(stf3::next::L) & gates::finish) == 0);
+
+// ---------- FINISH 截断不改变 for_each_forward 的实参推进 ----------
+// 窗口①置 FINISH，但保留 OBS/CONT/CONSUME：本轮提前收尾，照样观察、照样消费
+// 一个实参。截断只省实例化，不改运行期语义（AGENTS.md 规则 10）。
+template <u64 I>
+struct finish_keep_args {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    const u32 pos = lw::pos_v(L);
+    if constexpr (pos == I) {
+      return ops::set_gates(U, gates::finish, 0);            // 观察 + 消费
+    } else if constexpr (pos == I + 1 && W == 0) {
+      return ops::stop(U);                                   // 收工
+    } else {
+      return ops::set_gates(U, gates::finish | gates::consume, gates::obs);
+    }
+  }();
+};
+
+consteval bool finish_truncation_keeps_args() {
+  using R = meta_states::run<meta_ios::stream_states_co<finish_keep_args<1>>,
+                             meta_iostream::stream_timer<3>>;
+  constexpr int v = R::for_each_forward(
+      [](auto, int arg) { return arg; }, 10, 20, 30);
+  // FINISH 轮也必须消费实参，否则被观察的 round 1 拿到的还是第一个参数。
+  static_assert(v == 20, "FINISH must not stop argument consumption");
+  return true;
+}
+static_assert(finish_truncation_keeps_args());
 
 int main() { return 0; }
