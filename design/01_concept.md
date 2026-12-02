@@ -46,9 +46,12 @@
 `args_at<I>(args...)` 一次调用、无运行期循环、无 `variant`，返回第 I 个实参，**引用与值类别
 原样保留**（`int&` / `const int&` / `int&&` / `std::string&&` 均有断言）。机制：
 
-1. `exactly_at_co<I>` 只在第 I 轮观察，第 I+1 轮停止；
-2. 轮次由接收器侧的 `stream_timer<sizeof...(args)>` 倒数提供，不需要
-   `index_sequence` / `index_sequence_istream` 生成器；
+1. `exactly_at_co<I>` 只在第 I 轮观察，第 I+1 轮的 pre_gen 用只含 `OBS` 的门位字节
+   结束行走；
+2. `args_at` 传的门位对是 `keep = finish|cont|consume` / `emit = defaults|finish`：
+   每一轮都在 pre_gen 就 `FINISH` 收尾，生成器和接收器根本不跑，只有回调的实参有用；
+   接收器侧的 `stream_timer<sizeof...(args)>` 只作类型占位（不需要
+   `index_sequence` / `index_sequence_istream` 生成器）；
 3. `for_each_forward` + `G_CONSUME` 每轮消耗一个实参，同一泛型 lambda 被实例化成不同签名；
 4. 回调 `-> decltype(auto)` 原样转发；
 5. 只有第 I 轮贡献返回类型。

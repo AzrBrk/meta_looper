@@ -409,11 +409,31 @@ pipe 的回调属于整条管道，参数消费由本轮 `main_out` flags 中的
 没有回调，或最后回调返回 `void` 时，整体返回 `void`。
 `for_each_forward` 的“最后”还受实参数量限制。
 
+### 9.3 回调参数的惰性变换
+
+四个入口都可以显式传入一个或多个一元模板：
+
+```cpp
+template<class Stream>
+using round_index = std::integral_constant<std::size_t, Stream{}.index()>;
+
+run<cond, recv, gen>::for_each<round_index>([](auto index) {
+    // index 是本轮的 integral_constant，不再是 meta_pack_stream。
+});
+```
+
+`for_each`、`for_each_forward`、`for_each_void`、`for_each_forward_void` 的
+`<P1, P2, ...>` 重载通过 `meta_fold` 从左到右变换整个 `meta_pack_stream`，
+将最终类型的默认构造值作为第一个参数直接传给回调，额外实参照旧转发。
+变换只用于回调，不修改循环状态或终态 `::type`。门位跳过的轮次、返回 `stop_t` 后的
+轮次和 forward 接口因实参耗尽而未到达的轮次均不实例化变换。
+两个 `_void` 入口要求回调返回 `void`，不做最后一个回调结果的前瞻。
+
 ---
 
 ## 10. meta_pack_stream
 
-回调和循环终态始终提供“打包视图”：
+未指定变换时，回调和循环终态都提供“打包视图”：
 
 ```cpp
 meta_states::pack_stream<Receiver, Generator, States>
@@ -735,7 +755,7 @@ struct meta_states_looper;
 | `meta_ios::stream_states_co<Fn, Seed = u64{0}>` | `meta_loop64::window_condition<Seed, stream_cond64<Fn>>` |
 | `meta_ios::stream_run<Fn, Rec, Gen>` | 入口算好 `stream_seed_word<Gen, Rec>()`，用带该 seed 的 `stream_states_co` 启动 |
 | `meta_ios::node_con<Fn, Advance>` 等 | `meta_loop64::window_condition<u64{0}, node_con_t<Fn, ...>>` |
-| `meta_states::exactly_at_co<I>` | `meta_loop64::window_condition<u64{0}, stream_cond64<exactly_at<I>>>` |
+| `meta_states::exactly_at_co<I, KeepBits, EmitBits>` | `meta_loop64::window_condition<u64{0}, stream_cond64<exactly_at<I, KeepBits, EmitBits>>>`（默认即“只在第 I 轮观察”；`args_at` 传 `finish|cont|consume` / `defaults|finish`，每轮在 pre_gen 收尾） |
 | `meta_states::ignore_rounds_co<First, Last, Mask>` | `meta_loop64::window_condition<u64{0}, stream_cond64<ignore_rounds<First, Last, Mask>>>`（闭区间抑制门位） |
 | `meta_states::ignore_for_co<I, Count, Mask>` | 同上，区间写成半开 `[I, I + Count)`；`Mask` 默认 `G_CALL_RECEIVER` |
 
@@ -1041,9 +1061,9 @@ gates 字节是 looper 的控制区。
 
 它会在结转时清除，不要拿它当长期状态位。
 
-### 16.4 回调始终收到打包视图
+### 16.4 默认回调收到打包视图
 
-需要裸产物时，从视图中选择对象，再通过 `meta_produce_t` 读取。
+需要裸产物时，从视图中选择对象，再通过 `meta_produce_t` 读取，也可以用 §9.3 的变换重载直接传给回调。
 
 ### 16.5 注意版本更新
 
@@ -1135,7 +1155,7 @@ using offsets = meta_ios::meta_pipe<meta_istream_list<int, double, char>>
   （节点 0 的 `G_CALL_GENERATOR` 开，其余关）。
 - `all_to<Rec, con<C>>`：显式指定这段的 con（con 置后）。
 - `run<Rec>` / `run<Rec, con<C>, main_con<M>>`：最后一段 + 全局 main；
-  `::type` 是 `pipe_view`（`to` / `to_t` / `from` / `from_t` / `states` / `index()`）。
+  `::type` 是 `pipe_view`（`to` / `to_t` / `from` / `from_t` / `reg` / `index()`）。
 - `meta_pipe<>`：没有 gen，默认 `meta_empty_o`。
 
 实现上的关键点：
@@ -1144,9 +1164,15 @@ using offsets = meta_ios::meta_pipe<meta_istream_list<int, double, char>>
   节点的 `rec'`（它已经是 generator），所以中间节点的 `G_CALL_GENERATOR` 默认关。
 - looper 的单步逻辑是 `meta_states_looper_step`（四窗口，不递归）；pipe 保留独立
   的节点单步实现，采用相同窗口语义，并增加 fold / emit / flush 规则。
-- 每段 con 的高 64 位有 `PIPE_EMIT`（bit 64）和 `PIPE_FLUSH`（bit 65）：
+- 每段节点 word 的 USER 字有 `PIPE_EMIT`（USER bit 46）和 `PIPE_FLUSH`（USER bit 47）：
   filter 用 EMIT 跳过元素；`wait_for_end_con<>` 活着只收不发，死亡那轮按 FLUSH
-  冲刷最终累积值。`main` 的高 64 位是节点存活位图。
+  冲刷最终累积值。
+- pipe 的运行状态只有两个 `u64` 位域字（硬性规则 2）：寄存器 `pipe_control`
+  （`PHASE`(0..7) / `REMAINING`(8..15) / `POS`(16..47)）和存活位图（bit k = 节点 k
+  存活，bit 0 是输入端）。每轮 `POS + 1`、`REMAINING - 1`；一个 chunk 用满
+  `REMAINING` 就把 `PHASE` 置 `more` 交给外层 driver，`main_con` 决定停时置 `done`。
+  跨轮的数值 / 布尔状态只在这两个位域里，模板参数只带类型；fold 另传一个 fold word
+  （`HAS_VALUE` / `DIED` 两个位），节点下标由 `sizeof...(Rest)` 现算。
 - 非输出最末节点死亡 → 本轮传完最终结果后 pipe 停；输出最末节点死亡 → 清位、
   以后不再调用，`main_con` 按位图决定是否继续。filter 不死亡，只 skip。
 - 一个 `meta_states_object` 可以放在 gen/rec 位（它的 flags 就是产出）；
@@ -1215,9 +1241,10 @@ loop::for_each([](auto stage) {
 pipe 用 `run<Rec, Con, Main, Policy>`，默认 `default_pipe_driver_policy`。
 
 - looper 的状态是 `(Condition, Receiver, Generator)`；
-- pipe 的状态是 `(Main, Nodes, Gen)`；
-- 预算就是“每段轮数”：`remaining` 从 B-1 递减到 0，正好 B 轮；
-  `pipe_chunk_budget` 对 pipe 按节点数自适应。
+- pipe 的状态是 `(Main, Nodes, Gen)`，外加两个位域字：寄存器
+  （`PHASE` / `REMAINING` / `POS`）和节点存活位图；
+- 预算就是“每段轮数”：pipe 的 `REMAINING` 从 `pipe_budget` 递减到 0，正好
+  `pipe_budget` 轮（`-DMETA_PIPE_BUDGET=...` 覆盖，默认 64，上限 255）。
 
 ```text
 depth ≈ O(Budget + Rounds / Budget)
@@ -1225,7 +1252,7 @@ depth ≈ O(Budget + Rounds / Budget)
 
 本轮 flags driver 重构后按用户要求没有跑 2000 轮 deep stress；100 轮 looper/pipe
 （跨默认预算边界）已通过。`examples/deep_smoke.cpp` 保留作需要时的 stress 入口。
-pipe 的预算按节点数自适应（`clamp(256 / (节点数 + 4), 1, 64)`），因为每轮还有一层 fold。
+pipe 的预算用 `META_PIPE_BUDGET` 覆盖（默认 64，受 `REMAINING` 的 u8 宽度限制 ≤ 255）。
 
 两个实现细节：
 

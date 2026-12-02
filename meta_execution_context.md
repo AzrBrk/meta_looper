@@ -23,7 +23,7 @@
 
 ## 组成
 
-`meta_execution_context.hpp` 只有三样东西，加上一个入口 trampoline：
+`meta_execution_context.hpp` 的核心由三部分组成，加上一个入口 trampoline：
 
 1. **`swap_context(from, to)`** —— `naked`，函数体就是一段汇编。
    - Win64：保存 `rbp`/`rbx`/`rsi`/`rdi`/`r12..r15` 和 `xmm6..xmm15`（XMM 在
@@ -31,46 +31,107 @@
    - SysV：只有 `rbp`/`rbx`/`r12..r15` 六个，没有非易失 XMM。
 2. **`stack_arena`** —— 从一整块内存里按 64 字节对齐 bump 出协程栈，不回收，
    整块 `reset()`。低端写一个 canary，越界能当场发现。
-3. **`fiber`** —— 一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意
-   深度挂起，`finished()` 判断是否结束。
+3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
+   配置：一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意深度挂起，
+   `finished()` 判断是否结束；是否保留值 yield 指针槽由模板参数决定。
 
-新栈的初始形态必须和恢复路径**逐字节对齐**，这是整个实现里最容易写错的地方：
+新栈的固定帧由 `meta_abi_range` 给出，工作栈在低地址方向增长。汇编直接按固定帧
+槽位读写，不再另造 push/pop 布局：
 
 ```
-低地址                                           高地址
-[xmm 160][r15][r14][r13][r12][rdi][rsi][rbx][rbp][跳转地址=trampoline][入口返回地址占位][shadow 32]
-                    ↑ 恢复时 rsp 从这里开始，弹完再 ret 正好落进 trampoline
+Win64（相对于 frame）
++0 resume_pc  +8 exit_pc  +16 shadow[32]  +48 FP[176]  +224 GPR[64]  +288 SP
+
+SysV
++0 resume_pc  +8 exit_pc  +16 FP[16]  +32 GPR[48]  +80 SP
 ```
 
-`ret` 之前 `rsp` 指向“返回地址”槽，`ret` 之后 `rsp = top + 8`，于是入口处
-`rsp % 16 == 8` —— 和被 `call` 压过返回地址一样，trampoline 可以是个普通
-C++ 函数，正常走 prologue。
-
-首次进入时，`ret` 消耗的是跳转地址，不是 trampoline 自己的入口返回地址。
-因此跳转槽之后还要预留一个 8 字节入口返回地址占位；Win64 还必须在其后
-预留 32 字节 shadow space，即使 trampoline 不使用这块空间也不能省略。
-入口占位清零，trampoline 必须不返回。SysV 只需入口占位，不需要 shadow space。
-旧实现只预留跳转槽，优化后的入口未使用 home area 时可能照常运行，但不满足 ABI，
-访问 home area 可能越过协程栈上界。普通可读写 arena 不会自动捕获这种越界。
+初次恢复时，SP 槽指向 `resume_pc`，`ret` 跳入 trampoline 后 RSP 指向 `exit_pc`，
+因此 `rsp % 16 == 8`。`exit_pc` 同时提供入口返回地址占位；Win64 的 shadow space
+也由布局预留。trampoline 必须不返回。
 
 ## ABI 栈区间：`meta_abi_range.hpp`
 
-这里不再维护单独的 ABI 帧视图头文件。协程栈的布局、寄存器槽、启动返回帧
-（含 Win64 的 shadow space、SysV 的 128 字节 red zone）由
-`meta_abi_range<N, Abi>` 统一描述，偏移全部是编译期常量：
+协程的实际栈区间直接使用 `meta_abi_range<N, Abi>`：`N` 是编译期栈容量，
+`Abi` 按当前目标选择 Win64 或 SysV。`fiber<StackBytes>` 以类型参数指定编译期容量；
+这样帧槽位、启动返回帧（包括 Win64 shadow space）与 `swap_context` 共享同一份
+编译期布局，不需要在运行时重新推算偏移。
 
 ```cpp
-alignas(16) std::byte storage[64 * 1024];
-meta_abi::meta_abi_range_sysv_x64<sizeof(storage)> range{storage};
-range.initial_sp();   // 首次进入时 `ret` 之后得到的 rsp
-range.ret_address();  // `call` 压入、`ret` 消耗的那个字
+alignas(64) std::byte storage[64 * 1024];
+#if defined(_WIN64)
+using stack_layout = meta_abi::meta_abi_range_win_x64<sizeof(storage)>;
+#else
+using stack_layout = meta_abi::meta_abi_range_sysv_x64<sizeof(storage)>;
+#endif
+stack_layout range{storage};
+range.initial_sp();   // 首次恢复时加载到 rsp 的地址（ret 消耗 resume_pc）
+range.ret_address();  // 初始恢复时 `ret` 消耗的 resume_pc 槽
 range.sp();           // 换栈时保存 / 恢复的 rsp 槽
 range.frame();        // 被调函数入口帧的起点（16 字节对齐）
+
+meta_execution::stack_arena arena{storage, sizeof(storage)};
+meta_execution::fiber<64 * 1024> worker{arena, run_pipeline};
 ```
 
 各平台槽位、被 `static_assert` 钉死的数字与换栈协议见
 [布局与切换协议](meta_abi_range.md)；`examples/meta_abi_range_smoke.cpp` 逐项校验
 这些偏移，并在 ELF/x86-64 上真的跑一次换栈。
+
+## 绑定入口参数
+
+构造 `fiber` 时可以在入口函数后传入实参。此时只保存 callable 和实参，
+不会调用入口。首次 `resume()` 切到 fiber 栈后，入口适配器通过普通 C++ 调用
+传入 `self` 和这些实参；后续 `resume()` 从挂起点继续，不再传参。
+
+```cpp
+using worker_fiber = meta_execution::fiber<64 * 1024>;
+void consume(worker_fiber& self, std::vector<int> values, int& count) {
+    count = static_cast<int>(values.size());
+    self.yield();
+}
+
+std::vector<int> items(512);
+int count = 0;
+worker_fiber worker{arena, consume, std::move(items), std::ref(count)};
+worker.resume();  // count == 512
+worker.resume();  // 从 yield 返回，随后结束
+```
+
+- 左值实参不会被隐式保存一份：用 `std::move(x)` 转交所有权、用 `std::ref(x)` /
+  `std::cref(x)` 显式借用，或显式构造一份副本。拥有的实参在入口调用时作为右值传入。
+- 借用的实参以引用传入；要避免复制，入口也应以引用接收它。被借用的对象必须活到
+  最后一次使用，包括跨越 `yield()`。按值保存的指针或视图也不拥有指向的数据。
+- callable 和实参使用一块独立于 ABI 栈帧的对齐存储，由 fiber 持有并在销毁时释放。
+  绑定入口需要一次额外分配；原来的 `void(fiber&)` 函数指针入口不分配参数块。
+  销毁尚未启动的 fiber 会析构参数块，但销毁已挂起的 fiber 不会展开协程栈。
+
+## 显式配置的值 yield
+
+默认的 `fiber<StackBytes>` 只支持无值 `yield()`，不会为 yield 值在 arena 中留空间。
+需要传值时，显式使用 `fiber<StackBytes, true>`；它会在 `meta_abi_range` 的对齐布局
+末尾保留一个指针槽。`StackBytes` 必须是 16 的倍数，因此实际 arena 分配为
+`StackBytes + sizeof(void*)`，而固定帧和工作栈仍保持 `StackBytes` 字节布局。这个约束
+在编译期检查，不会等到运行时才判断是否有空间。
+
+```cpp
+using value_fiber = meta_execution::fiber<64 * 1024, true>;
+void run_value(value_fiber& self) {
+    self.yield<int>(42);  // 必须显式写 T，参数按值传入
+}
+
+value_fiber worker{arena, run_value};
+worker.resume();
+if (auto const* value = worker.yielded_value<int>()) {
+    // value 指向挂起 fiber 栈上的值；在下一次 resume() 前读取。
+}
+worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
+```
+
+`yield<T>(value)` 的 `T` 处于非推导上下文，不能省略；值参数在 fiber 栈上保持存活，
+直到 fiber 恢复并从 `yield` 返回。消费者拿到的是只读指针，不应跨下一次
+`resume()` 保存或解引用。无值 fiber 无法调用这个重载，值 fiber 仍可调用无值
+`yield()`。
 
 ## 例外与边界
 
@@ -86,34 +147,35 @@ range.frame();        // 被调函数入口帧的起点（16 字节对齐）
 
 ## 浮点控制状态
 
-`context` 除了 `sp` 还存 `mxcsr`（整个 32 位）和 `x87_cw`（x87 控制字）：
+MXCSR（整个 32 位）和 x87 控制字都在 `meta_abi_range` 的 FP 状态槽中；
+Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使用 ABI 帧的固定槽位：
 
 - Win64 与 SysV 都把 MXCSR 的控制位（[6:15]）和 x87 控制字当作 callee-saved，
   换栈时必须一起换，否则两块协程会互相踩浮点环境。SysV 的 XMM 全部 caller-saved，
-  不用保存；Win64 的 XMM6..15 非易失，已经压在 `sp` 指向的那段帧里。
+  不用保存。
 - 状态位（MXCSR[0:5]）是 caller-saved 的粘滞标志：恢复旧标志不会触发新异常，
   所以直接存整个寄存器，不做位域拆分。
 - 新协程在 `prepare_stack` 里用**创建者当前的** MXCSR / x87 CW 播种。用 0 播种是错的：
   MXCSR = 0 会打开所有异常并清掉 DAZ/FTZ，x87 CW = 0 是单精度 + 不屏蔽异常，
   首次恢复就会带着坏状态跑。
-- `context` 的字段偏移被 `static_assert` 钉死（`sp` / `mxcsr` / `x87_cw` 在
-  0 / 8 / 12），因为裸汇编用固定偏移访问它们，改布局就是 ABI bug。
+- `meta_execution_context.hpp` 的 `static_assert` 将汇编使用的槽位偏移与
+  `meta_abi_range` 钉在一起；变更 ABI 帧字段布局时，编译会及早失败。
 
 ## stack_arena 与入口槽位
 
-- 每块栈按 64 字节对齐（ABI 只要 16，余量留给 SIMD 和以后可能加的 guard 区）；
-  低端写 8 字节 canary，越界能当场发现。
+- arena 中每块栈按 64 字节对齐 bump 分配，`fiber<StackBytes>` 要求容量在编译期确定；
+  帧及栈顶由 `meta_abi_range<N, Abi>` 给出。低端写 8 字节 canary。
 - 分配只向前 bump、不回收；`reset()` 把整块内存清零并把游标拨回起点。
-- 入口图像（Win64）：`[xmm 160][r15..rbp 64][trampoline 地址][入口返回地址占位][shadow 32]`。
-  恢复时先弹 XMM、再弹 8 个 GPR、最后 `ret` 吃掉跳转槽，落点 `rsp = top + 8`、
-  `rsp % 16 == 8`，和"刚被 call 过"一致，所以 trampoline 可以是普通 C++ 函数。
-- `[top]` 是 `ret` 的目标，不是任何人的返回地址槽；`[top+8]` 是"假如被 call 过"时
-  返回地址的位置，trampoline 是 `[[noreturn]]` 永不 `ret`，但这个槽必须存在——
-  入口对齐就是靠它撑出来的；`[top+16..]` 是 32 字节 shadow space，归 trampoline
-  支配，`ret` 永远不读它，清零只是为了让首帧可复现。
-- SysV 没有 shadow space，只需要入口返回地址占位。Win64 漏掉 shadow space 时，
-  不使用 home area 的入口可能"看起来能跑"，但不满足 ABI，访问 home area 会越过
-  协程栈上界，而普通可读写 arena 不会自动捕获这种越界。
+- `swap_context` 将 GPR、FP 状态与当前 RSP 直接读写到 `meta_abi_range` 的固定槽位，
+  不再使用独立的 push/pop 栈图。新协程的 SP 槽初始化为 `initial_sp()`，第一次恢复时
+  `ret` 消耗 `resume_pc` 并进入 trampoline。
+- Win64 相对于 `frame()` 的启动布局是
+  `[resume_pc][exit_pc][shadow 32][FP 176][GPR 64][SP]`；SysV 是
+  `[resume_pc][exit_pc][FP 16][GPR 48][SP]`。trampoline 入口的 RSP 指向 `exit_pc`，
+  满足 `rsp % 16 == 8`。
+- `frame()+0` 的 `resume_pc` 是第一次 `ret` 的目标；`frame()+8` 的 `exit_pc` 是
+  trampoline 的入口返回地址占位。Win64 的 `frame()+16..48` 是 32 字节 shadow
+  space，属于 trampoline；SysV 没有 shadow space。
 
 ## 和 `static_function_series` 的关系
 
@@ -131,10 +193,11 @@ series.initialize(2, 0, 4, 0);
 
 // fiber 的入口是普通函数指针（不捕获），流水线对象放文件作用域。
 auto* job = &series;
-void run_pipeline(meta_execution::fiber&) { job->execute_feed(); }
+using pipeline_fiber = meta_execution::fiber<64 * 1024>;
+void run_pipeline(pipeline_fiber&) { job->execute_feed(); }
 
 meta_execution::stack_arena arena{memory, sizeof(memory)};
-meta_execution::fiber worker{arena, 64 * 1024, run_pipeline};
+pipeline_fiber worker{arena, run_pipeline};
 
 worker.resume();   // 停在第 2 段中间
 worker.resume();   // 跑完
@@ -155,7 +218,7 @@ g++ -std=c++23 -Wall -Wextra -pedantic-errors -O2 -I. \
 本机（MinGW g++ 16.2 / clang++ llvm-mingw）实测输出：
 
 ```
-arena: 524288 bytes
+arena: 524352 bytes
 fiber a sp=...8fb50  in [...7fbc0, ...8fbc0)
 fiber b sp=...9fb50  in [...8fbc0, ...9fbc0)
 nested: local 7 -> 7, simd 3.5 -> 3.5
@@ -163,6 +226,8 @@ fiber a after resume sp=...8fb50 (still in its own stack)
 series: 3, 12, "12"
 ping: 1000 yields, 1000 resumes
 fiber exception rethrown on the caller stack
+value yield: address stayed live while suspended
+arena used total: 524296 of 524352
 execution_context_smoke: ok
 ```
 

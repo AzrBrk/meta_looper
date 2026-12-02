@@ -16,6 +16,45 @@
    `meta_ios` / `meta_states` / `meta_objects` / `meta_stream` / `meta_utilities` /
    `type_safe_aligned*` 等基础件，先说明原因、影响和替代方案，得到同意后再动。改动优先用
    位运算 / 常量掩码 / `if constexpr`，避免增加模板实例化。
+
+   **状态只准进主 flags，严禁散成一堆模板实参**（`meta_states_looper` / `meta_pipe` 等
+   基础组件）。数值 / 布尔**状态**——轮次、剩余预算、当前 phase、计时器计数、方向、
+   是否跨 chunk、是否已发射 / 已送达——必须有唯一的家：looper word 的位域
+   （`meta_core64::lw`）或 user word 的 `USER` 状态块（`uw::with_user` / `user_v`），
+   读写走位运算 / 常量掩码。
+   - **严禁**出现“主 flags 里只有几位状态，外面却拖着一大堆 `std::size_t` / `bool` /
+     `u8` 模板参数”的形态。那是把同一个状态机拆成两套：跨窗口 / 跨 chunk / 跨层的
+     传递必然漏同步，类模板名按状态组合膨胀，实例化量随状态位数 2^n 翻倍——正是本条
+     要防的编译时间爆炸。
+   - 模板参数只允许携带**类型**（Receiver / Generator / Fn / Driver / 类型列表），或
+     一次性的编译期外形（`exactly_at<I>` 的阈值、`index_sequence_istream<N>` 的 N、
+     `meta_aligned_iterator<Align>` 的对齐值）；**不得**用它保存“跑到第几轮 / 还剩几轮 /
+     是否已经 X”这类会变的状态。
+   - 正确形态是“编译期参数只做种子，运行期读 flags”：`flags_driver_mso<Budget>` 把
+     `Budget` 写进 `remaining` 位（`driver_control::remaining_shift`），之后每轮只看
+     `remaining` / `phase` 两个 `u8` 字段；不要写成
+     `flags_chunk<Driver, State, RemainingRounds, Emitted, ...>`。
+   - 需要判断状态时用 `if constexpr` 读 `State::L` / `State::U` 的 `static constexpr`
+     位域值（`lw::pos_v` / `lw::gates_v` / `uw::user_v` …），不要从外面再塞一份。
+   - **区分“投影”和“状态”**：`window_exchange<Enter, Negotiate, Window, Seed, ...>`、
+     `step::enter2` 这类每轮从 `L` 现算的编译期常量是投影，允许——否则 `if constexpr`
+     无从下手。判定标准是**谁是真源**：删掉这个模板实参后能不能只凭 flags 重新算出来？
+     能重算的是投影，必须从 flags 算、不得从外面塞；算不出来的才是状态，而状态必须进
+     flags（先扩 flags 位域，再动别处）。
+   - 引擎内部的编译期**探测**参数（`observes_fn<AcrossChunks>`、`observes_within_fn<N>`
+     的 `N`）只是“当场问一个问题”，不是持久状态：可以保留，但不得跨轮往下带，也不得
+     每加一个状态就再添一个 `bool` 模板形参。
+   - **严禁用 `constexpr` 结构体绕过上面这条。** flags 必须是**单个 `u64` 整型位图**，
+     不能是 `constexpr` 结构体（聚合、位域 `struct`、`std::array<u8, N>`、
+     `std::pair`、自定义 `struct` 一律不行），也不能以结构体 NTTP 的形式跨层传递。
+     理由：结构体只是把同样的“一堆字段”换个包装——模板名照样按字段组合膨胀，
+     `if constexpr` 取值仍要逐成员穿透，位运算 / 常量掩码统一读写的好处全部丢掉，
+     而且结构体 NTTP 的跨编译器一致性和编译开销都更糟。多字段就是**扩 `u64` 位域**，
+     按 `meta_core64::lw` / `uw` 的样式给每段写 `*_shift` / `*_mask` / `*_v` /
+     `with_*` 访问器；真的超过 64 位，说明状态设计该分层（拆成 looper word + user word，
+     像现在的两字模型），而不是塞进结构体。
+     允许的载体只有一个 `u64` 值本身，以及协议里包着这个值的 `flags_operator<u64>` /
+     `meta_states_object<u64, Fn>`——它们不是一个字段集合，仍然只有一份位图。
 3. **禁止 `std::conditional_t` 这类“两个分支都要实例化”的类型选择**：未选中的分支一旦
    本身不合法，编译就会炸。用 `select_if_t`（惰性 thunk）、`if constexpr` 或偏特化。
 4. **修改前先读 `meta_states_looper.md` 的使用说明**；发现文档和实际行为不符，先改文档；
@@ -176,6 +215,11 @@
 4. 我是不是在写 `std::index_sequence` / `std::make_index_sequence` /
    `std::index_sequence_for`？→ 按下标遍历是 `for_each` / `for_each_forward` 的职责
    （规则 8），换成它们，段号/槽位号用 `stream.index()` 取。
+5. 我是不是又在给 `flags_chunk` / `step` / 驱动加 `std::size_t` / `bool` 模板形参？
+   → 先问“删掉它能不能从 `L` / `U` 重新算出来”：能就是投影，别传；不能就是状态，
+   进 flags 位域（规则 2）。
+6. 我是不是在给状态起一个 `constexpr` 结构体（或结构体 NTTP）？→ 不行，flags 就是
+   `u64`；扩位域 + 写 `*_shift` / `*_v` / `with_*` 访问器（规则 2）。
 
 ## 验证
 

@@ -2,6 +2,7 @@
 #include "meta_loop64.hpp"
 #include "meta_iostream.hpp"
 #include "meta_ios.hpp"
+#include "type_safe_aligned_iterator.hpp"
 
 #include <type_traits>
 
@@ -198,4 +199,81 @@ consteval bool finish_truncation_keeps_args() {
 }
 static_assert(finish_truncation_keeps_args());
 
-int main() { return 0; }
+template <class Stream>
+  requires (Stream{}.index() == 1)
+using observed_index = std::integral_constant<int, Stream{}.index()>;
+
+template <class Index>
+using add_ten = std::integral_constant<int, Index::value + 10>;
+
+consteval bool transformed_callbacks() {
+  using R = meta_states::run<meta_ios::stream_states_co<finish_keep_args<1>>,
+                             meta_iostream::stream_timer<3>>;
+  int first = 0, second = 0;
+  auto set = [](std::integral_constant<int, 11>, int& dest) -> int& {
+    dest += 11;
+    return dest;
+  };
+  auto set_void = [&](std::integral_constant<int, 11> index, int& dest) {
+    set(index, dest);
+  };
+
+  auto& each = R::for_each<observed_index, add_ten>(set, first);
+  auto& forward =
+      R::for_each_forward<observed_index, add_ten>(set, first, second);
+  R::for_each_void<observed_index, add_ten>(set_void, first);
+  R::for_each_forward_void<observed_index, add_ten>(set_void, first, second);
+  return &each == &first && &forward == &second && first == 22 && second == 22;
+}
+static_assert(transformed_callbacks());
+
+template <class Stream>
+  requires (Stream{}.index() == 0)
+using first_index = std::integral_constant<int, Stream{}.index()>;
+
+consteval bool transformed_callbacks_stop_lazily() {
+  using R = meta_states::run<meta_ios::stream_states_co<>, meta_iterator, gen2>;
+  auto stop_on_first = [](std::integral_constant<int, 0>) {
+    return meta_states_control::stop();
+  };
+  static_assert(std::is_same_v<decltype(R::for_each<first_index>(stop_on_first)),
+                               meta_states_control::stop_t>);
+  int calls = 0;
+  const int result = R::for_each_forward<first_index>(
+      [&](std::integral_constant<int, 0>, int value) { ++calls; return value; },
+      42);
+  R::for_each_forward_void<first_index>(
+      [&](std::integral_constant<int, 0>, int) { ++calls; }, 42);
+  return result == 42 && calls == 2;
+}
+static_assert(transformed_callbacks_stop_lazily());
+
+constexpr std::size_t slot_count = 3;
+constexpr std::size_t last_round = slot_count - 1;
+
+template <class Stream>
+  requires (Stream{}.index() == last_round)
+using get_to_t = typename Stream::to_t;
+
+bool invoke_aligned_range_on_last_round() {
+  using range_t = type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
+  alignas(int) alignas(double) std::byte buffer[64]{};
+  range_t r{buffer};
+  type_safe_aligned::initialize(r, 10, 3.25, 'k');
+
+  int calls = 0;
+  auto f = [&](int& i, double& d, char& c) -> int& {
+    ++calls;
+    i += (d == 3.25 && c == 'k') ? 1 : 0;
+    return i;
+  };
+  using run = meta_states::run<meta_ios::stream_states_co<exactly_at<last_round>>,
+                               meta_ostream<>, index_sequence_istream<slot_count>>;
+  int& result = run::for_each<get_to_t, exp_utilities::to_meta_array_t>(
+      [&r, f]<std::size_t... I>(exp_utilities::meta_array<I...>) -> decltype(auto) {
+        return std::invoke(f, r.get<I>()...);
+      });
+  return calls == 1 && &result == &r.get<0>() && result == 11;
+}
+
+int main() { return invoke_aligned_range_on_last_round() ? 0 : 1; }

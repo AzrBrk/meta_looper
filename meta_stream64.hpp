@@ -292,19 +292,38 @@ struct stream_cond64 {
   }();
 };
 
-// Observe exactly one round: OBS on only when POS == I; the loop ends right
-// after (CONT is cleared at POS == I + 1). This is the args_at building block.
-template <u64 I>
+// Observe exactly one round (POS == I) and end the walk at the next one. Every
+// window re-issues a whole GATES instruction, so no window depends on what the
+// previous one left behind:
+//   - POS == I              -> emit_bits (the observed round)
+//   - POS == I + 1, window 0 -> stop (OBS only: no CONT/REC/GEN), end the walk
+//   - otherwise             -> keep_bits
+// The defaults reproduce the plain "observe round I only" walk. A FINISH-heavy
+// pair (keep = finish|cont|consume, emit = defaults|finish) makes every round
+// end at pre_gen, so the generator and receiver never run: only the callback's
+// argument matters. That shape optimizes args_at.
+template <u64 I,
+          u8 keep_bits = static_cast<u8>(meta_core64::gates::defaults &
+                                         ~meta_core64::gates::obs),
+          u8 emit_bits = meta_core64::gates::defaults>
 struct exactly_at {
+  static constexpr u16 gates_instruct =
+      meta_core64::isa::encode(meta_core64::isa::f_gates, 0);
+  static constexpr u16 keep_gates_instruct =
+      static_cast<u16>((u16{keep_bits} << 3) | gates_instruct);
+  static constexpr u16 emit_gates_instruct =
+      static_cast<u16>((u16{emit_bits} << 3) | gates_instruct);
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
-    u64 w = ops::yield(U);
-    if constexpr (W == 2) {
-      const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
-      w = ops::with_obs(w, pos == I);
-      if (pos == I + 1) w = ops::stop(w);   // 清 CONT/REC/GEN，结束
+    const u64 w = U & ~meta_core64::uw::mail_mask;  // keep USER, rebuild MAIL
+    constexpr meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+    if constexpr (pos == I) {
+      return w | emit_gates_instruct;
+    } else if constexpr (pos == I + 1 && W == 0) {
+      return ops::stop(w);
+    } else {
+      return w | keep_gates_instruct;
     }
-    return w;
   }();
 };
 

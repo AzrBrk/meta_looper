@@ -395,19 +395,32 @@ meta_pipe_impl<main, recN, conN, ..., rec0, con0, gen>
   的 `G_CALL_GENERATOR` 开，其余关）。
 - `all_to<Rec, con<C>>`：显式指定这段的 con（con 永远放在 rec 后面）。
 - `run<Rec>` / `run<Rec, con<C>, main_con<M>>`：最后一段 + 全局 main；
-  `::type` 是 `pipe_view`，有 `to` / `to_t` / `from` / `from_t` / `states` / `index()`。
+  `::type` 是 `pipe_view`，有 `to` / `to_t` / `from` / `from_t` / `index()`
+  （`index()` 读的是 pipe 寄存器里的 `POS`，见下）。
 - `for_each` / `for_each_forward`：只在本轮最终节点真的发值的时候回调；
   也支持 `for_each<protocols::stream_to_t>(f)` 先投影成 `to_t`。
 - `meta_pipe<>`：没有上游（gen = `meta_empty_o`）。
 
-每段 con 的 flags 高 64 位有两个 pipe 保留位：
+pipe 的运行状态只有两个 `u64` 位域字（硬性规则 2：状态不进模板参数）：
 
-- `PIPE_EMIT`（bit 64）：本轮收到值后是否往下游发；filter 把它清掉。
-- `PIPE_FLUSH`（bit 65）：节点死掉的那一轮是否把当前 `rec` 冲刷给下游；
+| 字 | 位域 |
+|---|---|
+| pipe 寄存器（`pipe_control`） | `PHASE`(0..7) / `REMAINING`(8..15) / `POS`(16..47) |
+| 存活位图 | bit k = 节点 k 存活，bit 0 是输入端 |
+
+每轮 `POS + 1`、`REMAINING - 1`；一个 chunk 用满 `REMAINING`（`META_PIPE_BUDGET`，
+默认 64）就把 `PHASE` 置 `more` 交给外层 driver 续下一段，`main_con` 决定停时置
+`done`。fold 内部同样只传一个 fold word（`HAS_VALUE` / `DIED` 两个位），节点下标由
+`sizeof...(Rest)` 现算，所以从状态到 fold 没有裸 `bool` / `size_t` 模板参数。
+
+每段节点 word 的 USER 字有两个 pipe 保留位：
+
+- `PIPE_EMIT`（USER bit 46）：本轮收到值后是否往下游发；filter 把它清掉。
+- `PIPE_FLUSH`（USER bit 47）：节点死掉的那一轮是否把当前 `rec` 冲刷给下游；
   `wait_for_end_con<>` 就是"活着只收不发、死时发最终累积值"。
 
 结束规则：非输出最末节点死亡 → 本轮照常把最终结果传下去，本轮结束后 pipe 停；
-输出最末节点死亡 → 清存活位、以后不再调用它，`main_con` 按位图（它的高 64 位）
+输出最末节点死亡 → 清存活位、以后不再调用它，`main_con` 按存活位图
 决定是否继续，全死即停。上游还活着但还没产生任何值时（例如 filter 跳过了前几个
 元素），下游这一段只空转、不提前死亡，等上游真正产生值再接收。
 这里的空转仅针对上游 receiver 尚未初始化：不调用节点的用户 Fn，只递增
@@ -423,10 +436,9 @@ position 并 tick 计时器。上游 receiver 已初始化后，即使本轮没�
   时反过来 prepend）；每轮从 gen 往输出方向做一次 fold，`node0` 的输入是 gen（默认 con
   开 `G_CALL_GENERATOR`），其余节点的输入是上一节点的 `rec'`（默认 con 关
   `G_CALL_GENERATOR`，中间只有 receiver）。每个节点的 `rec'` 就是下一段的 generator。
-- **两个 pipe 保留位**（节点 con 的高 64 位）：`PIPE_EMIT`（bit 64，本轮收到的值要不要往下游
-  发，filter 清它）与 `PIPE_FLUSH`（bit 65，节点死的那一轮要不要把当前 rec 冲刷给下游，
-  `wait_for_end` 用）。bit 66..127 是 con 自己的 latch（`pipe_latch_bit<N>`），restore 的
-  owned mask 不含高位，所以 latch 跨窗口存活。
+- **两个 pipe 保留位**（节点 user word 的 USER bit 46 / 47）：`PIPE_EMIT`（本轮收到的值要不要
+  往下游发，filter 清它）与 `PIPE_FLUSH`（节点死的那一轮要不要把当前 rec 冲刷给下游，
+  `wait_for_end` 用）。USER bit 48..55 是 `stream_cond64` 自有的状态块，其余位留给 con。
 - **事件位**：pipe 里 `G_FINISH` 只是一个事件位——引擎把"上游结束"翻译成 seed 给 con 看，
   死不死只由 con 清不清 `G_CONTINUE` 决定；因此 pipe 不能复用 looper 的
   `user_flags_control` settle（那会提前触发轮次记账和阶段回滚）。`settle_low` 与 looper 的
@@ -583,18 +595,17 @@ auto& exact = r[k].as<double>();    // 受检精确引用，类型不符抛异�
 ### 分块续跑（突破模板深度）
 
 `meta_states_looper` 和 `meta_pipe` 的轮次现在按 chunk 跑。looper 每段最多
-`META_STATES_LOOPER_BUDGET` 轮（默认 64），pipe 使用独立的自适应预算。到预算就把
-`(Condition, Receiver, Generator)` / `(Main, Nodes, Gen)` 交给下一段 driver。
-预算就是“每段轮数”：driver flags 的起始 `remaining` 是 `B-1`，reduce 到 0 的
-那一轮结束后进入 `more`，下一段重置并继续，正好每段 B 轮。`for_each` 的段边界也
+`META_STATES_LOOPER_BUDGET` 轮（默认 64），pipe 每段最多 `META_PIPE_BUDGET` 轮
+（默认 64，受寄存器 `REMAINING` 的 u8 宽度限制 ≤ 255）。到预算就把
+`(Condition, Receiver, Generator)` / `(Main, Nodes, Gen, 寄存器, 存活位图)` 交给下一段
+driver。预算就是“每段轮数”：pipe 的 `REMAINING` 从 B 递减到 0 的那一轮结束后
+`PHASE = more`，下一段 `refill` 并继续，正好每段 B 轮。`for_each` 的段边界也
 不在 chunk 里调用下一段，而是由 driver 顺序调用，这样函数体实例化链也被打断。
 
 - 深度从 `O(轮数)` 降到 `O(预算 + 轮数/预算)`。本轮 flags driver 重构后按
   用户要求没有跑 2000 轮 deep stress；100 轮 looper/pipe（跨默认预算边界）已通过。
   `examples/deep_smoke.cpp` 保留作需要时的 stress 入口。
-- pipe 的预算按节点数自适应：`clamp(256 / (节点数 + 4), 1, 64)`，因为每轮还有
-  一层 fold。
-- looper 的预算可以用 `-DMETA_STATES_LOOPER_BUDGET=...` 覆盖，不影响 pipe；编译器自身的深度上限无法
+- pipe 的预算用 `-DMETA_PIPE_BUDGET=...` 覆盖，和 looper 的预算互不影响；编译器自身的深度上限无法
   在语言内查询，所以这是固定预算，不是“到上限自动切”。
 - driver 本身仍是 `轮数/预算` 层递归，runtime 的 `for_each` 也仍是一轮一层；
   真正无限长还需要 `-ftemplate-depth` 或非标准的状态化元编程。

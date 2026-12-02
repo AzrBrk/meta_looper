@@ -221,7 +221,7 @@ LSB    A0      A1      A2      A3      A4      A5      A6      A7   MSB
       CONT    REC     GEN     OBS    FINISH   FWD     INIT  CONSUME
 ```
 
-`OBS` 与 `REC` **正交**：`REC` 置位、`OBS` 清零 = 静默接收（`exactly_at` 的语义）。
+`OBS` 与 `REC` **正交**：`REC` 置位、`OBS` 清零 = 静默接收（接收但不回调）。
 `skip()` = 清 `REC|OBS`；`yield()` = 置 `REC|OBS`，与旧 `SkipMask` 语义一致。
 
 `OBS` / `CONT` / `CONSUME` 是**回调语义位**：`for_each` / `for_each_forward` 是否调用

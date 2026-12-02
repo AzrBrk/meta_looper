@@ -201,11 +201,18 @@ constexpr u64 set_suppression_timer(u64 word, u8 count) noexcept {
 using meta_stream64::ignore_for;
 using meta_stream64::ignore_rounds;
 
-// Observe exactly one round (POS == I) and stop right after. The condition is
-// the value-plane carrier (seed zero + the stream Fn); see AGENTS.md rule 9.
-template <u64 I>
+// Observe exactly one round (POS == I) and stop at the next one. The condition
+// is the value-plane carrier (seed zero + the stream Fn); see AGENTS.md rule 9.
+// KeepBits / EmitBits are the gate bytes exactly_at re-issues in the rounds
+// before / at I; the defaults are the plain "observe round I only" shape.
+template <u64 I,
+          u8 KeepBits = static_cast<u8>(meta_core64::gates::defaults &
+                                        ~meta_core64::gates::obs),
+          u8 EmitBits = meta_core64::gates::defaults>
 using exactly_at_co = meta_loop64::window_condition<
-    u64{0}, meta_stream64::stream_cond64<meta_stream64::exactly_at<I>>>;
+    u64{0},
+    meta_stream64::stream_cond64<
+        meta_stream64::exactly_at<I, KeepBits, EmitBits>>>;
 
 // ignore_rounds_co<First, Last, Mask> / ignore_for_co<I, Count, Mask>: the same
 // carrier shape for the ignore-rounds Fn, so either can be handed straight to
@@ -225,13 +232,23 @@ using ignore_for_co = meta_loop64::window_condition<
     u64{0}, meta_stream64::stream_cond64<
                 meta_stream64::ignore_for<I, count, Mask>>>;
 
-// args_at<I>(args...) -> the I-th argument, preserving value category. The
-// stream_timer receiver drives exactly sizeof...(Tys) rounds (no index sequence
-// needed: it counts down one per round); exactly_at_co<I> observes only round I,
-// and for_each_forward hands that round its argument.
+// args_at<I>(args...) -> the I-th argument, preserving value category. One round
+// per argument (no index sequence needed); exactly_at_co<I> observes only round
+// I and ends the walk at round I + 1, and for_each_forward hands each round its
+// argument.
+//
+// The gates are the cheap shape: every round ends at pre_gen (FINISH), keeps
+// CONT so the walk reaches round I, and CONSUME so each round takes one
+// argument. The generator / receiver never run — only the callback's argument
+// is needed, so the stream_timer receiver is a type-level placeholder.
 template <u64 I, class... Tys>
 constexpr decltype(auto) args_at(Tys&&... args) {
-  return run<exactly_at_co<I>, meta_iostream::stream_timer<sizeof...(Tys)>>
+  using cond = exactly_at_co<
+      I,
+      static_cast<u8>(meta_core64::gates::finish | meta_core64::gates::cont |
+                      meta_core64::gates::consume),
+      static_cast<u8>(meta_core64::gates::defaults | meta_core64::gates::finish)>;
+  return run<cond, meta_iostream::stream_timer<sizeof...(Tys)>>
       ::for_each_forward(
           [](auto, auto&& value) -> decltype(auto) {
             return std::forward<decltype(value)>(value);

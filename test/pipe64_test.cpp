@@ -72,6 +72,27 @@ using swallow_pipe = meta_pipe<idx3>::all_to<meta_iterator, con<node_con<swallow
 static_assert(std::is_same_v<swallow_pipe::type::to_t, exp_utilities::exp_list<>>,
               "swallowed values must not reach downstream");
 
+// --- 9) pipe register layout: the run state is a u64 bit field word ----------
+namespace pc = meta_stream_details::pipe_control;
+static_assert(pc::phase_v(pc::make(pc::phase_run, 64, 7)) == pc::phase_run);
+static_assert(pc::remaining_v(pc::make(pc::phase_run, 64, 7)) == 64);
+static_assert(pc::pos_v(pc::make(pc::phase_run, 64, 7)) == 7);
+// One round: POS + 1, REMAINING - 1 (saturating), PHASE kept.
+static_assert(pc::pos_v(pc::tick(pc::make(pc::phase_run, 2, 5))) == 6);
+static_assert(pc::remaining_v(pc::tick(pc::make(pc::phase_run, 2, 5))) == 1);
+static_assert(pc::remaining_v(pc::tick(pc::make(pc::phase_run, 0, 5))) == 0);
+static_assert(pc::phase_v(pc::tick(pc::make(pc::phase_run, 2, 5))) == pc::phase_run);
+// A spent chunk is refilled on entry; a state inside a chunk is left alone.
+static_assert(pc::refill(pc::make(pc::phase_more, 0, 9)) ==
+              pc::make(pc::phase_run, static_cast<meta_core64::u8>(
+                                           meta_stream_details::pipe_budget), 9));
+static_assert(pc::refill(pc::make(pc::phase_run, 3, 9)) ==
+              pc::make(pc::phase_run, 3, 9));
+static_assert(pc::done(pc::done_value(pc::make(pc::phase_run, 0, 1))));
+// The round index the view reports is the register's POS field: three values
+// plus the round that ends the stream.
+static_assert(pipe3::type::index_v == 4, "final view index = rounds run");
+
 int main() {
   int calls = 0;
   pipe3::for_each([&](auto) { ++calls; });

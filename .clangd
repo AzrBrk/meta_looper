@@ -1,0 +1,10 @@
+If:
+  PathMatch: examples/.*
+CompileFlags:
+  CompilationDatabase: None
+  Add: [-std=c++23, -D_WIN32_WINNT=0x0601, -I., -I.., "-IG:/boost_1_84_0/boost_1_84_0"]
+---
+If:
+  PathMatch: examples/deep_smoke\.cpp
+Index:
+  Background: Skip

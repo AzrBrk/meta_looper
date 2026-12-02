@@ -715,6 +715,43 @@ struct meta_states_looper {
       driver::for_each_forward_void(
           std::forward<F>(f), std::forward<First>(first), std::forward<A>(a)...);
     }
+
+    template<template<class> class... Ps, class F, class... A>
+      requires (sizeof...(Ps) > 0)
+    static constexpr decltype(auto) for_each(F&& f, A&&... a) {
+      return for_each(transform_callback<Ps...>(f), std::forward<A>(a)...);
+    }
+
+    template<template<class> class... Ps, class F, class First, class... A>
+      requires (sizeof...(Ps) > 0)
+    static constexpr decltype(auto) for_each_forward(F&& f, First&& first,
+                                                     A&&... a) {
+      return for_each_forward(transform_callback<Ps...>(f),
+                              std::forward<First>(first), std::forward<A>(a)...);
+    }
+
+    template<template<class> class... Ps, class F, class... A>
+      requires (sizeof...(Ps) > 0)
+    static constexpr void for_each_void(F&& f, A&&... a) {
+      for_each_void(transform_callback<Ps...>(f), std::forward<A>(a)...);
+    }
+
+    template<template<class> class... Ps, class F, class First, class... A>
+      requires (sizeof...(Ps) > 0)
+    static constexpr void for_each_forward_void(F&& f, First&& first,
+                                                A&&... a) {
+      for_each_forward_void(transform_callback<Ps...>(f),
+                           std::forward<First>(first), std::forward<A>(a)...);
+    }
+
+  private:
+    template<template<class> class... Ps, class F>
+    static constexpr auto transform_callback(F& f) {
+      // Only a selected callback instantiates the fold for its stage.
+      return [&f]<class Stage, class... A>(Stage, A&&... a) -> decltype(auto) {
+        return std::invoke(f, meta_fold<Stage, Ps...>{}, std::forward<A>(a)...);
+      };
+    }
   };
 
   template<class Decision, class... Args>

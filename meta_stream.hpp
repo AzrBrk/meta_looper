@@ -14,10 +14,21 @@
 //   USER[46] = PIPE_EMIT   whether a value received this round is passed downstream
 //   USER[47] = PIPE_FLUSH  flush the final product on the round the node dies
 //
-// Liveness: the pipe state carries a THIRD u64 (the liveness bitmap), bit k = node
-// k alive, bit 0 = input-most node. A node's death clears its bit; the main
-// condition stops the pipe once the bitmap is empty. 64 nodes stay supported
-// because the bitmap never travels through the 48-bit USER field.
+// State. AGENTS.md rule 2: the pipe keeps no numeric or bool state in template
+// parameters. Everything that survives a round boundary is a bit field of one of
+// these words:
+//   pipe register (pipe_control): PHASE(8) REMAINING(8) POS(32)   <- the pipe's own run state
+//   liveness map  (pipe_control): bit k = node k alive, bit 0 = input-most node
+//   node words    (pipe_node):    ::looper / ::user, one flag pair per node
+// The fold threads one more word instead of a pile of bools:
+//   fold word (pipe_control): HAS_VALUE / DIED of whatever feeds this node
+// It is rebuilt at every level from the previous level's results, so it is a
+// projection, never state: nothing in it outlives the level that made it. The
+// same goes for the fold's node index, which is just sizeof...(Rest).
+//
+// 64 nodes stay supported because the liveness map is its own u64 and never
+// travels through the 48-bit USER field. A node's death clears its bit; the main
+// condition stops the pipe once the map is empty.
 // ============================================================================
 
 #include <functional>
@@ -186,41 +197,145 @@ struct branch_rec<pipe_nodes<Head, Rest...>> {
 };
 
 // ============================================================================
-// 4) One node step (meta_loop64::step over the node's own two words)
+// 4) Pipe state layout: the register, the liveness map, and the chunk budget
+// ============================================================================
+// Everything that must survive a round boundary lives here as a bit field of one
+// of two u64 words (AGENTS.md rule 2 - no numeric/bool state in template
+// parameters, and flags are integers, never constexpr structs):
+//
+//   pipe register (u64):  PHASE(8) REMAINING(8) POS(32)
+//   liveness map  (u64):  bit k = node k alive, bit 0 = input-most node
+//
+// The per-node words are flags as well (pipe_node::looper / ::user). A fold's
+// induction values are recomputed from these words on every level, so they are
+// projections and stay out of this page; the one exception is the fold word
+// below, which is a word precisely so the fold threads no bools.
+#ifndef META_PIPE_BUDGET
+#define META_PIPE_BUDGET 64
+#endif
+inline constexpr std::size_t pipe_budget = META_PIPE_BUDGET;
+static_assert(pipe_budget >= 1 && pipe_budget <= 255,
+              "meta_pipe: the chunk budget must fit the u8 REMAINING field");
+
+namespace pipe_control {
+inline constexpr std::size_t phase_shift     = 0;   // u8
+inline constexpr std::size_t remaining_shift = 8;   // u8
+inline constexpr std::size_t pos_shift       = 16;  // u32
+
+inline constexpr u64 phase_mask = u64{0xFF} << phase_shift;
+
+inline constexpr u8 phase_run  = 0;   // rounds may run
+inline constexpr u8 phase_more = 1;   // chunk spent, the loop lives on
+inline constexpr u8 phase_done = 2;   // no round may run again
+
+constexpr u64 make(u8 phase, u8 remaining, u32 pos) noexcept {
+  return (u64{phase} << phase_shift) | (u64{remaining} << remaining_shift) |
+         (u64{pos} << pos_shift);
+}
+constexpr u8 phase_v(u64 r) noexcept {
+  return static_cast<u8>((r >> phase_shift) & 0xFF);
+}
+constexpr u8 remaining_v(u64 r) noexcept {
+  return static_cast<u8>((r >> remaining_shift) & 0xFF);
+}
+constexpr u32 pos_v(u64 r) noexcept { return static_cast<u32>(r >> pos_shift); }
+
+constexpr u64 with_phase(u64 r, u8 v) noexcept {
+  return (r & ~phase_mask) | (u64{v} << phase_shift);
+}
+
+constexpr bool done(u64 r) noexcept { return phase_v(r) == phase_done; }
+// This round is the last one this chunk may run.
+constexpr bool spent(u64 r) noexcept { return remaining_v(r) <= 1; }
+// No rounds left in this chunk.
+constexpr bool empty(u64 r) noexcept { return remaining_v(r) == 0; }
+
+// Round tail: POS + 1, REMAINING - 1 (saturating; 0 means "this chunk is spent").
+constexpr u64 tick(u64 r) noexcept {
+  const u8 left = remaining_v(r);
+  return make(phase_v(r), static_cast<u8>(left - static_cast<u8>(left != 0)),
+              pos_v(r) + 1);
+}
+// Enter a chunk: a state handed over by the previous chunk arrives empty
+// (REMAINING 0, PHASE more) and gets a full budget back; a state inside a chunk
+// (and a fresh pipe) is left alone.
+constexpr u64 refill(u64 r) noexcept {
+  return select64(empty(r), make(phase_run, static_cast<u8>(pipe_budget), pos_v(r)),
+                  r);
+}
+constexpr u64 more_value(u64 r) noexcept { return with_phase(r, phase_more); }
+constexpr u64 done_value(u64 r) noexcept { return with_phase(r, phase_done); }
+
+// Liveness map accessors: bit k = node k alive.
+constexpr u64 live_bit(std::size_t index) noexcept { return u64{1} << index; }
+constexpr bool alive(u64 live, std::size_t index) noexcept {
+  return ((live >> index) & 1) != 0;
+}
+
+// The fold word: the two upstream signals a node fold consumes, packed so the
+// fold threads one u64 instead of a pile of bools (AGENTS.md rule 2). It is
+// rebuilt at every level from the previous level's results - never stored.
+//   bit 0  HAS_VALUE  the value entering this node exists
+//   bit 1  DIED       the node that produced it is gone
+inline constexpr u64 fold_has_value_bit = u64{1} << 0;
+inline constexpr u64 fold_died_bit      = u64{1} << 1;
+
+constexpr u64 fold_bits(bool has_value, bool died) noexcept {
+  return (mask64(has_value) & fold_has_value_bit) |
+         (mask64(died) & fold_died_bit);
+}
+constexpr bool fold_has_value(u64 f) noexcept {
+  return (f & fold_has_value_bit) != 0;
+}
+constexpr bool fold_died(u64 f) noexcept { return (f & fold_died_bit) != 0; }
+// The main line enters the fold with a value and no dead upstream.
+inline constexpr u64 fold_seed = fold_has_value_bit;
+}  // namespace pipe_control
+
+// ============================================================================
+// 5) One node step (meta_loop64::step over the node's own two words)
 // ============================================================================
 
 // The con actually run for one round: the node's con, plus the upstream signals.
-//   UpstreamDied: upstream died this round -> the node stops (cont/rec/gen
-//     cleared, OBS kept so a flush round is still visible to the callback).
-//   !HasValue: upstream is alive but produced nothing this round (a filter
-//     swallowed) -> skip receiving AND observing while staying alive, so the
-//     swallowed value neither reaches the receiver nor fires a callback.
-template <meta_loop64::window_condition_t Con, bool UpstreamDied, bool HasValue>
+// Both signals are bits of the fold word (pipe_control::fold_bits):
+//   DIED      upstream is gone -> the node stops (cont/rec/gen cleared, OBS kept
+//             so a flush round is still visible to the callback).
+//   !HAS_VALUE upstream is alive but produced nothing this round (a filter
+//             swallowed) -> skip receiving AND observing while staying alive, so
+//             the swallowed value neither reaches the receiver nor fires a
+//             callback.
+template <meta_loop64::window_condition_t Con, u64 Fold>
 struct node_step_cond {
+  static constexpr bool has_value = pipe_control::fold_has_value(Fold);
+  static constexpr bool upstream_died = pipe_control::fold_died(Fold);
+
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     u64 w = Con::function::template value<Window, L, U, Obj>;
     // A swallowed value (filter, or upstream died without a flush) never
     // reaches the receiver nor fires a callback.
-    if constexpr (!HasValue && Window == 2) {
+    if constexpr (!has_value && Window == 2) {
       w = meta_stream64::ops::with_rec(w, false);
       w = meta_stream64::ops::with_obs(w, false);
     }
     // Upstream died: die at the round tail, AFTER the window-2 receive, so a
     // flushed value is still received before this node stops.
-    if constexpr (UpstreamDied && Window == 3) {
+    if constexpr (upstream_died && Window == 3) {
       w = meta_stream64::ops::stop(w);
     }
     return w;
   }();
 };
 
-template <class Con, u64 L, u64 U, class Rec, class Gen, bool UpstreamDied,
-          bool HasValue>
+// One node step. The node's own words are L / U; everything the fold threads in
+// is the fold word `Fold`.
+template <class Con, u64 L, u64 U, class Rec, class Gen, u64 Fold>
 struct pipe_node_step {
+  static constexpr bool fold_has_value_ = pipe_control::fold_has_value(Fold);
+  static constexpr bool upstream_died_ = pipe_control::fold_died(Fold);
+
   using st = meta_loop64::step<
-      meta_loop64::state<L, U, Rec, Gen, node_step_cond<Con, UpstreamDied,
-                                                        HasValue>>>;
+      meta_loop64::state<L, U, Rec, Gen, node_step_cond<Con, Fold>>>;
 
   // Death depends solely on the con clearing CONT.
   static constexpr bool just_died = !st::cont;
@@ -233,23 +348,26 @@ struct pipe_node_step {
   static constexpr bool has_produce = exp_utilities::has_type<typename st::next::rec>;
 
   // Emit downstream this round: a live round that received (and left EMIT armed),
-  // or a dying round that left FLUSH armed (wait-for-end). `HasValue && cont` is
+  // or a dying round that left FLUSH armed (wait-for-end). `HAS_VALUE && cont` is
   // the "received" signal: for the standard cons REC is dropped only together
-  // with CONT (stream stop_mask) or by the !HasValue branch above.
+  // with CONT (stream stop_mask) or by the !HAS_VALUE branch above.
   static constexpr bool emitted =
       has_produce &&
-      ((HasValue && st::cont && emit_flag) || (just_died && flush_flag));
+      ((fold_has_value_ && st::cont && emit_flag) || (just_died && flush_flag));
 
   using node = pipe_node<Con, st::next::L, st::next::U, typename st::next::rec>;
   using rec_out = typename st::next::rec;
   using gen_out = typename st::next::gen;
   // The con's own OBS (pre_rec) AND its own CONT (post_rec, before the engine's
-  // UpstreamDied -> stop). A dying flush round observes; a user stop does not.
-  static constexpr bool observed = st::obs && (st::cont || UpstreamDied);
+  // upstream-death -> stop). A dying flush round observes; a user stop does not.
+  static constexpr bool observed = st::obs && (st::cont || upstream_died_);
+
+  // What the next node (closer to the output) sees from this one.
+  static constexpr u64 fold_out = pipe_control::fold_bits(emitted, just_died);
 };
 
 // ============================================================================
-// 5) The fold: input-most -> output, threading the upstream produce.
+// 6) The fold: input-most -> output, threading the upstream produce.
 // ============================================================================
 
 // Only the input-most node owns the source generator; its advanced form becomes
@@ -263,107 +381,95 @@ struct fold_gen_out<true, StepGen, ThreadedGen> {
   using type = StepGen;
 };
 
-// `prev` for the view: the produce the output node consumed this round. It is
-// threaded from the input side and pinned at the output (IsOutput).
-template <bool IsOutput, class InnerOut, class InnerPrev>
-struct fold_prev {
-  using type = InnerPrev;
-};
-template <class InnerOut, class InnerPrev>
-struct fold_prev<true, InnerOut, InnerPrev> {
-  using type = InnerOut;
-};
-
-template <bool Alive, std::size_t Index, u64 Mask, class GenOut, class InValue,
-          bool HasValue, bool UpstreamDied, class Node, bool IsInputMost>
+template <bool Alive, u64 Bit, u64 Mask, u64 Fold, class GenOut, class InValue,
+          class Node>
 struct pipe_fold_node;
 
 // A dead node is not called, stays verbatim and emits nothing.
-template <std::size_t Index, u64 Mask, class GenOut, class InValue,
-          bool HasValue, bool UpstreamDied, class Node, bool IsInputMost>
-struct pipe_fold_node<false, Index, Mask, GenOut, InValue, HasValue,
-                      UpstreamDied, Node, IsInputMost> {
+template <u64 Bit, u64 Mask, u64 Fold, class GenOut, class InValue, class Node>
+struct pipe_fold_node<false, Bit, Mask, Fold, GenOut, InValue, Node> {
   using node = Node;
   using out = typename Node::rec;
   using gen_out = GenOut;
-  static constexpr bool has_value = false;
   static constexpr bool observed = false;
-  static constexpr bool just_died = false;
   static constexpr u64 mask = Mask;
+  static constexpr u64 fold_out = pipe_control::fold_bits(false, false);
 };
 
 // A live node takes one step.
-template <std::size_t Index, u64 Mask, class GenOut, class InValue,
-          bool HasValue, bool UpstreamDied, class Node, bool IsInputMost>
-struct pipe_fold_node<true, Index, Mask, GenOut, InValue, HasValue,
-                      UpstreamDied, Node, IsInputMost> {
+template <u64 Bit, u64 Mask, u64 Fold, class GenOut, class InValue, class Node>
+struct pipe_fold_node<true, Bit, Mask, Fold, GenOut, InValue, Node> {
   using step = pipe_node_step<typename Node::con, Node::looper, Node::user,
-                              typename Node::rec, InValue, UpstreamDied,
-                              HasValue>;
+                              typename Node::rec, InValue, Fold>;
   using node = typename step::node;
   using out = typename step::rec_out;
-  using gen_out = typename fold_gen_out<IsInputMost, typename step::gen_out,
+  // Bit == 1 is the input-most node: only it owns the source generator.
+  using gen_out = typename fold_gen_out<(Bit == 1), typename step::gen_out,
                                         GenOut>::type;
-  static constexpr bool has_value = step::emitted;
   static constexpr bool observed = step::observed;
-  static constexpr bool just_died = step::just_died;
-  // just_died is 0/1; shifting by Index yields exactly the bit to clear.
-  static constexpr u64 mask = Mask & ~(u64{just_died} << Index);
+  // just_died is 0/1; multiplying by this node's one-hot Bit clears it.
+  static constexpr u64 mask = Mask & ~(u64{step::just_died} * Bit);
+  static constexpr u64 fold_out = step::fold_out;
 };
 
-template <class Nodes, std::size_t Index, bool IsOutput, u64 Mask,
-          class InValue, bool InHasValue, bool InDied>
+// `Fold` is the fold word entering the fold: HAS_VALUE / DIED of whatever feeds
+// the input-most node (a filter's swallow, or the branch source dying).
+template <class Nodes, u64 Mask, class InValue, u64 Fold>
 struct pipe_fold;
 
-template <std::size_t Index, bool IsOutput, u64 Mask, class InValue,
-          bool InHasValue, bool InDied>
-struct pipe_fold<pipe_nodes<>, Index, IsOutput, Mask, InValue, InHasValue,
-                 InDied> {
+template <u64 Mask, class InValue, u64 Fold>
+struct pipe_fold<pipe_nodes<>, Mask, InValue, Fold> {
   using nodes = pipe_nodes<>;
   using out = InValue;
   using prev = InValue;
   using gen_out = InValue;
-  static constexpr bool has_value = InHasValue;
   static constexpr bool observed = false;
   static constexpr u64 mask = Mask;
+  static constexpr u64 fold_out = Fold;   // the seed reaches the input-most node
 };
 
-template <class Head, class... Rest, std::size_t Index, bool IsOutput, u64 Mask,
-          class InValue, bool InHasValue, bool InDied>
-struct pipe_fold<pipe_nodes<Head, Rest...>, Index, IsOutput, Mask, InValue,
-                 InHasValue, InDied> {
-  // Fold the input side first, then this head (closer to the output).
-  using inner = pipe_fold<pipe_nodes<Rest...>, Index - 1, false, Mask, InValue,
-                          InHasValue, InDied>;
-
-  static constexpr bool alive = (Mask >> Index) & 1;
+template <class Head, class... Rest, u64 Mask, class InValue, u64 Fold>
+struct pipe_fold<pipe_nodes<Head, Rest...>, Mask, InValue, Fold> {
+  // The input-most node is index 0, so the number of nodes still unprocessed is
+  // this node's index - a projection of the fold position, not pipe state.
+  static constexpr std::size_t index = sizeof...(Rest);
   static constexpr bool is_input_most = (sizeof...(Rest) == 0);
+  static constexpr bool alive = pipe_control::alive(Mask, index);
 
-  // Upstream died: the input-most node reads InDied (false on the main line; its
-  // con detects source eol itself); a middle node reads its upstream bitmap bit.
-  static constexpr bool upstream_dead =
-      is_input_most ? InDied : ((inner::mask >> (Index - 1)) & 1) == 0;
+  // Fold the input side first, then this head (closer to the output).
+  using inner = pipe_fold<pipe_nodes<Rest...>, Mask, InValue, Fold>;
+
+  // The fold word this node runs with: the seed for the input-most node, the
+  // inner level's own results otherwise. Death keeps reading the liveness map,
+  // as it always has: nodes below die one round before the ones above them.
+  static constexpr u64 node_fold = pipe_control::fold_bits(
+      is_input_most ? pipe_control::fold_has_value(Fold)
+                    : pipe_control::fold_has_value(inner::fold_out),
+      is_input_most ? pipe_control::fold_died(Fold)
+                    : !pipe_control::alive(inner::mask, index - 1));
 
   using node_result =
-      pipe_fold_node<alive, Index, inner::mask, typename inner::gen_out,
-                     typename inner::out, inner::has_value, upstream_dead, Head,
-                     is_input_most>;
+      pipe_fold_node<alive, pipe_control::live_bit(index), inner::mask, node_fold,
+                     typename inner::gen_out, typename inner::out, Head>;
 
   using nodes = prepend<typename node_result::node, typename inner::nodes>;
   using out = typename node_result::out;
-  using prev = typename fold_prev<IsOutput, typename inner::out,
-                                  typename inner::prev>::type;
+  // The produce the output node consumed this round: the inner fold's result.
+  // Only the outermost level's value is used (by pipe_round).
+  using prev = typename inner::out;
   using gen_out = typename node_result::gen_out;
 
-  static constexpr bool has_value = node_result::has_value;
   static constexpr bool observed = node_result::observed;
   static constexpr u64 mask = node_result::mask;
+  static constexpr u64 fold_out = node_result::fold_out;
 };
 
 // ============================================================================
-// 6) Pipe state, one round, and the view
+// 7) Pipe state, one round, and the view
 // ============================================================================
-template <class Main, class Nodes, class Gen, class Branch, u64 Bitmap, u32 Index,
+// The whole resumable state: the pipe register + the liveness map (both
+// pipe_control bit fields) plus types. No loose numeric/bool parameter.
+template <class Main, class Nodes, class Gen, class Branch, u64 Reg, u64 Live,
           class Prev>
 struct pipe_state {
   using main = Main;
@@ -371,13 +477,13 @@ struct pipe_state {
   using gen = Gen;
   using branch = Branch;
   // The produce the output node consumed last round (threaded from the input
-  // side via fold_prev), not the source generator.
+  // side by the fold), not the source generator.
   using prev = Prev;
-  static constexpr u64 bitmap = Bitmap;
-  static constexpr u32 index = Index;
+  static constexpr u64 reg = Reg;    // pipe_control: PHASE / REMAINING / POS
+  static constexpr u64 live = Live;  // liveness map
 };
 
-// The default main: stop once every node is dead (bitmap == 0).
+// The default main: stop once every node is dead (liveness map == 0).
 struct pipe_main_fn {
   template <u64 Bitmap, class Out>
   static constexpr bool cont = (Bitmap != 0);
@@ -398,15 +504,17 @@ struct branch_produce { using type = void; };
 template <class Branch>
 struct branch_produce<true, Branch> { using type = meta_produce_t<Branch>; };
 
-// The per-round view a for_each callback receives.
-template <class To, class From, u32 Index, std::size_t BranchNodes = 0>
+// The per-round view a for_each callback receives. The round number is the
+// register's POS field, so the view carries the register word, not a bare index.
+template <class To, class From, u64 Reg, std::size_t BranchNodes = 0>
 struct pipe_view {
   using to = To;
   using from = From;
   using to_t = get_type<to>;
   using from_t = get_type<from>;
   using cache = meta_produce_t<from>;
-  static constexpr u32 index_v = Index;
+  static constexpr u64 reg = Reg;   // pipe_control bit fields
+  static constexpr u32 index_v = pipe_control::pos_v(Reg);
   static constexpr std::size_t branch_nodes = BranchNodes;
 
   using parts = fork_parts<to>;
@@ -414,7 +522,7 @@ struct pipe_view {
   using main_t = meta_produce_t<typename parts::main_t>;
   using branch_t = typename branch_produce<forked, typename parts::branch_t>::type;
 
-  consteval u32 index() const noexcept { return Index; }
+  consteval u32 index() const noexcept { return index_v; }
   consteval auto value() const { return value_of<to_t>; }
   consteval std::size_t left() const { return exp_size<from_t>; }
   constexpr auto object() const { return to_t{}; }
@@ -424,45 +532,46 @@ struct pipe_view {
 };
 
 // A branch round: run the whole fold over the branch, feeding it the element the
-// main line consumed this round. SourceDied = the main source node died.
-template <bool Forked, class Branch, class InValue, u64 Mask, bool SourceDied>
+// main line consumed this round. `Fold`'s DIED bit = the main source node died.
+template <bool Forked, class Branch, class InValue, u64 Mask, u64 Fold>
 struct pipe_branch_fold {
   using nodes = void;
   using out = void;
   static constexpr u64 mask = 0;
 };
-template <class Branch, class InValue, u64 Mask, bool SourceDied>
-struct pipe_branch_fold<true, Branch, InValue, Mask, SourceDied> {
-  using folded = pipe_fold<Branch, Branch::size - 1, true, Mask, InValue, true,
-                           SourceDied>;
+template <class Branch, class InValue, u64 Mask, u64 Fold>
+struct pipe_branch_fold<true, Branch, InValue, Mask, Fold> {
+  using folded = pipe_fold<Branch, Mask, InValue, Fold>;
   using nodes = typename folded::nodes;
   using out = typename folded::out;
   static constexpr u64 mask = folded::mask;
 };
 
-template <class State>
+// One round over `State`, with the register it starts from. `Reg` is the entry
+// state's own register, except inside a chunk, where it is the same state with
+// its budget refilled - so a chunk never needs a second pipe_state type.
+template <class State, u64 Reg = State::reg>
 struct pipe_round {
   using main = typename State::main;
   using nodes = typename State::nodes;
   using gen = typename State::gen;
   using branch = typename State::branch;
-  static constexpr u64 bitmap = State::bitmap;
-  static constexpr u32 index = State::index;
+  static constexpr u64 reg = Reg;
+  static constexpr u64 live = State::live;
 
   static constexpr bool forked = !std::is_void_v<branch>;
   static constexpr std::size_t main_nodes = nodes::size;
   static constexpr std::size_t branch_nodes = branch_size_of<branch>::value;
 
-  // The liveness bitmap has two segments: main bits 0..M-1, branch M..M+B-1.
-  static constexpr u64 mask_main = bitmap & low_mask<main_nodes>;
+  // The liveness map has two segments: main bits 0..M-1, branch M..M+B-1.
+  static constexpr u64 mask_main = live & low_mask<main_nodes>;
   static constexpr u64 mask_branch =
-      forked ? ((bitmap >> main_nodes) & low_mask<branch_nodes>) : u64{0};
+      forked ? ((live >> main_nodes) & low_mask<branch_nodes>) : u64{0};
 
-  using folded = pipe_fold<nodes, nodes::size - 1, true, mask_main, gen, true,
-                           false>;
-  using branch_fold =
-      pipe_branch_fold<forked, branch, typename folded::gen_out, mask_branch,
-                       (folded::mask & 1) == 0>;
+  using folded = pipe_fold<nodes, mask_main, gen, pipe_control::fold_seed>;
+  using branch_fold = pipe_branch_fold<
+      forked, branch, typename folded::gen_out, mask_branch,
+      pipe_control::fold_bits(true, (folded::mask & 1) == 0)>;
 
   using new_nodes = typename folded::nodes;
   using new_branch = typename branch_fold::nodes;
@@ -471,10 +580,10 @@ struct pipe_round {
   using prev = typename folded::prev;
   using gen_out = typename folded::gen_out;
 
-  static constexpr u64 new_bitmap =
+  static constexpr u64 new_live =
       folded::mask | (branch_fold::mask << main_nodes);
 
-  // main reads the main-line bitmap only; branch liveness never keeps the pipe
+  // main reads the main-line mask only; branch liveness never keeps the pipe
   // alive by itself.
   static constexpr bool main_cont = main::template cont<folded::mask, out>;
 
@@ -483,25 +592,30 @@ struct pipe_round {
   // continuation, a separate decision, not a callback gate.
   static constexpr bool observe_ = folded::observed;
 
-  using next =
-      pipe_state<main, new_nodes, gen_out, new_branch, new_bitmap, index + 1,
-                 prev>;
-  using view = pipe_view<out, prev, index, branch_nodes>;
+  // The next register: one tick, then the PHASE for whoever reads it next.
+  //   !main_cont          -> done   (nothing may run again)
+  //   budget exhausted    -> more   (a chunk boundary; the driver hands over)
+  //   otherwise           -> run
+  static constexpr u64 ticked = pipe_control::tick(reg);
+  static constexpr u64 new_reg = select64(
+      !main_cont, pipe_control::done_value(ticked),
+      select64(pipe_control::empty(ticked), pipe_control::more_value(ticked),
+               ticked));
+
+  using next = pipe_state<main, new_nodes, gen_out, new_branch, new_reg, new_live,
+                          prev>;
+  using view = pipe_view<out, prev, reg, branch_nodes>;
 };
 
 // ============================================================================
-// 7) Chunked driver: bound the per-round template recursion.
+// 8) Chunked driver: bound the per-round template recursion.
 // ============================================================================
-// The pipe is data-driven (runs until the liveness bitmap is empty), so a deep
-// pipe recurses one template level per round. A chunk budget bounds that: one
-// chunk runs up to `pipe_budget` rounds and stops on a resumable state; the
-// outer driver opens the next chunk. The per-round walk is lazy (consteval
-// functions over the `rest` alias), so the template depth is the chunk count,
-// not the round count.
-#ifndef META_PIPE_BUDGET
-#define META_PIPE_BUDGET 64
-#endif
-inline constexpr std::size_t pipe_budget = META_PIPE_BUDGET;
+// The pipe is data-driven (runs until the liveness map is empty), so a deep pipe
+// recurses one template level per round. A chunk budget bounds that: one chunk
+// runs up to `pipe_budget` rounds (the REMAINING field) and stops on a resumable
+// state; the outer driver opens the next chunk. The per-round walk is lazy
+// (consteval functions over the `rest` alias), so the template depth is the
+// chunk count, not the round count.
 
 // Final view of a terminated pipe.
 template <class State>
@@ -512,24 +626,33 @@ struct pipe_final_view {
       typename fork_out<!std::is_void_v<typename State::branch>, main_out,
                         branch_out>::type;
   using view =
-      pipe_view<final_out, typename State::prev, State::index,
+      pipe_view<final_out, typename State::prev, State::reg,
                 branch_size_of<typename State::branch>::value>;
 };
 
-template <class State, bool Cont>
-struct pipe_driver;
+template <class State, bool Ended>
+struct pipe_driver_impl;
 
-// One chunk: bounded per-round walk. `Remaining` counts down; the recursion is
+// Phase dispatch: `Ended` is read from the state's own register, so no caller
+// has to thread a continuation flag alongside the state.
+template <class State>
+using pipe_driver = pipe_driver_impl<State, pipe_control::done(State::reg)>;
+
+// One chunk: up to REMAINING rounds of the register's budget. The recursion is
 // lazy (consteval functions over the `rest` alias), so the template depth stays
 // bounded by the budget, not the round count.
-template <std::size_t Remaining, class State>
+template <class State>
 struct pipe_chunk {
-  using round = pipe_round<State>;
+  // A fresh state arrives with a full budget; one handed over by the previous
+  // chunk arrives spent (REMAINING 0, PHASE more) and is refilled here. `refill`
+  // is a pure register rewrite, so no extra pipe_state type is produced.
+  static constexpr u64 start_reg = pipe_control::refill(State::reg);
+  using round = pipe_round<State, start_reg>;
   using next_state = typename round::next;
-  using rest = pipe_chunk<Remaining - 1, next_state>;
+  using rest = pipe_chunk<next_state>;
 
-  static constexpr bool ended = !round::main_cont;   // loop ended this round
-  static constexpr bool spent = (Remaining == 1);    // last round of this chunk
+  static constexpr bool ended = !round::main_cont;               // loop ended this round
+  static constexpr bool spent = pipe_control::spent(start_reg);   // last round of this chunk
 
   // Does the loop continue past this chunk?
   static consteval bool has_more_fn() {
@@ -538,7 +661,8 @@ struct pipe_chunk {
     else return rest::has_more_fn();
   }
 
-  // The resumable state (the state after this chunk's rounds).
+  // The resumable state (the state after this chunk's rounds). pipe_round has
+  // already stamped its PHASE (done / more / run).
   static consteval auto next_state_fn() {
     if constexpr (spent || ended)
       return std::type_identity<next_state>{};
@@ -572,8 +696,7 @@ struct pipe_chunk {
     else if constexpr (ended) return false;
     else if constexpr (spent)
       return Across &&
-             pipe_driver<next_state, round::main_cont>::
-                 template observes_within_fn<N>();
+             pipe_driver<next_state>::template observes_within_fn<N>();
     else if constexpr (N == 1) return false;
     else return rest::template observes_within_fn<N - 1, Across>();
   }
@@ -612,7 +735,7 @@ struct pipe_chunk {
   template <class F, class First, class... Rest>
   static constexpr decltype(auto) forward_tail(F&& f, First&&, Rest&&... rest) {
     if constexpr (spent)
-      return pipe_driver<next_state, round::main_cont>::for_each_forward(
+      return pipe_driver<next_state>::for_each_forward(
           std::forward<F>(f), std::forward<Rest>(rest)...);
     else
       return rest::for_each_forward(std::forward<F>(f),
@@ -654,7 +777,7 @@ struct pipe_chunk {
       } else {
         constexpr bool future = [] {
           if constexpr (spent)
-            return pipe_driver<next_state, round::main_cont>::
+            return pipe_driver<next_state>::
                 template observes_within_fn<sizeof...(Rest)>();
           else
             return rest::template observes_within_fn<sizeof...(Rest)>();
@@ -675,8 +798,14 @@ struct pipe_chunk {
 };
 
 // The outer driver: opens chunks until the loop ends.
+// The outer driver: opens chunks until the loop ends. PHASE lives in the state's
+// register, so `Ended` is a projection of it, not a separate piece of state.
+template <class State, bool Ended>
+struct pipe_driver_impl;
+
+// Ended: no round runs; the final view is the state itself.
 template <class State>
-struct pipe_driver<State, false> {
+struct pipe_driver_impl<State, true> {
   using type = typename pipe_final_view<State>::view;
   template <class F, class... A>
   static constexpr void for_each(F&&, A&&...) noexcept {}
@@ -688,13 +817,14 @@ struct pipe_driver<State, false> {
 };
 
 template <class State>
-struct pipe_driver<State, true> {
-  using chunk = pipe_chunk<pipe_budget, State>;
+struct pipe_driver_impl<State, false> {
+  using chunk = pipe_chunk<State>;
 
   static consteval bool has_more_fn() { return chunk::has_more_fn(); }
   static consteval auto resume_state_fn() { return chunk::next_state_fn(); }
   using resume_state = typename decltype(resume_state_fn())::type;
-  using next = pipe_driver<resume_state, has_more_fn()>;
+  using next = pipe_driver_impl<resume_state,
+                                pipe_control::done(resume_state::reg)>;
 
   using type = typename decltype([] {
     if constexpr (has_more_fn())
@@ -738,32 +868,31 @@ struct pipe_driver<State, true> {
 };
 
 // ============================================================================
-// 8) Public runner: initial bitmap + for_each / type
+// 9) Public runner: initial register + liveness map, for_each / type
 // ============================================================================
-template <std::size_t Count>
-inline constexpr u64 initial_alive_mask =
-    Count >= 64 ? ~u64{0} : ((u64{1} << Count) - 1);
-
 template <class Main, class Nodes, class Gen, class Branch = void>
 struct meta_pipe_runner {
   static_assert(Nodes::size >= 1, "meta_pipe: run<> needs at least one node");
   static constexpr std::size_t main_nodes = Nodes::size;
   static constexpr std::size_t branch_nodes = branch_size_of<Branch>::value;
   static_assert(main_nodes + branch_nodes <= 64,
-                "meta_pipe: the liveness bitmap has only 64 bits "
+                "meta_pipe: the liveness map has only 64 bits "
                 "(main + branch)");
 
   static constexpr u64 initial_mask =
-      initial_alive_mask<main_nodes> |
-      (branch_size_of<Branch>::value
-           ? (initial_alive_mask<branch_nodes> << main_nodes)
-           : u64{0});
-  using state = pipe_state<Main, Nodes, Gen, Branch, initial_mask, 0,
-                           typename output_prev<Nodes, Gen>::type>;
-  // When the main closes the master gate up front, no round runs at all (the
-  // receivers stay uninitialized), matching the old pipe's `start` flag.
+      low_mask<main_nodes> |
+      (branch_nodes != 0 ? (low_mask<branch_nodes> << main_nodes) : u64{0});
+  // A fresh pipe starts at POS 0 with a full chunk budget. When the main closes
+  // the master gate up front, PHASE starts at done and no round runs at all (the
+  // receivers stay uninitialized) - the old `start` flag is now a register bit.
   static constexpr bool start = Main::template cont<initial_mask, void>;
-  using engine = pipe_driver<state, start>;
+  static constexpr u64 initial_reg = pipe_control::make(
+      static_cast<u8>(select8(start, pipe_control::phase_run,
+                              pipe_control::phase_done)),
+      static_cast<u8>(pipe_budget), 0);
+  using state = pipe_state<Main, Nodes, Gen, Branch, initial_reg, initial_mask,
+                           typename output_prev<Nodes, Gen>::type>;
+  using engine = pipe_driver<state>;
   using type = typename engine::type;
 
   template <class F, class... A>
@@ -922,3 +1051,4 @@ struct meta_pipe {
 };
 
 }  // namespace meta_ios
+

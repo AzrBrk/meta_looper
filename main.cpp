@@ -3,14 +3,17 @@
 #include "meta_iostream.hpp"
 #include "meta_objects.hpp"
 #include "meta_states.hpp"
+#include "meta_states_looper.hpp"
 #include "meta_stream.hpp"
 #include "meta_stream64.hpp"
 #include "meta_stream_control.hpp"
 #include "meta_utilities.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <typeinfo>
@@ -35,93 +38,82 @@ struct CMP_S{
 
 static_assert(f_size == sizeof(CMP_S));
 
-template<std::size_t I>
-struct break_at{
-  template<auto W, auto L, auto U, class Obj>
-  static constexpr meta_core64::u64 value = []{
-    constexpr auto w = meta_stream64::ops::yield(U);
-    constexpr auto pos = static_cast<std::size_t>(meta_core64::lw::pos_v(L));
-    if constexpr (pos == I) return (w & ~0xffff | 0b0000000100000001);
-    else return w;
-  }(); 
-};
 
-//keep_bits: the bits still on while not at I
-//emit_bits: the final bits emits on at I
-template <u64 I, u8 keep_bits = meta_core64::gates::defaults & ~meta_core64::gates::obs, u8 emit_bits = meta_core64::gates::defaults>
-struct exactly_at_keep_emit {
-  static constexpr meta_core64::u16 gates_instruct = 0b0000000000000001; //shape of f_gates family instruction
-  static constexpr meta_core64::u16 keep_gates_instruct = gates_instruct | (keep_bits << 3);
-  static constexpr meta_core64::u16 emit_gates_instruct = gates_instruct | (emit_bits << 3);
-  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
-  static constexpr u64 value = [] {
-    u64 w = U & ~0xffff; //clear instruction area;
-    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
-    if constexpr (pos == I){
-      return w | emit_gates_instruct | (u64{1} << 41);
+struct ignore_reference{
+  static constexpr std::size_t offset_shift = 16;
+  static constexpr std::size_t reject_bits_shift = 24;
+  static constexpr std::size_t reference_mark_shft = 40;
+  static constexpr u64 reference_mark_mask = u64{1} << reference_mark_shft;
+  static constexpr u64 clear_reject_mask = ~(u64{0xff} << reject_bits_shift);
+  template<auto W, auto L, auto U, meta_objects::meta_object_t obj>
+  static constexpr meta_core64::u64 value = []{
+    if constexpr (W == 0){
+      // a new round: forget the last round's mark and offset
+      return U & ~((u64{1} << reference_mark_shft) | (u64{0xff} << offset_shift));
     }
-    else if constexpr (pos == (I + 1) && W == 0){
-      return meta_stream64::ops::stop(w) | (u64{1} << 42);
+    if constexpr (W == 1) // after generator execution
+    {
+      if constexpr(std::is_reference_v<meta_loop::meta_produce_t<obj>>){//at W1 obj = executed generator, if generator is to output a reference type
+        constexpr auto gates = (L >> meta_core64::lw::gates_shift) & 0xff;
+        constexpr auto turn_off_obs_rec = gates & ~(meta_core64::gates::obs | meta_core64::gates::rec);
+        //at W2 turn off receiver, do not communicate, by turning off the receiver, it will not calculate the offset of reference type, which is ill-legel in cpp
+        //delay instruction gates triggered in W1, works at W2.,obs off, the lambda is not invoked where there is reference type.
+        constexpr meta_core64::u16 delay_instruction_at_w2 = 0b10101 | (turn_off_obs_rec << 5);
+
+        return (U | (u64{1} << reference_mark_shft)) & ~0xffff | delay_instruction_at_w2;
+      }
     }
-    else return w | keep_gates_instruct | (u64{1} << 40);
+    if constexpr (W == 3){//after receiver executed(/or not executed)
+      constexpr u8 offset = static_cast<u8>(exp_utilities::value_of<get_type<obj>>);//the receiver meta_aligned_iterator receive a type from generator
+                                                                                    //and calculate the offset in alignment, offered by its::value
+      constexpr u8 read_bits = static_cast<u8>((U >> reject_bits_shift) & 0xff);
+      static_assert(meta_core64::lw::pos_v(L) < 8);
+      constexpr bool has_reference_mark = (U & reference_mark_mask) == 0;
+      constexpr u8 reject_judge = has_reference_mark << meta_core64::lw::pos_v(L);
+      constexpr u8 reject_bits = static_cast<u8>(read_bits | reject_judge);
+      return meta_stream64::ops::yield(( U & clear_reject_mask) | (u64{ offset} << offset_shift) | (u64{ reject_bits} << reject_bits_shift));
+    }
+    return U;
   }();
 };
 
+
+
 int main() {
-  std::byte data[f_size];
-  range_t R{data};
-  tsa::initialize(R, 1, 'k', std::string("hello"));
 
-  for(auto i : R){
-    std::cout << i << std::endl;
-  }
+  int a = 10;
+  int & ra = a;
 
-  for(auto riter = R.rbegin(); riter != R.rend(); ++riter){
-    std::cout << *riter << std::endl;
-  }
+  std::string s = "reference";
+  std::string& rs = s;
 
-  std::cout << "ignore first element: " << std::endl; 
+  alignas(std::max_align_t) std::byte buffer[100];
 
-  meta_states::run<stream_states_co<ignore_for<0, 1u, meta_core64::gates::obs>>, 
-    meta_aligned_iterator<>, 
-    meta_istream_list<int, char, std::string>>
-    ::for_each([&R](auto ptr_stream){
-      std::cout << ptr_stream.object().get(R.data()) << std::endl;
-    });
-  
-  std::cout << "ignore first two elements: " << std::endl;
-  meta_states::run<stream_states_co<ignore_for<0, 2u, meta_core64::gates::obs>>, 
-  meta_aligned_iterator<>, 
-  meta_istream_list<int, char, std::string>>
-  ::for_each([&R](auto ptr_stream){
-      std::cout << ptr_stream.object().get(R.data()) << std::endl;
-  });
+  auto mask = meta_states::run<
+  stream_states_co<ignore_reference>,                               //meta coroutine abstructed stream scheduler, with ignore_reference logic
+  meta_aligned_iterator<>,                                          //receiver
+  meta_istream_list<int&, char, std::string&, std::string, double>  //generator
+  //when encounter reference types from meta_istream, turn off meta_aligned_iterator
+  //obs is off when reference types encounter, no defence code needed in lambda
+  >::for_each_forward([&buffer]<class loop_view, class args>(loop_view v, args&& arg){
+    constexpr auto U = decltype(v)::states::U;
+    std::printf("USER register: %llu\n", U);
+    
+    std::printf("emplaced at offset: %llu\n", ((U >> ignore_reference::offset_shift) & 0xff));
+    v.object().emplace(buffer, arg);
+    
+    return static_cast<u8>((U >> ignore_reference::reject_bits_shift)&0xff);
+  }, ra, 'k', rs, std::string("hello"), 2.33);
 
-  std::cout << "ignore second elements: " << std::endl;
-  meta_states::run<stream_states_co<ignore_for<1, 1u, meta_core64::gates::obs>>, 
-  meta_aligned_iterator<>,                   //receiver
-  meta_istream_list<int, char, std::string>  /*generator*/>
-  ::for_each([&R](auto ptr_stream){
-      std::cout << ptr_stream.object().get(R.data()) << std::endl;
-  });
+  std::printf("constructed mask = %b\n", mask);
+  struct S{
+    char a;
+    std::string s;
+    double d;
+  };
 
-  std::cout << "select the I arguments, without tuple:" << std::endl;
-  //with bit finish to optimize window communications, since they're not needed here
-  constexpr auto i = run<
-    stream_states_co<exactly_at_keep_emit<2, 
-                        meta_core64::gates::finish | meta_core64::gates::cont | meta_core64::gates::consume, 
-                        meta_core64::gates::defaults | meta_core64::gates::finish>
-                    >,
-    stream_timer<4>
-  >::for_each_forward([](auto args_stream, auto && arg)->decltype(auto){
-    return decltype(args_stream)::states::U;
-  }, 1, std::string("hello world"), 3, 'k');
-  std::cout << i << std::endl;
-  for(unsigned int k = 0; k < 8; ++k){
-    std::cout << std::bitset<8>((i >>( 8 * k)) & 0xff) << std::endl;
-  }
+  S* data = reinterpret_cast<S*>(buffer);
+  std::printf("a = %c, s = %s, d = %.2f\n", data->a, data->s.data(), data->d);
 
-
-  tsa::destroy_range(R);
   
 }
