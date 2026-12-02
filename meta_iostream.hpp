@@ -12,10 +12,11 @@
 //
 // ---------------------------------------------------------------------------
 // meta_istream semantics (initializer form): construction does not touch the
-// user type list. The first call runs initialize, which copies that list into
-// an exp_list payload; every later apply advances only on that payload
-// (pop_front / front). Therefore:
-//   - the user type list is never modified;
+// user type list. The first call runs initialize, which re-tags that list as the
+// payload `is_list<Tys...>`; every later apply advances only the cursor
+// (`is_list_iter<I, direction, payload>`), and the round's value comes from
+// `element_at` (the __type_pack_element builtin when available). Therefore:
+//   - the user type list is never modified and never re-spelled per round;
 //   - any "type-list shaped" input works (exp_list, std::tuple, std::variant);
 //   - the stream starts uninitialized and joins the looper's no-argument
 //     initialization protocol.
@@ -55,9 +56,13 @@ using meta_quote::bind_binary;
 using meta_quote::binary;
 using meta_quote::unary;
 
+
+template<std::size_t I>
+using stream_timer = meta_objects::to_timer<meta_objects::meta_empty_o, I>;
 // The payload declares "I am done": the looper and conditions use it to detect
 // the end of a stream instead of guessing the payload shape (list length,
 // counter, ...).
+
 template <bool End, class EndType = end_of_list>
 struct end_of_stream {
   static constexpr bool end = End;
@@ -127,115 +132,119 @@ struct template_forward<container_<types...>>{
 // 1) Basic istream / ostream
 // ============================================================================
 
+// meta_istream<TL, direction = true>: walk a type list with a cursor.
+//
+// The payload is the user list re-tagged as `is_list<Tys...>` (initialize never
+// re-spells the element pack), and every later apply advances only the *index*:
+// `is_list_iter<I, direction, is_list<Tys...>>`. The element for the round comes
+// from `element_at`, read once per round.
+//
+// This replaced the old pop_front form deliberately: pop_front built a fresh,
+// progressively shorter list type every round (the whole tail re-spelled inside
+// the stream state), which cost ~2.3x the template-instantiation memory and
+// ~1.35-1.75x the compile time of the cursor form at 1024-2048 rounds, and the
+// gap grows with the list length. Numbers: README.md "meta_iostream.hpp".
+//
+// direction = false walks from the last element towards the first. Both
+// directions report `length` as "how many are left including this one", so a
+// stage view's left() decreases either way.
 namespace basic_istream_detail {
-// Advance function with an initializer: initialize builds the payload (a copy of
-// the user list as an exp_list), and every later step only pops from that
-// payload - the user type list is never touched.
+// The payload: the user elements, tagged. A dedicated template so a payload type
+// never collides with the user's own list spelling.
+template <class... Tys>
+struct is_list {};
+
+// Explicit terminal state: no index, no out-of-range selection, and advancing
+// further stays put (the old reverse walk counted down through size_t(-1) and
+// still held an illegal `exp_select<-1, TL>`).
 template <class TL>
-struct list_dec {
-  template <this_ref list, class...>
-  using apply = list::pop_front;
-  template <no_arguments>
-  using initialize = to_exp_list_t<TL>;
+struct is_list_end : end_of_stream<true> {
+  static constexpr std::size_t length = 0;  // nothing left when ended
+  using type = no_exist_type;
+  using next = is_list_end;     // absorbing state
+  using reverse = is_list_end;  // the terminal state has no position either way
 };
 
-template <this_ref list>
-using front_of = typename list::front;
+template <std::size_t I, bool direction, class TL>
+struct is_list_iter;
+
+// Element I of the payload. With the compiler builtin (same switch meta_utilities
+// uses for take) this is one pack expansion; without it, exp_select_from's
+// binary-split drop still works but costs a chain per round.
+template <std::size_t I, class TL>
+struct element_at {
+  using type = exp_utilities::exp_select_from<0, I, TL>;
+};
+#if META_UTILITIES_HAS_TYPE_PACK_ELEMENT
+template <std::size_t I, template <class...> class TL, class... Tys>
+struct element_at<I, TL<Tys...>> {
+  static_assert(I < sizeof...(Tys), "meta_istream: cursor is past the payload");
+  using type = __type_pack_element<I, Tys...>;
+};
+#endif
+
+// Forward and reverse differ only at the boundary cell: forward ends after
+// size-1, reverse after 0. The explicit split is not a conditional_t: with
+// Ended == true only the specialization is instantiated, so I - 1 / I + 1 never
+// even form and size_t(-1) cannot appear as a type argument.
+template <bool Ended, std::size_t I, bool direction, class TL>
+struct next_iter {
+  using type = is_list_iter<(direction ? I + 1 : I - 1), direction, TL>;
+};
+template <std::size_t I, bool direction, class TL>
+struct next_iter<true, I, direction, TL> {
+  using type = is_list_end<TL>;
+};
+
+// I is an absolute index: forward walks 0 -> total-1, reverse total-1 -> 0.
+// length follows the exp_size protocol (a ::length member is used directly) and
+// reports "how many are left including the current element", which is what the
+// pop_front form reported as its payload length.
+template <std::size_t I, bool direction, class TL>
+struct is_list_iter : end_of_stream<false> {
+  static constexpr std::size_t total = exp_size<TL>;
+  static constexpr bool next_ends = direction ? (I + 1 == total) : (I == 0);
+  static constexpr std::size_t length = direction ? (total - I) : (I + 1);
+  using type = typename element_at<I, TL>::type;
+  using reverse = is_list_iter<I, !direction, TL>;  // same position, flipped
+  using next = typename next_iter<next_ends, I, direction, TL>::type;
+};
+
+template <class TL, bool direction = true>
+struct list_iter_advance_f {
+  using payload_t = reload_to<TL, is_list<>>;
+
+  // An empty list starts in the terminal state; otherwise forward starts at 0
+  // and reverse at size-1.
+  template <bool Empty, class P, bool dir>
+  struct first_iter {
+    using type = is_list_iter<(dir ? 0 : exp_size<P> - 1), dir, P>;
+  };
+  template <class P, bool dir>
+  struct first_iter<true, P, dir> {
+    using type = is_list_end<P>;
+  };
+
+  template <class this_typelist, class...>
+  using apply = typename this_typelist::next;
+  template <no_arguments>
+  using initialize =
+      typename first_iter<(exp_size<payload_t> == 0), payload_t, direction>::type;
+};
+
+struct list_ret_f {
+  template <class this_typelist>
+  using apply = get_type<this_typelist>;
+};
 }  // namespace basic_istream_detail
 
-template <class TL>
-using meta_istream =
-    meta_ret_object<basic_istream_detail::list_dec<TL>,
-                    unary<basic_istream_detail::front_of>>;
+template <class TL, bool direction = true>
+using meta_istream = meta_objects::meta_ret_object<
+    basic_istream_detail::list_iter_advance_f<TL, direction>,
+    end_of_ret<basic_istream_detail::list_ret_f>>;
 
 template <class... Tys>
 using meta_istream_list = meta_istream<exp_list<Tys...>>;
-
-namespace bid_direction_istrema_detail{
-// Iterates the payload: rebinds the user list's elements onto is_list and
-// borrows only its length (exp_size).
-  template <class ...Tys>
-  struct is_list{};
-
-// Explicit terminal state: the old implementation let the reverse `next` count
-// down from 0 to size_t(-1) and tested I == static_cast<std::size_t>(-1) - the
-// index was "wrapped out" of arithmetic, and is_list_iter<-1> still held an
-// illegal `type = exp_select<-1, TL>`. Now "ended" is a state of its own: no
-// index, no out-of-range selection, advancing further stays put.
-  template<class TL>
-  struct is_list_end: end_of_stream<true>{
-  static constexpr std::size_t length = 0;  // no remaining elements when ended
-    using type = no_exist_type;
-  using next = is_list_end;     // absorbing state
-  using reverse = is_list_end;  // the terminal state has no position either way
-  };
-
-  template<std::size_t I, bool direction, class TL>
-  struct is_list_iter;
-
-// Forward and reverse differ only at the boundary cell: forward ends after
-// size-1 and reverse after 0. An explicit split replaces conditional_t: with
-// Ended == true only the specialization is instantiated, so I - 1 / I + 1 never
-// even form and size_t(-1) cannot appear in a type argument.
-  template<bool Ended, std::size_t I, bool direction, class TL>
-  struct next_iter{
-    using type = is_list_iter<(direction ? I + 1 : I - 1), direction, TL>;
-  };
-  template<std::size_t I, bool direction, class TL>
-  struct next_iter<true, I, direction, TL>{
-    using type = is_list_end<TL>;
-  };
-
-// I is an absolute index: forward walks 0 -> total-1, reverse total-1 -> 0.
-// Both directions share the same index semantics; only the end condition of
-// next differs.
-// length follows the exp_size protocol: exp_size checks for ::length first (the
-// has_length branch in meta_utilities) and uses it directly. It reports "how many
-// are left including the current element", matching meta_istream (pop_front, the
-// payload length is the remaining count), so states.left() decreases in both
-// directions as the stream advances.
-  template<std::size_t I, bool direction, class TL>
-  struct is_list_iter: end_of_stream<false>{
-    static constexpr std::size_t total = exp_size<TL>;
-    static constexpr bool next_ends = direction ? (I + 1 == total) : (I == 0);
-    static constexpr std::size_t length = direction ? (total - I) : (I + 1);
-    using type = exp_utilities::exp_select_from<0, I, TL>;
-  using reverse = is_list_iter<I, !direction, TL>;  // same position, flipped direction
-    using next = typename next_iter<next_ends, I, direction, TL>::type;
-  };
-
-  template<class TL, bool direction = true>
-  struct list_iter_advance_f{
-    using payload_t = reload_to<TL, is_list<>>;
-
-// An empty list starts in the terminal state; otherwise forward starts at 0 and
-// reverse at size-1.
-    template<bool Empty, class P, bool dir>
-    struct first_iter{
-      using type = is_list_iter<(dir ? 0 : exp_size<P> - 1), dir, P>;
-    };
-    template<class P, bool dir>
-    struct first_iter<true, P, dir>{
-      using type = is_list_end<P>;
-    };
-
-    template<class this_typelist, class ...Tys>
-    using apply = typename this_typelist :: next;
-    template<no_arguments>
-    using initialize = typename first_iter<(exp_size<payload_t> == 0),
-                                           payload_t, direction>::type;
-  };
-
-  struct list_ret_f{
-    template<class this_typelist>
-    using apply = get_type<this_typelist>;
-  };
-  
-}
-template<class TL, bool direction = true>
-using meta_bistream = meta_objects::meta_ret_object<
-  bid_direction_istrema_detail::list_iter_advance_f<TL, direction>,
-  end_of_ret<bid_direction_istrema_detail::list_ret_f>>;
 
 namespace basic_ostream_detail {
 template <class L, class T>
@@ -268,18 +277,18 @@ using meta_ostream = meta_object<basic_ostream_detail::ostream_f<TL>>;
 // ============================================================================
 
 namespace transform_istream_detail {
-using basic_istream_detail::list_dec;
-using basic_istream_detail::front_of;
-
-// Take the front of current, then run the user F over it.
+// Take the element the cursor selected, then run the user F over it.
 template <class F, class this_list>
-using pop_transform_f = meta_invoke<F, front_of<this_list>>;
+using iter_transform_f = meta_invoke<F, get_type<this_list>>;
 }  // namespace transform_istream_detail
 
+// Same cursor walk as meta_istream (see basic_istream_detail), with the user F
+// applied to the round's element on read. Wrapped in end_of_ret like meta_istream
+// so the terminal state still reports end_of_list (a stream that can end).
 template <class TL, class F>
-using meta_transform_istream =
-    meta_ret_object<transform_istream_detail::list_dec<TL>,
-                    bind_binary<transform_istream_detail::pop_transform_f, F>>;
+using meta_transform_istream = meta_ret_object<
+    basic_istream_detail::list_iter_advance_f<TL>,
+    end_of_ret<bind_binary<transform_istream_detail::iter_transform_f, F>>>;
 
 namespace transform_ostream_detail {
 using basic_ostream_detail::add_f;

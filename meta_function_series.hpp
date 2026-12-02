@@ -111,24 +111,22 @@ struct return_storage<void> {
 template <class Binder>
 using return_slot_of = typename return_storage<typename Binder::return_type>::type;
 
-// Used by series_cat: call the callback only on the last round (the G_NOT_SKIP
-// gate of stream_states_co opens on the last round and stays closed before it),
-// and close G_CONTINUE after N rounds.
+// Used by series_cat: call the callback only on the last round (OBS opens on the
+// last round and stays closed before it), and drop CONT after N rounds.
 template <std::size_t N>
 struct last_round_condition {
-  template <class Window, class Flags, class Object>
-  struct apply {
-    static constexpr auto value = [] {
-      constexpr std::size_t index = meta_states::user_fn::index_of<Flags>();
-      if (index >= N) {
-        return Flags::template opDeact<meta_states::G_CONTINUE>::value;
-      }
-      if (index + 1 < N) {
-        return Flags::template opDeact<meta_states::G_NOT_SKIP>::value;
-      }
-      return Flags::template opSet<meta_states::G_NOT_SKIP>::value;
-    }();
-  };
+  template <meta_core64::u8 Window, meta_core64::u64 L, meta_core64::u64 U,
+            meta_objects::meta_object_t Obj>
+  static constexpr meta_core64::u64 value = [] {
+    meta_core64::u64 w = meta_stream64::ops::yield(U);
+    if constexpr (Window == meta_states::pre_rec_exec) {
+      const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+      // Observe the Nth round (pos == N-1); stop once pos reaches N.
+      w = meta_stream64::ops::with_obs(w, pos + 1 == N);
+      if (pos >= N) w = meta_stream64::ops::stop(w);
+    }
+    return w;
+  }();
 };
 
 }  // namespace detail
@@ -232,17 +230,19 @@ class function_series {
   using stages_layout = detail::aligned_slot_layout<0, stages_list>;
 
 // Standard looper pipeline: index_sequence_istream<stage_count> produces exactly
-// N rounds, meta_jostream collects the indices by type, and stream_states_co<>
-// detects the end; no custom stop condition and no repeat-plus-manual-G_CONTINUE.
+// N rounds and stream_states_co<> detects the end; the callback reads its stage
+// number from stage.index(), so the receiver only has to carry the round (no
+// collected list is ever read back).
   using series_generator =
       meta_iostream::index_sequence_istream<stage_count>;
-  using series_receiver = meta_iostream::meta_jostream<exp_list<>>;
+  using series_receiver = meta_iostream::meta_iterator;
   using series_condition = meta_ios::stream_states_co<>;
   using series_loop =
       meta_states::run<series_condition, series_receiver, series_generator>;
 
     using stages_loop = meta_states::run<
-      series_condition, meta_iostream::meta_aligned_iterator<>,
+      meta_ios::node_con<meta_stream64::unchanged, true>,
+      meta_iostream::meta_aligned_iterator<>,
       meta_iostream::meta_istream<stages_list>>;
 
   template <std::size_t I>
@@ -328,7 +328,7 @@ class function_series {
   explicit function_series(Binders... binders) {
     construct_stages(std::move(binders)...);
     try {
-      construct_returns(std::make_index_sequence<stage_count>{});
+      construct_returns(detail::slot_indices<stage_count>{});
     } catch (...) {
       destroy_stages();
       throw;
@@ -359,7 +359,7 @@ class function_series {
       throw;
     }
     try {
-      construct_returns(std::make_index_sequence<stage_count>{});
+      construct_returns(detail::slot_indices<stage_count>{});
     } catch (...) {
       destroy_stages();
       throw;
@@ -370,8 +370,7 @@ class function_series {
   void construct_series_pack(Series&& series, Rest&&... rest) {
     append_series_stages<TargetBase>(
         std::forward<Series>(series),
-        std::make_index_sequence<
-            std::remove_cvref_t<Series>::stage_count>{});
+        detail::slot_indices<std::remove_cvref_t<Series>::stage_count>{});
     if constexpr (sizeof...(Rest) > 0) {
       construct_series_pack<
           TargetBase + std::remove_cvref_t<Series>::stage_count>(
@@ -379,10 +378,10 @@ class function_series {
     }
   }
 
-  template <std::size_t TargetBase, class Series, std::size_t... I>
-  void append_series_stages(Series&& series, std::index_sequence<I...>) {
-    (construct_stage_at<TargetBase + I>(
-         std::move(std::forward<Series>(series).template stage<I>())),
+  template <std::size_t TargetBase, class Series, class... I>
+  void append_series_stages(Series&& series, exp_list<I...>) {
+    (construct_stage_at<TargetBase + I::value>(
+         std::move(std::forward<Series>(series).template stage<I::value>())),
      ...);
   }
 
@@ -400,7 +399,7 @@ class function_series {
       : series_index_(other.series_index_), argc_index_(other.argc_index_) {
     copy_stages(other);
     try {
-      copy_returns(other, std::make_index_sequence<stage_count>{});
+      copy_returns(other, detail::slot_indices<stage_count>{});
     } catch (...) {
       destroy_stages();
       throw;
@@ -412,7 +411,7 @@ class function_series {
       : series_index_(other.series_index_), argc_index_(other.argc_index_) {
     move_stages(other);
     try {
-      move_returns(other, std::make_index_sequence<stage_count>{});
+      move_returns(other, detail::slot_indices<stage_count>{});
     } catch (...) {
       destroy_stages();
       throw;
@@ -426,7 +425,7 @@ class function_series {
     destroy_stages();
     copy_stages(other);
     try {
-      copy_returns(other, std::make_index_sequence<stage_count>{});
+      copy_returns(other, detail::slot_indices<stage_count>{});
     } catch (...) {
       destroy_stages();
       throw;
@@ -443,7 +442,7 @@ class function_series {
     destroy_stages();
     move_stages(other);
     try {
-      move_returns(other, std::make_index_sequence<stage_count>{});
+      move_returns(other, detail::slot_indices<stage_count>{});
     } catch (...) {
       destroy_stages();
       throw;
@@ -481,41 +480,43 @@ class function_series {
   template <class... Args>
     requires(sizeof...(Args) == total_args)
   void initialize(Args&&... args) {
-    initialize_empty(std::make_index_sequence<stage_count>{},
+    initialize_empty(detail::slot_indices<stage_count>{},
                      std::forward<Args>(args)...);
   }
 
  private:
-  template <std::size_t Index, class Arg, std::size_t... Stage>
-  void initialize_flat_slot(Arg&& arg, std::index_sequence<Stage...>) {
+  template <std::size_t Index, class Arg, class... Stage>
+  void initialize_flat_slot(Arg&& arg, exp_list<Stage...>) {
     constexpr auto owner = [] {
-      constexpr std::array starts{stage_start<Stage>()...};
-      constexpr std::array counts{stage_type<Stage>::arg_count...};
+      constexpr std::array starts{stage_start<Stage::value>()...};
+      constexpr std::array counts{stage_type<Stage::value>::arg_count...};
       for (std::size_t stage = 0; stage < stage_count; ++stage)
         if (Index >= starts[stage] && Index < starts[stage] + counts[stage])
           return stage;
       return stage_count;
     }();
-    stage_at<owner>().template emplace_empty_slot<Index - stage_start<owner>()>(
-        std::forward<Arg>(arg));
+    stage_at<owner>().template emplace_empty_slot<
+        Index - stage_start<owner>()>(std::forward<Arg>(arg));
   }
 
-  template <std::size_t... Index, class... Args>
-  void initialize_flat_slots(std::index_sequence<Index...>, Args&&... args) {
-    (initialize_flat_slot<Index>(std::forward<Args>(args),
-                                std::make_index_sequence<stage_count>{}), ...);
+  template <class... Index, class... Args>
+  void initialize_flat_slots(exp_list<Index...>, Args&&... args) {
+    (initialize_flat_slot<Index::value>(
+         std::forward<Args>(args),
+         detail::slot_indices<stage_count>{}),
+     ...);
   }
 
-  template <std::size_t... Stage, class... Args>
-  void initialize_empty(std::index_sequence<Stage...>, Args&&... args) {
-    if (((stage_at<Stage>().bound_count() != 0) || ...))
+  template <class... Stage, class... Args>
+  void initialize_empty(exp_list<Stage...>, Args&&... args) {
+    if (((stage_at<Stage::value>().bound_count() != 0) || ...))
       throw exception{error::argument_overflow};
     try {
-      initialize_flat_slots(std::make_index_sequence<total_args>{},
+      initialize_flat_slots(detail::slot_indices<total_args>{},
                             std::forward<Args>(args)...);
       argc_index_ = total_args;
     } catch (...) {
-      (stage_at<stage_count - 1 - Stage>().clear(), ...);
+      (stage_at<stage_count - 1 - Stage::value>().clear(), ...);
       argc_index_ = 0;
       throw;
     }
@@ -619,41 +620,41 @@ class function_series {
     self.template execute_stage<I>();
   }
 
-  template <std::size_t... I>
-  static constexpr auto make_execute_table(std::index_sequence<I...>) {
-    return std::array<stage_fn, sizeof...(I)>{&execute_thunk<I>...};
+  template <class... I>
+  static constexpr auto make_execute_table(exp_list<I...>) {
+    return std::array<stage_fn, sizeof...(I)>{&execute_thunk<I::value>...};
   }
 
   static constexpr auto execute_table =
-      make_execute_table(std::make_index_sequence<stage_count>{});
+      make_execute_table(detail::slot_indices<stage_count>{});
 
   template <std::size_t I>
   static void advance_thunk(function_series& self) {
     self.template advance_stage<I>();
   }
 
-  template <std::size_t... I>
-  static constexpr auto make_advance_table(std::index_sequence<I...>) {
-    return std::array<stage_fn, sizeof...(I)>{&advance_thunk<I>...};
+  template <class... I>
+  static constexpr auto make_advance_table(exp_list<I...>) {
+    return std::array<stage_fn, sizeof...(I)>{&advance_thunk<I::value>...};
   }
 
   static constexpr auto advance_table =
-      make_advance_table(std::make_index_sequence<stage_count>{});
+      make_advance_table(detail::slot_indices<stage_count>{});
 
   template <std::size_t Previous>
   static void bind_last_thunk(function_series& self) {
     self.template feed_return_into<Previous + 1>();
   }
 
-  template <std::size_t... P>
-  static constexpr auto make_bind_last_table(std::index_sequence<P...>) {
-    return std::array<stage_fn, sizeof...(P)>{&bind_last_thunk<P>...};
+  template <class... P>
+  static constexpr auto make_bind_last_table(exp_list<P...>) {
+    return std::array<stage_fn, sizeof...(P)>{&bind_last_thunk<P::value>...};
   }
 
 // Indexed by the previous stage; the table is empty and never indexed when
 // stage_count == 1.
   static constexpr auto bind_last_table =
-      make_bind_last_table(std::make_index_sequence<stage_count - 1>{});
+      make_bind_last_table(detail::slot_indices<stage_count - 1>{});
 
  public:
 // ---- Execution ----
@@ -943,11 +944,12 @@ class function_series {
     stages_constructed_ = 0;
   }
 
-  template <std::size_t... I>
-  void construct_returns(std::index_sequence<I...>) {
+  template <class... I>
+  void construct_returns(exp_list<I...>) {
     std::size_t constructed = 0;
     try {
-      ((::new (static_cast<void*>(return_address<I>())) return_slot<I>{},
+      ((::new (static_cast<void*>(return_address<I::value>()))
+            return_slot<I::value>{},
         ++constructed),
        ...);
     } catch (...) {
@@ -973,12 +975,12 @@ class function_series {
     returns_ready_ = false;
   }
 
-  template <std::size_t... I>
-  void copy_returns(function_series const& other, std::index_sequence<I...>) {
+  template <class... I>
+  void copy_returns(function_series const& other, exp_list<I...>) {
     std::size_t constructed = 0;
     try {
-      ((::new (static_cast<void*>(return_address<I>()))
-            return_slot<I>(other.template return_at<I>()),
+      ((::new (static_cast<void*>(return_address<I::value>()))
+            return_slot<I::value>(other.template return_at<I::value>()),
         ++constructed),
        ...);
     } catch (...) {
@@ -988,12 +990,12 @@ class function_series {
     returns_ready_ = true;
   }
 
-  template <std::size_t... I>
-  void move_returns(function_series& other, std::index_sequence<I...>) {
+  template <class... I>
+  void move_returns(function_series& other, exp_list<I...>) {
     std::size_t constructed = 0;
     try {
-      ((::new (static_cast<void*>(return_address<I>()))
-            return_slot<I>(std::move(other.template return_at<I>())),
+      ((::new (static_cast<void*>(return_address<I::value>()))
+            return_slot<I::value>(std::move(other.template return_at<I::value>())),
         ++constructed),
        ...);
     } catch (...) {

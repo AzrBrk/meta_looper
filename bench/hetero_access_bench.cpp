@@ -223,7 +223,7 @@ struct row {
 // 运行期位图取位（与 aligned_iterator_storage::slot_mask_hit 同一套写法）。
 template <class T, class... Ty>
 inline bool mask_bit(std::size_t index) {
-  constexpr u128 mask = type_mask_series<T, Ty...>;
+  constexpr auto mask = type_mask_series<T, Ty...>;
   std::uint64_t const half = index < 64 ? mask.low : mask.high;
   return ((half >> (index & 63)) & 1) != 0;
 }

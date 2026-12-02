@@ -16,6 +16,45 @@
    `meta_ios` / `meta_states` / `meta_objects` / `meta_stream` / `meta_utilities` /
    `type_safe_aligned*` 等基础件，先说明原因、影响和替代方案，得到同意后再动。改动优先用
    位运算 / 常量掩码 / `if constexpr`，避免增加模板实例化。
+
+   **状态只准进主 flags，严禁散成一堆模板实参**（`meta_states_looper` / `meta_pipe` 等
+   基础组件）。数值 / 布尔**状态**——轮次、剩余预算、当前 phase、计时器计数、方向、
+   是否跨 chunk、是否已发射 / 已送达——必须有唯一的家：looper word 的位域
+   （`meta_core64::lw`）或 user word 的 `USER` 状态块（`uw::with_user` / `user_v`），
+   读写走位运算 / 常量掩码。
+   - **严禁**出现“主 flags 里只有几位状态，外面却拖着一大堆 `std::size_t` / `bool` /
+     `u8` 模板参数”的形态。那是把同一个状态机拆成两套：跨窗口 / 跨 chunk / 跨层的
+     传递必然漏同步，类模板名按状态组合膨胀，实例化量随状态位数 2^n 翻倍——正是本条
+     要防的编译时间爆炸。
+   - 模板参数只允许携带**类型**（Receiver / Generator / Fn / Driver / 类型列表），或
+     一次性的编译期外形（`exactly_at<I>` 的阈值、`index_sequence_istream<N>` 的 N、
+     `meta_aligned_iterator<Align>` 的对齐值）；**不得**用它保存“跑到第几轮 / 还剩几轮 /
+     是否已经 X”这类会变的状态。
+   - 正确形态是“编译期参数只做种子，运行期读 flags”：`flags_driver_mso<Budget>` 把
+     `Budget` 写进 `remaining` 位（`driver_control::remaining_shift`），之后每轮只看
+     `remaining` / `phase` 两个 `u8` 字段；不要写成
+     `flags_chunk<Driver, State, RemainingRounds, Emitted, ...>`。
+   - 需要判断状态时用 `if constexpr` 读 `State::L` / `State::U` 的 `static constexpr`
+     位域值（`lw::pos_v` / `lw::gates_v` / `uw::user_v` …），不要从外面再塞一份。
+   - **区分“投影”和“状态”**：`window_exchange<Enter, Negotiate, Window, Seed, ...>`、
+     `step::enter2` 这类每轮从 `L` 现算的编译期常量是投影，允许——否则 `if constexpr`
+     无从下手。判定标准是**谁是真源**：删掉这个模板实参后能不能只凭 flags 重新算出来？
+     能重算的是投影，必须从 flags 算、不得从外面塞；算不出来的才是状态，而状态必须进
+     flags（先扩 flags 位域，再动别处）。
+   - 引擎内部的编译期**探测**参数（`observes_fn<AcrossChunks>`、`observes_within_fn<N>`
+     的 `N`）只是“当场问一个问题”，不是持久状态：可以保留，但不得跨轮往下带，也不得
+     每加一个状态就再添一个 `bool` 模板形参。
+   - **严禁用 `constexpr` 结构体绕过上面这条。** flags 必须是**单个 `u64` 整型位图**，
+     不能是 `constexpr` 结构体（聚合、位域 `struct`、`std::array<u8, N>`、
+     `std::pair`、自定义 `struct` 一律不行），也不能以结构体 NTTP 的形式跨层传递。
+     理由：结构体只是把同样的“一堆字段”换个包装——模板名照样按字段组合膨胀，
+     `if constexpr` 取值仍要逐成员穿透，位运算 / 常量掩码统一读写的好处全部丢掉，
+     而且结构体 NTTP 的跨编译器一致性和编译开销都更糟。多字段就是**扩 `u64` 位域**，
+     按 `meta_core64::lw` / `uw` 的样式给每段写 `*_shift` / `*_mask` / `*_v` /
+     `with_*` 访问器；真的超过 64 位，说明状态设计该分层（拆成 looper word + user word，
+     像现在的两字模型），而不是塞进结构体。
+     允许的载体只有一个 `u64` 值本身，以及协议里包着这个值的 `flags_operator<u64>` /
+     `meta_states_object<u64, Fn>`——它们不是一个字段集合，仍然只有一份位图。
 3. **禁止 `std::conditional_t` 这类“两个分支都要实例化”的类型选择**：未选中的分支一旦
    本身不合法，编译就会炸。用 `select_if_t`（惰性 thunk）、`if constexpr` 或偏特化。
 4. **修改前先读 `meta_states_looper.md` 的使用说明**；发现文档和实际行为不符，先改文档；
@@ -61,6 +100,72 @@
      `G_CONSUME` 决定，关掉则同一实参传给下一轮），`for_each` 每轮拿完整实参包。需要
      “一次摊开整包”时，让接收器（ostream）把每轮产物收成 `exp_list`，再对那份列表做一次
      variadic 展开（例：`meta_ios::meta_pipe<istream>::all_to<receiver>::run<ostream>`）。
+
+9. **模板参数优先用 concept 约束，不要写裸 `class` / `typename`；元对象协议里的 `Fn`
+   必须是 `meta_function_t`；接收元对象的模板参数必须是 `meta_object_t` 或其子集
+   concept。** 约束写在声明处（`template <meta_function_t Fn, class...
+   Args>`、`template <meta_object_t OBJ>`），让重载与偏特化在约束阶段就把不合法候选排除掉，
+   而不是进到类体/函数体再 `static_assert` 炸硬错误，也不要靠注释约定。
+   - 元对象（`meta_objects.hpp`）收到的 `Fn` / initializer / 回调一律要求 `meta_function_t`
+     （即类类型且提供可绑定的 `template apply`，见 `meta_invoke_protocols.hpp`）；需要初始化
+     的还要满足 `object_initializer` / `ret_object_initializer`（`has_initializer` +
+     `is_meta_function_v`，后者就是 `meta_function_t` 的变量模板形式），流控制对象另按
+     `meta_states_object_t` / `pure_meta_object_t`。元对象自身也满足 `meta_function_t`，
+     所以 `Fn` 位直接传整个元对象是允许的（但仍须 `meta_invoke` 整个对象，见规则 5）。
+   - **模板参数就是用来接元对象时，必须用 `meta_object_t` 或它的子集 concept 约束**：
+     `pure_meta_object_t`（无 flags / ret / timer 的纯对象）、`meta_ret_object_t`（带 `ret`）、
+     `meta_timer_object_t`（带 `timer`）、`meta_states_object_t`（带 `flags`，即 MSO）。
+     按实际能力选**最窄**的那个：只接受 MSO 就直接写 `meta_states_object_t`，别再写
+     `meta_object_t` + 体内判断；只接受纯对象写 `pure_meta_object_t`。这样不合规的对象在
+     约束阶段就被排除，而不是进到 `meta_invoke` / `meta_object_invoke` 里变成歧义或硬错误。
+     注意 `pure_meta_object_t` 是“排除 flags / ret / timer 之后的补集”，不是“任意元对象”的
+     宽松写法；要接受任意元对象时写 `meta_object_t`。偏特化里的对象参数同样适用
+     （如 `template <pure_meta_object_t From_T, meta_object_t To_T>`）。
+   - **值面（value plane）用 `window_fn_t`，绝不能用 `meta_function_t`**：值面 Fn 是
+     `template <u8 Window, u64 L, u64 U, class Obj> static constexpr u64 value`
+     （`meta_core64::window_fn_t`，见 `meta_core64.hpp`）。64 位引擎的 `communicate` /
+     `stream_cond64` / 各 stream 条件走的是这条协议，**它们不是元对象**：值面条件一律用
+     `meta_loop64::window_condition<Seed, Fn>`（满足 `window_condition_t`，只有 `seed` +
+     `function`，没有 `apply` / `meta_set`），**禁止**再用 `meta_states_object` 承载值面 Fn。
+     MSO 的 `Fn` 已被约束为 `meta_function_t`；值面 Fn 现在连 `meta_states_object<Flags, Fn>`
+     都构造不出来（别名替换阶段软失败），所以“半 MSO”不会再出现。`meta_states_looper` /
+     `meta_states::run` 只接受 `window_condition_t`，接线用 `meta_ios::stream_states_co` /
+     `meta_ios::node_con` 这类现成别名。
+   - 以下位置**无法**用 concept 表达，必须在声明处写注释说明，不得当成漏约束：
+     `meta_core64::communicate` 的 `Obj` 在本层只透传给 Fn、从不检查（core64 不依赖
+     `meta_objects`），真实对象由 `meta_loop64` / `meta_states_looper` 绑定时约束；
+     允许 `void` 占位的参数（如 `looper_core/meta_ufco.hpp` 的 `Obj = void`）不约束，
+     占位不是元对象；
+     `meta_stream` 里 `Con = void` / `Branch = void` 这类由内部 `select_if_t` 兜底的占位参数
+     同理。
+   - **不符合 `meta_function_t` 的实参一律不允许进入元对象协议**：函数指针、非类类型、带
+     重载/有歧义 `apply` 的类型都会让 `meta_object_invoke` / `invoke_object_if` /
+     `meta_invoke` / `initialize` 走到错误分支或产生协议歧义。模板模板参数要先包成
+     `meta_quote::unary` / `binary` / `bind_binary`（或自写一个带 `apply` 的元函数）再传。
+   - 新增 binder / series / looper 回调、`detail` 工具时，同样先加 concept 卡参数，再在体内
+     直接使用；能复用 `meta_function_t`、`meta_object_t`、`meta_states_object_t`、
+     `pure_meta_object_t`、`meta_ret_object_t`、`meta_timer_object_t`、`flags_operator_type`、
+     `no_arguments`、`this_ref` 等现成 concept 就不要自造 `is_xxx_v` + `static_assert` 组合。
+
+10. **`for_each` / `for_each_forward` 的可见性只由门位决定，引擎短路不得改语义。**
+    回调是否执行只看本轮门位字节的 `OBS` + `CONT`；`for_each_forward` 是否消耗一个
+    实参只看本轮的 `CONSUME`。`G_FINISH` 截断、`f_delay_gates` 的 `communicate = 0`
+    不握手短路、chunk 边界、`G_INITIALIZE` 等引擎行为**只允许省实例化**，不得顺带关掉
+    回调或改掉实参消耗；`NOP` 默认全集、`GATES` / `GATES_ARM` / `DELAY_GATES` 的
+    rebuild 也只是照抄用户字节，不得私自清掉这三位。
+    - "本轮门位字节"：窗口③（`pre_rec`）跑过就用它；被 `G_FINISH` 截断、或窗口③被
+      不握手的 `f_delay_gates` 覆盖时，用**结束本轮的那个窗口**的门位
+      （实现：`meta_loop64::step::decide_g` → `obs` / `consume`）。
+    - 允许改变这三位的只有：用户自己的指令字节；用户装的压制计时器
+      （`set_suppression_timer<Bit>` 的 `Bit` 正是这三位之一，`apply` 清掉目标位）；
+      用户更早窗口清 `CONT` 后被 latch 的 halt（`stop_mask`）。
+    - `f_delay_gates` 的 `keep = 1` 字节就是"固化门位"：它覆盖的后续窗口
+      （`communicate = 0` 不握手、`communicate = 1` 作为握手种子）连 `OBS` / `CONT` /
+      `CONSUME` 都按这个字节算；短路只省握手，不得把这三位复位成默认值。
+    - 因为 `for_each` / `for_each_forward` 是桥接**运行期回调**的接口，这三位就是
+      "运行回调时的语义"；破坏它会让 FINISH/延迟预置变成"静默丢回调"，用户看不出来。
+      改这块前先读 `meta_states_looper.md` §9 / §12，改完跑 `test/finish_fwd_test.cpp`、
+      `test/delay_gates_test.cpp`、`test/meta_states_timer_test.cpp`。
 
 ## 先找框架原语，再写新代码
 
@@ -110,6 +215,11 @@
 4. 我是不是在写 `std::index_sequence` / `std::make_index_sequence` /
    `std::index_sequence_for`？→ 按下标遍历是 `for_each` / `for_each_forward` 的职责
    （规则 8），换成它们，段号/槽位号用 `stream.index()` 取。
+5. 我是不是又在给 `flags_chunk` / `step` / 驱动加 `std::size_t` / `bool` 模板形参？
+   → 先问“删掉它能不能从 `L` / `U` 重新算出来”：能就是投影，别传；不能就是状态，
+   进 flags 位域（规则 2）。
+6. 我是不是在给状态起一个 `constexpr` 结构体（或结构体 NTTP）？→ 不行，flags 就是
+   `u64`；扩位域 + 写 `*_shift` / `*_v` / `with_*` 访问器（规则 2）。
 
 ## 验证
 

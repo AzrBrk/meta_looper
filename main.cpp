@@ -1,87 +1,119 @@
-// Windows x64 换栈 demo —— 这里只放调度逻辑。
-//
-//   * 切换器本体（字节布局、xmm/gpr 保存、退出 trampoline）在
-//     examples/abi_switch_win64.hpp；
-//   * 帧布局与寄存器保存的验证在 examples/abi_switch_smoke.cpp；
-//   * 这个文件只演示"两个上下文互相让出 + 最后交回 main"。
+#include "meta_core64.hpp"
+#include "meta_ios.hpp"
+#include "meta_iostream.hpp"
+#include "meta_objects.hpp"
+#include "meta_states.hpp"
+#include "meta_states_looper.hpp"
+#include "meta_stream.hpp"
+#include "meta_stream64.hpp"
+#include "meta_stream_control.hpp"
+#include "meta_utilities.hpp"
 
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <typeinfo>
+#include <bitset>
 
-#include "examples/abi_switch_win64.hpp"
-#include "meta_abi_range.hpp"
+using namespace meta_ios;
+using namespace meta_states;
+using namespace meta_iostream;
 
-using namespace meta_abi;
+#include "type_safe_aligned_iterator.hpp"
 
-namespace {
+namespace tsa = type_safe_aligned;
 
-using range_t = meta_abi_range_win_x64<64 * 1024>;
-// main 只需要放"被换出去时"的保存区，不需要协程栈，320 字节够（frame 304 + 16）。
-using main_range_t = meta_abi_range_win_x64<512>;
+constexpr std::size_t f_size = tsa::field_size<0, int, char, std::string>();
+using range_t = tsa::type_safe_aligned_range<0, int, char, std::string>;
 
-constexpr int kRounds = 10;
+struct CMP_S{
+  int a;
+  char c;
+  std::string s;
+};
 
-alignas(16) std::array<std::byte, range_t::storage_bytes> stack_a_storage{};
-alignas(16) std::array<std::byte, range_t::storage_bytes> stack_b_storage{};
-alignas(16) std::array<std::byte, main_range_t::storage_bytes> main_storage{};
+static_assert(f_size == sizeof(CMP_S));
 
-range_t co_a{stack_a_storage.data()};
-range_t co_b{stack_b_storage.data()};
-main_range_t co_main{main_storage.data()};
 
-int b_done = 0;
-
-void task_a();  // 打印 + 让出给 B；最后一轮之后不再回来
-void task_b();  // 打印 + 让出给 A；最后一轮收尾交回 main
-
-}  // namespace
-
-// 入口函数不该正常返回：它一返回就说明这一轮没人把控制权交回调度器。
-extern "C" [[noreturn]] void demo_finished() {
-  std::printf("demo: 入口函数返回了，但没人交回 main\n");
-  std::abort();
-}
-
-namespace {
-
-void task_a() {
-  for (int i = 1; i <= kRounds; ++i) {
-    std::printf("A: hello world #%d\n", i);
-    abi_switch::swap(co_a.frame(), co_b.frame());
-  }
-}
-
-void task_b() {
-  for (int i = 1; i <= kRounds; ++i) {
-    std::printf("B: hello world #%d\n", i);
-    if (i == kRounds) {
-      break;  // 最后一轮不再切回 A，留给下面的收尾
+struct ignore_reference{
+  static constexpr std::size_t offset_shift = 16;
+  static constexpr std::size_t reject_bits_shift = 24;
+  static constexpr std::size_t reference_mark_shft = 40;
+  static constexpr u64 reference_mark_mask = u64{1} << reference_mark_shft;
+  static constexpr u64 clear_reject_mask = ~(u64{0xff} << reject_bits_shift);
+  template<auto W, auto L, auto U, meta_objects::meta_object_t obj>
+  static constexpr meta_core64::u64 value = []{
+    if constexpr (W == 0){
+      // a new round: forget the last round's mark and offset
+      return U & ~((u64{1} << reference_mark_shft) | (u64{0xff} << offset_shift));
     }
-    abi_switch::swap(co_b.frame(), co_a.frame());
-  }
-  b_done = 1;
-  abi_switch::swap(co_b.frame(), co_main.frame());
-  assert(false);  // 不会再回到 B
-}
+    if constexpr (W == 1) // after generator execution
+    {
+      if constexpr(std::is_reference_v<meta_loop::meta_produce_t<obj>>){//at W1 obj = executed generator, if generator is to output a reference type
+        constexpr auto gates = (L >> meta_core64::lw::gates_shift) & 0xff;
+        constexpr auto turn_off_obs_rec = gates & ~(meta_core64::gates::obs | meta_core64::gates::rec);
+        //at W2 turn off receiver, do not communicate, by turning off the receiver, it will not calculate the offset of reference type, which is ill-legel in cpp
+        //delay instruction gates triggered in W1, works at W2.,obs off, the lambda is not invoked where there is reference type.
+        constexpr meta_core64::u16 delay_instruction_at_w2 = 0b10101 | (turn_off_obs_rec << 5);
 
-}  // namespace
+        return (U | (u64{1} << reference_mark_shft)) & ~0xffff | delay_instruction_at_w2;
+      }
+    }
+    if constexpr (W == 3){//after receiver executed(/or not executed)
+      constexpr u8 offset = static_cast<u8>(exp_utilities::value_of<get_type<obj>>);//the receiver meta_aligned_iterator receive a type from generator
+                                                                                    //and calculate the offset in alignment, offered by its::value
+      constexpr u8 read_bits = static_cast<u8>((U >> reject_bits_shift) & 0xff);
+      static_assert(meta_core64::lw::pos_v(L) < 8);
+      constexpr bool has_reference_mark = (U & reference_mark_mask) == 0;
+      constexpr u8 reject_judge = has_reference_mark << meta_core64::lw::pos_v(L);
+      constexpr u8 reject_bits = static_cast<u8>(read_bits | reject_judge);
+      return meta_stream64::ops::yield(( U & clear_reject_mask) | (u64{ offset} << offset_shift) | (u64{ reject_bits} << reject_bits_shift));
+    }
+    return U;
+  }();
+};
+
+
 
 int main() {
-  std::setvbuf(stdout, nullptr, _IONBF, 0);  // 关缓冲，否则换栈后输出顺序看不出来
 
-  abi_switch::set_finish(&demo_finished);
-  abi_switch::bootstrap(co_a, &task_a);
-  abi_switch::bootstrap(co_b, &task_b);
+  int a = 10;
+  int & ra = a;
 
-  // 第一次切入 A：main 的 rsp 存进 co_main 的 sp 槽，
-  // 之后就冻结在 B 把控制权交回来的那一刻。
-  abi_switch::swap(co_main.frame(), co_a.frame());
+  std::string s = "reference";
+  std::string& rs = s;
 
-  assert(b_done == 1);
-  std::printf("main: A/B 各 %d 轮，已回到主栈\n", kRounds);
-  return 0;
+  alignas(std::max_align_t) std::byte buffer[100];
+
+  auto mask = meta_states::run<
+  stream_states_co<ignore_reference>,                               //meta coroutine abstructed stream scheduler, with ignore_reference logic
+  meta_aligned_iterator<>,                                          //receiver
+  meta_istream_list<int&, char, std::string&, std::string, double>  //generator
+  //when encounter reference types from meta_istream, turn off meta_aligned_iterator
+  //obs is off when reference types encounter, no defence code needed in lambda
+  >::for_each_forward([&buffer]<class loop_view, class args>(loop_view v, args&& arg){
+    constexpr auto U = decltype(v)::states::U;
+    std::printf("USER register: %llu\n", U);
+    
+    std::printf("emplaced at offset: %llu\n", ((U >> ignore_reference::offset_shift) & 0xff));
+    v.object().emplace(buffer, arg);
+    
+    return static_cast<u8>((U >> ignore_reference::reject_bits_shift)&0xff);
+  }, ra, 'k', rs, std::string("hello"), 2.33);
+
+  std::printf("constructed mask = %b\n", mask);
+  struct S{
+    char a;
+    std::string s;
+    double d;
+  };
+
+  S* data = reinterpret_cast<S*>(buffer);
+  std::printf("a = %c, s = %s, d = %.2f\n", data->a, data->s.data(), data->d);
+
+  
 }

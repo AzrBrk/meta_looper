@@ -1,0 +1,279 @@
+#include "meta_stream64.hpp"
+#include "meta_loop64.hpp"
+#include "meta_iostream.hpp"
+#include "meta_ios.hpp"
+#include "type_safe_aligned_iterator.hpp"
+
+#include <type_traits>
+
+using namespace meta_core64;
+using namespace meta_loop64;
+using namespace meta_iostream;
+using namespace meta_stream64;
+
+// ---------- G_FORWARD：pre_rec 关掉方向位，下一轮 Gen/Rec 角色互换 ----------
+struct no_fwd {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    u64 w = ops::yield(U);
+    if constexpr (W == 2) w = ops::set_gates(w, 0, gates::fwd);
+    return w;
+  }();
+};
+
+using gen2 = index_sequence_istream<2>;
+using S_fwd = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                    gen2, stream_cond64<no_fwd>>;
+
+// gen 推进后的类型
+using gen_advanced = meta_invoke<gen2>;
+
+// 这个条件每轮都清 fwd，所以第 0 轮就互换：
+//   next::rec = 本轮的 gen，next::gen = 本轮的 rec
+// 第 0 轮是 generator delay（GEN 不推进），所以 gen1 仍是 gen2 本身。
+using st0 = step<S_fwd>;
+static_assert(st0::swap_);   // fwd 被清，且本轮继续
+static_assert(std::is_same_v<typename st0::next::rec, typename st0::gen1>);
+static_assert(std::is_same_v<typename st0::next::gen, typename st0::rec1>);
+static_assert(std::is_same_v<typename st0::gen1, gen2>);
+
+// ---------- G_FORWARD 一次性：下一轮状态里方向位被清掉 ----------
+static_assert((lw::gates_v(st0::next::L) & gates::fwd) == 0);
+
+// ---------- G_FINISH：pre_gen 置位，本轮到此为止 ----------
+struct finish_at_pre_gen {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    u64 w = ops::yield(U);
+    if constexpr (W == 0) {
+      if (lw::pos_v(L) == 0) w = ops::set_gates(w, gates::finish, 0);
+    }
+    return w;
+  }();
+};
+
+using S_fin = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                    gen2, stream_cond64<finish_at_pre_gen>>;
+using stf = step<S_fin>;
+
+static_assert(stf::fin0);
+static_assert(!stf::enter1);           // 后续窗口不再进入
+static_assert(std::is_same_v<typename stf::next::gen, gen2>);       // 不推进
+static_assert(std::is_same_v<typename stf::next::rec, meta_iterator>); // 不接收
+static_assert(lw::pos_v(stf::next::L) == 1);   // 只记账一次
+static_assert((lw::gates_v(stf::next::L) & gates::finish) == 0);  // 一次性
+
+// FINISH 只是提前收尾，不改本轮回调语义：收尾窗口的门位就是本轮的门位
+// （OBS + CONT 决定回调，CONSUME 决定参数消耗，AGENTS.md 规则 10）。
+static_assert(stf::obs && stf::observed && stf::consume);
+
+// ---------- G_FINISH 短路：被截断的窗口连 communicate 都不再实例化 ----------
+// 条件在“不该进入的窗口”上故意不可编译：引擎只要还给它一次实例化机会，编译就炸。
+template <u8 W>
+struct window_must_not_run {
+  static_assert(W > 3, "truncated window was entered");
+  static constexpr u64 value = 0;
+};
+
+// 窗口①置位：跳过窗口②③④。同步清 CONT/REC/GEN 让本轮就是最后一轮
+// （门位必须自洽，否则 communicate 的 valid() 会先拒掉这条指令）。
+struct finish_at_pre_gen_trap {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W != 0) {
+      return window_must_not_run<W>::value;
+    } else {
+      return ops::set_gates(ops::yield(U), gates::finish,
+                            static_cast<u8>(gates::cont | gates::rec |
+                                            gates::gen));
+    }
+  }();
+};
+
+using S_trap0 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                      gen2, stream_cond64<finish_at_pre_gen_trap>>;
+using stf0 = step<S_trap0>;
+static_assert(stf0::fin0 && !stf0::enter1);
+static_assert(!stf0::cont);                        // 本轮结束
+static_assert(lw::pos_v(stf0::next::L) == 1);
+static_assert(std::is_same_v<typename stf0::next::gen, gen2>);  // 不推进
+static_assert((lw::gates_v(stf0::next::L) & gates::finish) == 0);  // 一次性
+
+// 用户自己清了 CONT：回调随之关闭（"手动关闭"），但 CONSUME 仍按收尾窗口的门位
+// 字节算 —— 参数消耗只由 CONSUME 决定，不被截断顺手改掉。
+static_assert(!stf0::observed && stf0::consume);
+
+// 窗口②置位：跳过窗口③④。
+struct finish_at_post_gen_trap {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W > 1) {
+      return window_must_not_run<W>::value;
+    } else if constexpr (W == 0) {
+      return ops::yield(U);
+    } else {
+      return ops::set_gates(ops::yield(U), gates::finish,
+                            static_cast<u8>(gates::cont | gates::rec |
+                                            gates::gen));
+    }
+  }();
+};
+
+using S_trap1 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                      gen2, stream_cond64<finish_at_post_gen_trap>>;
+using stf1 = step<S_trap1>;
+static_assert(!stf1::fin0 && stf1::fin1 && !stf1::enter2);
+static_assert(!stf1::cont);
+static_assert(std::is_same_v<typename stf1::next::rec, meta_iterator>);  // 不接收
+static_assert(!stf1::observed);        // CONT 被用户清掉 → 不回调
+// CONSUME 仍按收尾窗口的门位字节算（这里用户保留了 CONSUME）：参数消耗只由
+// CONSUME 决定，不被 FINISH 截断"顺手"关掉。
+static_assert(stf1::consume);
+
+// 窗口③置位：只跳过窗口④，自己的接收仍执行。
+struct finish_at_pre_rec_trap {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 3) {
+      return window_must_not_run<W>::value;
+    } else if constexpr (W < 2) {
+      return ops::yield(U);
+    } else {
+      return ops::set_gates(ops::yield(U), gates::finish,
+                            static_cast<u8>(gates::cont | gates::rec |
+                                            gates::gen));
+    }
+  }();
+};
+
+using S_trap2 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                      gen2, stream_cond64<finish_at_pre_rec_trap>>;
+using stf2 = step<S_trap2>;
+static_assert(!stf2::fin0 && !stf2::fin1 && stf2::fin2 && !stf2::enter3);
+static_assert(!stf2::cont);
+static_assert(lw::pos_v(stf2::next::L) == 1);
+
+// ---------- G_FINISH 在 post_rec 置位：本来就到轮尾 ----------
+struct finish_at_post_rec {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    u64 w = ops::yield(U);
+    if constexpr (W == 3) w = ops::set_gates(w, gates::finish, 0);
+    return w;
+  }();
+};
+
+using S_fin3 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+                     gen2, stream_cond64<finish_at_post_rec>>;
+using stf3 = step<S_fin3>;
+static_assert(!stf3::fin0 && !stf3::fin1 && !stf3::fin2);
+static_assert(lw::pos_v(stf3::next::L) == 1);
+static_assert((lw::gates_v(stf3::next::L) & gates::finish) == 0);
+
+// ---------- FINISH 截断不改变 for_each_forward 的实参推进 ----------
+// 窗口①置 FINISH，但保留 OBS/CONT/CONSUME：本轮提前收尾，照样观察、照样消费
+// 一个实参。截断只省实例化，不改运行期语义（AGENTS.md 规则 10）。
+template <u64 I>
+struct finish_keep_args {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    const u32 pos = lw::pos_v(L);
+    if constexpr (pos == I) {
+      return ops::set_gates(U, gates::finish, 0);            // 观察 + 消费
+    } else if constexpr (pos == I + 1 && W == 0) {
+      return ops::stop(U);                                   // 收工
+    } else {
+      return ops::set_gates(U, gates::finish | gates::consume, gates::obs);
+    }
+  }();
+};
+
+consteval bool finish_truncation_keeps_args() {
+  using R = meta_states::run<meta_ios::stream_states_co<finish_keep_args<1>>,
+                             meta_iostream::stream_timer<3>>;
+  constexpr int v = R::for_each_forward(
+      [](auto, int arg) { return arg; }, 10, 20, 30);
+  // FINISH 轮也必须消费实参，否则被观察的 round 1 拿到的还是第一个参数。
+  static_assert(v == 20, "FINISH must not stop argument consumption");
+  return true;
+}
+static_assert(finish_truncation_keeps_args());
+
+template <class Stream>
+  requires (Stream{}.index() == 1)
+using observed_index = std::integral_constant<int, Stream{}.index()>;
+
+template <class Index>
+using add_ten = std::integral_constant<int, Index::value + 10>;
+
+consteval bool transformed_callbacks() {
+  using R = meta_states::run<meta_ios::stream_states_co<finish_keep_args<1>>,
+                             meta_iostream::stream_timer<3>>;
+  int first = 0, second = 0;
+  auto set = [](std::integral_constant<int, 11>, int& dest) -> int& {
+    dest += 11;
+    return dest;
+  };
+  auto set_void = [&](std::integral_constant<int, 11> index, int& dest) {
+    set(index, dest);
+  };
+
+  auto& each = R::for_each<observed_index, add_ten>(set, first);
+  auto& forward =
+      R::for_each_forward<observed_index, add_ten>(set, first, second);
+  R::for_each_void<observed_index, add_ten>(set_void, first);
+  R::for_each_forward_void<observed_index, add_ten>(set_void, first, second);
+  return &each == &first && &forward == &second && first == 22 && second == 22;
+}
+static_assert(transformed_callbacks());
+
+template <class Stream>
+  requires (Stream{}.index() == 0)
+using first_index = std::integral_constant<int, Stream{}.index()>;
+
+consteval bool transformed_callbacks_stop_lazily() {
+  using R = meta_states::run<meta_ios::stream_states_co<>, meta_iterator, gen2>;
+  auto stop_on_first = [](std::integral_constant<int, 0>) {
+    return meta_states_control::stop();
+  };
+  static_assert(std::is_same_v<decltype(R::for_each<first_index>(stop_on_first)),
+                               meta_states_control::stop_t>);
+  int calls = 0;
+  const int result = R::for_each_forward<first_index>(
+      [&](std::integral_constant<int, 0>, int value) { ++calls; return value; },
+      42);
+  R::for_each_forward_void<first_index>(
+      [&](std::integral_constant<int, 0>, int) { ++calls; }, 42);
+  return result == 42 && calls == 2;
+}
+static_assert(transformed_callbacks_stop_lazily());
+
+constexpr std::size_t slot_count = 3;
+constexpr std::size_t last_round = slot_count - 1;
+
+template <class Stream>
+  requires (Stream{}.index() == last_round)
+using get_to_t = typename Stream::to_t;
+
+bool invoke_aligned_range_on_last_round() {
+  using range_t = type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
+  alignas(int) alignas(double) std::byte buffer[64]{};
+  range_t r{buffer};
+  type_safe_aligned::initialize(r, 10, 3.25, 'k');
+
+  int calls = 0;
+  auto f = [&](int& i, double& d, char& c) -> int& {
+    ++calls;
+    i += (d == 3.25 && c == 'k') ? 1 : 0;
+    return i;
+  };
+  using run = meta_states::run<meta_ios::stream_states_co<exactly_at<last_round>>,
+                               meta_ostream<>, index_sequence_istream<slot_count>>;
+  int& result = run::for_each<get_to_t, exp_utilities::to_meta_array_t>(
+      [&r, f]<std::size_t... I>(exp_utilities::meta_array<I...>) -> decltype(auto) {
+        return std::invoke(f, r.get<I>()...);
+      });
+  return calls == 1 && &result == &r.get<0>() && result == 11;
+}
+
+int main() { return invoke_aligned_range_on_last_round() ? 0 : 1; }

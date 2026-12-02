@@ -123,7 +123,7 @@ struct preserve_flags {
   using apply = Flags;
 };
 using observer = meta_objects::meta_states_object<
-    meta_objects::u128{7, 42}, preserve_flags>;
+    meta_objects::u64{7}, preserve_flags>;
 using timed_receiver = meta_objects::meta_timer_object<
     8, latest_type, always_fn<std::false_type>>;
 using protocol_pipe = meta_pipe<source>::all_to<observer>
@@ -145,7 +145,11 @@ static_assert([] {
   return rounds == 3;
 }());
 
-using stopped_main = meta_objects::meta_states_object<0, preserve_flags>;
+// A main that closes the master gate up front: no round ever runs.
+struct stopped_main {
+  template <meta_core64::u64 Bitmap, class Out>
+  static constexpr bool cont = false;
+};
 using pending_view = typename meta_pipe<source>::all_to<projected_receiver>
     ::fork<projected_receiver>::run<void, void, main_con<stopped_main>>::type;
 static_assert(std::is_same_v<decltype(pending_view{}.main()),

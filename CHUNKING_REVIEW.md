@@ -268,7 +268,7 @@ pipe 的也不会漏掉 emit。
 12. `wait_for_end_con` + 返回决定的 Fn：mask 含 `PIPE_EMIT`，用户在 wait 里
     yield 会真的发射；这是不是期望行为。
 13. 文档：README / `meta_states_looper.md` 的 chunk/decision 段落是否与实现一致。
-14. 可移植性：`std::clamp` constexpr、`u128` 作为 NTTP、`consteval`；
+14. 可移植性：`std::clamp` constexpr、两字结构体作为 NTTP、`consteval`；
     Clang 18 + GCC 13 libstdc++ 请跑一遍（本机 Clang 18 配 GCC 16 libstdc++ 会因
     `__builtin_popcountg` 失败，没法验证）。
 15. 测试成本：`deep_smoke` 编译约 316s；是否要降到 1000 轮，或单独作为一个
@@ -289,10 +289,10 @@ g++ -std=c++23 -Wall -Wextra -pedantic-errors -Werror -I. -o out.exe examples\<n
 
 ```text
 args_at_smoke, chunk_boundary_smoke, chunk_review_smoke, condition_smoke,
-decision_smoke, deep_smoke, exp_select_from_smoke, flags128_smoke,
-looper128_smoke, object_invoke_smoke, pipe_boundary_smoke, pipe_edge_smoke,
+decision_smoke, deep_smoke, exp_select_from_smoke,
+object_invoke_smoke, pipe_boundary_smoke, pipe_edge_smoke,
 pipe_smoke, pop_back_smoke, stream_control_smoke, stream_end_smoke,
-type_safe_aligned_smoke, uint128_smoke
+type_safe_aligned_smoke
 ```
 
 关键断言：

@@ -1,6 +1,6 @@
 // 用 naked swap_context 换出真正的函数栈，然后在里面直接套娃调用、任意点挂起。
 //
-// 验证六件事：
+// 验证：
 //   1. 协程真的跑在 arena 给的那块内存上（stack_pointer 落在自己那块栈里）；
 //   2. 嵌套的普通函数可以在任意深度挂起，恢复后局部变量原样还在；
 //   3. 非易失的 XMM6..15 被换栈代码保存/恢复（Win64 上最容易漏的一段）；
@@ -18,25 +18,45 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <functional>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "meta_static_function_series.hpp"
 
 namespace {
+
+using plain_fiber = meta_execution::fiber<64 * 1024>;
+using value_fiber = meta_execution::fiber<64 * 1024, true>;
+
+template <class Fiber>
+concept accepts_typed_yield =
+    requires(Fiber& self) { self.template yield<int>(42); };
+
+template <class Fiber>
+concept accepts_deduced_yield = requires(Fiber& self) { self.yield(42); };
+
+static_assert(!accepts_typed_yield<plain_fiber>);
+static_assert(accepts_typed_yield<value_fiber>);
+static_assert(!accepts_deduced_yield<value_fiber>);
 
 // ---------------------------------------------------------------- 1) 两块栈
 std::byte* g_stack_a = nullptr;
 std::byte* g_stack_b = nullptr;
 std::byte* g_stack_a_after = nullptr;
 
-void entry_a(meta_execution::fiber&) {
+void entry_a(plain_fiber&) {
   g_stack_a = static_cast<std::byte*>(meta_execution::stack_pointer());
   meta_execution::yield();
   g_stack_a_after = static_cast<std::byte*>(meta_execution::stack_pointer());
 }
 
-void entry_b(meta_execution::fiber&) {
+void entry_b(plain_fiber&) {
   g_stack_b = static_cast<std::byte*>(meta_execution::stack_pointer());
   meta_execution::yield();
 }
@@ -69,7 +89,7 @@ void stage1(int x) {
   assert(a == 5);
 }
 
-void entry_nested(meta_execution::fiber&) { stage1(5); }
+void entry_nested(plain_fiber&) { stage1(5); }
 
 // -------------------------------------- 4) static_function_series 跑在协程上
 auto make_series() {
@@ -87,7 +107,7 @@ using series_type = decltype(make_series());
 series_type* g_series = nullptr;
 int g_series_stage2_done = 0;
 
-void entry_series(meta_execution::fiber&) {
+void entry_series(plain_fiber&) {
   g_series->execute_feed();
   g_series_stage2_done = 1;
 }
@@ -95,7 +115,7 @@ void entry_series(meta_execution::fiber&) {
 // ------------------------------------------------------- 5) 反复往返压力测试
 int g_ping = 0;
 
-void entry_ping(meta_execution::fiber&) {
+void entry_ping(plain_fiber&) {
   for (int i = 0; i < 1000; ++i) {
     ++g_ping;
     meta_execution::yield();
@@ -103,7 +123,7 @@ void entry_ping(meta_execution::fiber&) {
 }
 
 // --------------------------------- 6) 协程里的异常：在调用者栈上重抛，不穿过裸帧
-void entry_throws(meta_execution::fiber&) {
+void entry_throws(plain_fiber&) {
   throw std::runtime_error("fiber boom");
 }
 
@@ -137,7 +157,7 @@ std::uint16_t g_main_x87_pc = 0;
 std::uint16_t g_fiber_x87_set = 0;
 std::uint16_t g_fiber_x87_pc = 0;
 
-void entry_fp(meta_execution::fiber&) {
+void entry_fp(plain_fiber&) {
   // 改成与创建者不同的一种模式，挂起，让主线程验证自己的状态没被污染。
   std::uint32_t mxcsr = read_mxcsr();
   g_fiber_mxcsr_set =
@@ -155,39 +175,94 @@ void entry_fp(meta_execution::fiber&) {
   g_fiber_x87_pc = read_x87_cw() & kX87PcMask;
 }
 
+struct yielded_payload {
+  int value;
+  bool* destroyed;
+
+  ~yielded_payload() { *destroyed = true; }
+};
+
+int g_after_value_yield = 0;
+bool g_value_destroyed = false;
+void entry_value(value_fiber& self) {
+  self.yield<yielded_payload>(yielded_payload{42, &g_value_destroyed});
+  g_after_value_yield = 1;
+}
+
+void entry_args(plain_fiber& self, std::vector<int> values,
+                int const* original_data, int& calls) {
+  ++calls;
+  assert(self.owns(static_cast<std::byte*>(meta_execution::stack_pointer())));
+  assert(values.data() == original_data && values.size() == 512);
+  self.yield();
+  assert(calls == 2 && values.back() == 42);
+  ++calls;
+}
+
+static_assert(!std::is_constructible_v<
+              plain_fiber, meta_execution::stack_arena&, decltype(&entry_args),
+              std::vector<int>&, int const*, std::reference_wrapper<int>>);
+
+void check_bound_entries() {
+  alignas(64) std::byte memory[2 * 64 * 1024];
+  meta_execution::stack_arena arena{memory, sizeof(memory)};
+  std::vector<int> values(512, 42);
+  int const* original_data = values.data();
+  int calls = 0;
+  plain_fiber worker{arena, entry_args, std::move(values),
+                     std::move(original_data), std::ref(calls)};
+  assert(calls == 0);
+  assert(worker.resume());
+  assert(calls == 1);
+  ++calls;
+  assert(!worker.resume());
+  assert(!worker.resume() && calls == 3);
+
+  bool destroyed = false;
+  {
+    plain_fiber unstarted{
+        arena,
+        [payload = std::make_unique<yielded_payload>(7, &destroyed)](plain_fiber&) {
+          assert(payload->value == 7);
+          assert(false);
+        }};
+    assert(!destroyed);
+  }
+  assert(destroyed);
+}
+
 }  // namespace
 
 int main() {
   using namespace meta_execution;
 
-  alignas(64) std::byte memory[512 * 1024];
+  alignas(64) std::byte memory[512 * 1024 + 64];
   stack_arena arena{memory, sizeof(memory)};
 
   // ---- 1) 两块协程栈互不重叠，且都在 arena 里
-  fiber a{arena, 64 * 1024, entry_a};
-  fiber b{arena, 64 * 1024, entry_b};
+  plain_fiber a{arena, entry_a};
+  plain_fiber b{arena, entry_b};
+  assert(a.stack_high() - a.stack_low() == 64 * 1024);
+  assert(b.stack_high() - b.stack_low() == 64 * 1024);
 
-  constexpr std::size_t entry_bytes =
 #if defined(_WIN64)
-      sizeof(void*) + 32;
+  using stack_layout = meta_abi::meta_abi_range<64 * 1024, meta_abi::win_x64>;
 #else
-      sizeof(void*);
+  using stack_layout =
+      meta_abi::meta_abi_range<64 * 1024, meta_abi::sysv_x64>;
 #endif
-  auto* launch_slot = static_cast<std::byte*>(nullptr);
-  for (std::size_t offset = sizeof(void*); offset <= 64;
-       offset += sizeof(void*)) {
-    void* target = nullptr;
-    std::memcpy(&target, a.stack_high() - offset, sizeof(target));
-    if (target == reinterpret_cast<void*>(&detail::fiber_trampoline)) {
-      launch_slot = a.stack_high() - offset;
-      break;
-    }
-  }
-  assert(launch_slot != nullptr);
-  auto* entry_sp = launch_slot + sizeof(void*);
+  stack_layout a_layout{std::span<std::byte>{a.stack_low(), 64 * 1024}};
+  auto* launch_slot = a_layout.ret_address();
+  void* target = nullptr;
+  std::memcpy(&target, launch_slot, sizeof(target));
+  assert(target == reinterpret_cast<void*>(&detail::fiber_trampoline));
+  auto* entry_sp = a_layout.stack_top();
+  assert(entry_sp == a_layout.return_address());
   assert(reinterpret_cast<std::uintptr_t>(entry_sp) % 16 == 8);
-  assert(static_cast<std::size_t>(a.stack_high() - entry_sp) >= entry_bytes);
-  std::memset(entry_sp, 0xA5, entry_bytes);
+  assert(static_cast<std::size_t>(a.stack_high() - entry_sp) >=
+         sizeof(void*) + stack_layout::shadow_bytes);
+  std::memset(entry_sp, 0xA5,
+              sizeof(void*) + stack_layout::shadow_bytes);
 
   std::printf("arena: %zu bytes\n", arena.size());
   assert(a.resume());
@@ -205,7 +280,7 @@ int main() {
   std::printf("arena used after two stacks: %zu\n", arena.used());
 
   // ---- 2/3) 深层嵌套 + 跨挂起点的局部变量与 XMM
-  fiber nested{arena, 64 * 1024, entry_nested};
+  plain_fiber nested{arena, entry_nested};
   assert(nested.resume());
   assert(g_depth3_local_before == 7);
   assert(g_simd_before == 3.5);
@@ -228,7 +303,7 @@ int main() {
   series.initialize(2, 0, 4, 0);
   g_series = &series;
 
-  fiber worker{arena, 64 * 1024, entry_series};
+  plain_fiber worker{arena, entry_series};
   assert(worker.resume());            // 停在第 2 段中间
   assert(g_series_stage2_done == 0);  // 还没跑完
   assert(worker.resume() == false);   // 继续到结束
@@ -241,7 +316,7 @@ int main() {
   std::printf("series: %d, %d, \"%s\"\n", incremented, scaled, text.c_str());
 
   // ---- 5) 1000 次往返：换栈不能有累积漂移
-  fiber ping{arena, 64 * 1024, entry_ping};
+  plain_fiber ping{arena, entry_ping};
   int rounds = 0;
   while (ping.resume()) ++rounds;
   assert(g_ping == 1000);
@@ -249,7 +324,7 @@ int main() {
   std::printf("ping: %d yields, %d resumes\n", g_ping, rounds);
 
   // ---- 6) 协程内的异常在 resumer 的栈上重抛
-  fiber bad{arena, 64 * 1024, entry_throws};
+  plain_fiber bad{arena, entry_throws};
   bool caught = false;
   try {
     bad.resume();
@@ -263,7 +338,7 @@ int main() {
   // ---- 7) MXCSR 控制位 / x87 控制字跨协程隔离
   g_main_mxcsr_rc = read_mxcsr() & kMxcsrRcMask;
   g_main_x87_pc = read_x87_cw() & kX87PcMask;
-  fiber fp{arena, 64 * 1024, entry_fp};
+  plain_fiber fp{arena, entry_fp};
   assert(fp.resume());  // 协程改成不同模式后挂起
   assert((read_mxcsr() & kMxcsrRcMask) == g_main_mxcsr_rc);
   assert((read_x87_cw() & kX87PcMask) == g_main_x87_pc);
@@ -274,7 +349,23 @@ int main() {
               g_main_mxcsr_rc, g_main_x87_pc, g_fiber_mxcsr_set,
               g_fiber_mxcsr_rc, g_fiber_x87_set, g_fiber_x87_pc);
 
+  value_fiber value_worker{arena, entry_value};
+  assert(value_worker.stack_high() - value_worker.stack_low() ==
+         64 * 1024 + sizeof(void*));
+  assert(value_worker.resume());
+  auto const* yielded = value_worker.yielded_value<yielded_payload>();
+  assert(yielded != nullptr && yielded->value == 42);
+  assert(!g_value_destroyed);
+  assert(value_worker.owns(reinterpret_cast<std::byte const*>(yielded)));
+  assert(g_after_value_yield == 0);
+  assert(value_worker.resume() == false);
+  assert(value_worker.yielded_value<yielded_payload>() == nullptr);
+  assert(g_value_destroyed);
+  assert(g_after_value_yield == 1);
+  std::puts("value yield: address stayed live while suspended");
+
   std::printf("arena used total: %zu of %zu\n", arena.used(), arena.size());
 
+  check_bound_entries();
   std::puts("execution_context_smoke: ok");
 }

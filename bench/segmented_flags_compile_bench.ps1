@@ -4,7 +4,6 @@ param(
     [int]$Work = 128,
     [string[]]$Compilers = @('g++', 'clang++'),
     [string]$CaseFilter = '*',
-    [switch]$ControlAdapter,
     [switch]$Smoke,
     [string]$OutputDirectory = (Join-Path $env:TEMP 'segmented_flags_compile_bench')
 )
@@ -12,7 +11,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $source = Join-Path $PSScriptRoot 'segmented_flags_compile_bench.cpp'
-if ($ControlAdapter) { $source = Join-Path $PSScriptRoot 'bank_control_compile_bench.cpp' }
 if ($Smoke) { $source = Join-Path $root 'examples/test_smoke.cpp' }
 New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
 
@@ -45,10 +43,7 @@ public static class SegmentedBenchmarkMemory {
 $cases = @(
     @{ Name = 'parse'; Kind = 0; Segments = 2; Work = 0; Switch = 0; Rounds = 0 },
     @{ Name = 'u64-light'; Kind = 0; Segments = 2; Work = 0; Switch = 0 },
-    @{ Name = 'u128-member-light'; Kind = 4; Segments = 2; Work = 0; Switch = 0 },
-    @{ Name = 'u64-heavy'; Kind = 0; Segments = 2; Work = $Work; Switch = 0 },
-    @{ Name = 'u128-operators-heavy'; Kind = 1; Segments = 2; Work = $Work; Switch = 0 },
-    @{ Name = 'u128-member-heavy'; Kind = 4; Segments = 2; Work = $Work; Switch = 0 }
+    @{ Name = 'u64-heavy'; Kind = 0; Segments = 2; Work = $Work; Switch = 0 }
 )
 foreach ($segments in 2, 4, 16, 64) {
     foreach ($kind in 2, 3) {
@@ -64,21 +59,11 @@ foreach ($switch in 1, 2, 3) {
     }
 }
 
-if ($ControlAdapter) {
-    $cases = @()
-    foreach ($legacy in 1, 0) {
-        $method = if ($legacy) { 'legacy' } else { 'native' }
-        $cases += @{ Name = "control-u128-$method"; Kind = 4; Segments = 2; Work = 0; Switch = 0; Legacy = $legacy }
-        foreach ($segments in 2, 16, 64) {
-            $cases += @{ Name = "control-bank$segments-$method"; Kind = 2; Segments = $segments; Work = 0; Switch = 0; Legacy = $legacy }
-        }
-    }
-}
 if ($Smoke) {
     $cases = @()
-    foreach ($kind in 0, 1, 2, 3) {
-        $name = @('iterator', 'exp-list', 'inert-list', 'aligned')[$kind]
-        $cases += @{ Name = "smoke-$name"; Kind = $kind; Segments = 2; Work = 0; Switch = 0 }
+    $names = @{ 0 = 'u64'; 2 = 'bank-direct'; 3 = 'bank-window' }
+    foreach ($kind in 0, 2, 3) {
+        $cases += @{ Name = "smoke-$($names[$kind])"; Kind = $kind; Segments = 2; Work = 0; Switch = 0 }
     }
 }
 

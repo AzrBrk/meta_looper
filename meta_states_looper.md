@@ -65,7 +65,7 @@ namespace meta_states
 
 ### 常用别名
 
-- `meta_states::u8 / u16 / u64 / u128`
+- `meta_states::u8 / u16 / u64`
 - `meta_states::flags_operator`
 - `meta_states::meta_empty_o`
 - `meta_states::meta_object`
@@ -83,13 +83,19 @@ namespace meta_states
 
 ## 3. 最重要的概念：flags
 
-`meta_states` 使用结构化类型 `meta_objects::u128` 作为 flags，含 `low`、`high`
-两个 `uint64_t` 成员，可作为非类型模板参数；它不是编译器原生 `__int128`。
-控制布局保持在低 64 位，高 64 位（bits 64..127）供用户存放状态；
-例外是 `stream_states_co`，它把最高字节 bits 120..127 收作自己的保留区
-（见第 9 节的流条件说明）。
+两字模型里没有 128 位载体：looper 控制字与用户字各是一个原生 `u64`。
 
-### 3.1 控制位（低 64 位中的最高 8 位，即 bits 56..63）
+```
+looper word (u64): GATES(8) WINDOW(2) TARGET0(3) TARGET1(3) T0C(8) T1C(8) POS(32)
+user word   (u64): MAIL(16) USER(48)
+```
+
+`meta_states_object` 的 flags 是单个 `u64`（或 `segment_bank`）。用户状态放在
+user word 的 USER 区；`stream_states_co` 在入口一次性算好 8 bit 状态块放在
+bits 32..39，用户 Fn 只能打自己的标记（例如 `print` 用 bits 40/41/42）。
+类类型 128 位载体及其头文件已从仓库移除。
+
+### 3.1 控制位（looper word 的 GATES 字节，bits 0..7）
 
 这些位是 looper 识别的控制位：
 
@@ -235,10 +241,9 @@ int main() {}
 
 ### 5.3 阶段分派怎么发生
 
-`state_fn<Executor>` 从 `Flags` 的 user 字段高半字节读取窗口号，调用
-`meta_invoke<Executor, std::integral_constant<u8, Stage>, Flags, Object>`。
-返回结果必须有 `::value`；返回完整 flags 时应使用 `auto` 或 `u128`，
-不能缩窄成 `u64`，否则会丢失高 64 位用户状态。
+`state_fn<Executor>` 调用 `meta_invoke<Executor, std::integral_constant<u8, Stage>, ...>`。
+返回结果必须有 `::value`；两字模型下条件 Fn 返回的是 user word（`u64`），
+用户状态写进 USER 区，不要把控制字和用户字混在一个返回值里。
 
 ---
 
@@ -256,10 +261,9 @@ using cond = meta_states::make_condition<my_exec>;
 using cond = meta_states::make_condition<my_exec, some_flags>;
 ```
 
-第二个参数的类型是 `u128`；`u64` 常量（包括默认的 `condition_seed`）可以隐式转换。
-例如 `meta_states::u128{meta_states::condition_seed, 7}` 将低半部设为种子，
-高半部设为用户状态 7。组合完整 flags 时不要先缩窄成 `u64`，
-清位优先用 `opDeact<Mask>`；直接取反掩码时先扩为 `u128`，避免误清高半部。
+第二个参数的类型是 `u64`（或 `segment_bank`）；默认 `condition_seed` 也是 `u64`。
+用户状态直接放在 USER 区（例如 `u64{7} << 32`），不要试图把控制字和用户字
+拼成一个 128 位值。
 
 ---
 
@@ -361,8 +365,23 @@ run<cond, recv, gen>::for_each(f, args...)
 ```
 
 只在被观察的轮次调用 `f`，不是每个窗口调用一次，也不是每轮必调。
-观察要求窗口①进入、窗口③有效的 `G_CONTINUE | G_NOT_SKIP` 都置位，
-以及窗口④后的有效 `G_CONTINUE` 仍置位。
+**回调是否执行只由本轮门位字节里的 `OBS` 和 `CONT` 决定**：`OBS` 置位、且本轮的
+`CONT` 有效时调用；引擎的其它行为（`G_FINISH` 截断、`f_delay_gates` 的
+`communicate = 0` 短路、chunk 边界）都**只允许省实例化**，不得改变这个判定
+（AGENTS.md 规则 10）。
+
+"本轮门位字节"的来源：窗口③（`pre_rec`）跑过就用窗口③的门位；被 `G_FINISH` 截断、
+或窗口③被一条不握手的 `f_delay_gates` 覆盖时，用**结束本轮的那个窗口**的门位
+（`meta_loop64::step` 的 `decide_g`）。所以 `G_FINISH` 只是"提前收尾"，不是
+"跳过回调"。
+
+能清掉 `OBS` / `CONT` / `CONSUME` 的只有用户自己的东西：
+
+1. 用户指令里的门位字节（`NOP` 的默认全集、`GATES`、`GATES_ARM`、`DELAY_GATES` 的 rebuild）；
+2. 用户装的压制计时器（`set_suppression_timer<Bit>`，`Bit` 正好是这三位之一时）；
+3. 用户更早的窗口清掉 `CONT` 之后、被引擎 latch 住的 halt。
+
+引擎默认的 rebuild / 短路一律照抄用户字节，不会"顺手"把这三个门位清掉。
 
 `f` 的第一个参数一般是当前状态类型对象，后面跟着你传入的额外参数。
 
@@ -374,8 +393,11 @@ run<cond, recv, gen>::for_each_forward(f, first, rest...)
 
 它按轮次消费位置参数：本轮回调使用 `first`，下一轮使用下一个参数。
 默认 **跳过回调的轮次也消耗一个参数**，保留 `args_at` 等逐轮定位行为。
+**是否消耗一个实参只由本轮门位字节里的 `CONSUME` 决定**（`meta_loop64::step` 的
+`consume`），与 `OBS`、`G_FINISH` 截断、`f_delay_gates` 短路无关。
 关闭 `G_CONSUME` 时，本轮保留当前参数（即使本轮执行了回调）；下一轮仍收到它。
-looper 与 `G_NOT_SKIP` 一样在窗口③采样该位的 effective 值，跨 chunk 也遵守这一规则。
+取样的门位字节和 `OBS` 同源（窗口③跑过用它，否则用结束本轮的窗口），跨 chunk 也遵守
+这一规则。
 pipe 的回调属于整条管道，参数消费由本轮 `main_out` flags 中的 `G_CONSUME` 控制，
 不是由任意节点的同名门决定。
 参数耗尽会结束运行期回调展开，但不会替无界的编译期递归建立停止条件。
@@ -387,11 +409,31 @@ pipe 的回调属于整条管道，参数消费由本轮 `main_out` flags 中的
 没有回调，或最后回调返回 `void` 时，整体返回 `void`。
 `for_each_forward` 的“最后”还受实参数量限制。
 
+### 9.3 回调参数的惰性变换
+
+四个入口都可以显式传入一个或多个一元模板：
+
+```cpp
+template<class Stream>
+using round_index = std::integral_constant<std::size_t, Stream{}.index()>;
+
+run<cond, recv, gen>::for_each<round_index>([](auto index) {
+    // index 是本轮的 integral_constant，不再是 meta_pack_stream。
+});
+```
+
+`for_each`、`for_each_forward`、`for_each_void`、`for_each_forward_void` 的
+`<P1, P2, ...>` 重载通过 `meta_fold` 从左到右变换整个 `meta_pack_stream`，
+将最终类型的默认构造值作为第一个参数直接传给回调，额外实参照旧转发。
+变换只用于回调，不修改循环状态或终态 `::type`。门位跳过的轮次、返回 `stop_t` 后的
+轮次和 forward 接口因实参耗尽而未到达的轮次均不实例化变换。
+两个 `_void` 入口要求回调返回 `void`，不做最后一个回调结果的前瞻。
+
 ---
 
 ## 10. meta_pack_stream
 
-回调和循环终态始终提供“打包视图”：
+未指定变换时，回调和循环终态都提供“打包视图”：
 
 ```cpp
 meta_states::pack_stream<Receiver, Generator, States>
@@ -430,12 +472,16 @@ meta_states::pack_stream<Receiver, Generator, States>
 
 ### 初始化／重置指令
 
-在窗口①设置 `G_INITIALIZE`，替代 Generator 的普通推进；在窗口③设置则替代
-Receiver 的普通接收。仍受总闸和窗口截断约束，但不要求 `G_CALL_GENERATOR` 或 `G_CALL_RECEIVER`。
-Receiver 指令不要求 pipe 的 `HasValue`；管道中间节点不能通过此指令重置共享上游对象。
-每个执行点完成指令后清除该位，并设置 `initialization_pending_mask`。
-function 没有 initializer 时对象不变；支持无参初始化时立即重建 payload；
-需要参数时只返回代理，以后由普通调用提供参数。不会在同一次指令里再接收一个输入。
+在窗口①（`pre_gen`）设置 `G_INITIALIZE`，替代 Generator 的普通推进；在窗口③
+（`pre_rec`）设置则替代 Receiver 的普通接收。仍受总闸和窗口截断约束，但不要求
+`G_CALL_GENERATOR` 或 `G_CALL_RECEIVER`。Receiver 指令不要求 pipe 的 `HasValue`；
+管道中间节点不能通过此指令重置共享上游对象。
+
+`G_INITIALIZE` 就是**强行调用元对象 `function::initialize`**（引擎走
+`meta_objects::meta_object_initialize`），不管对象有没有 `type`；初始化函数一定返回
+一个元对象：function 没有 initializer 时对象不变，支持无参初始化时立即重建 payload，
+需要参数时只返回 deferred 代理、以后由普通调用提供参数。引擎不关心它返回 deferred
+还是立即重建，那是元对象自己的事。不会在同一次指令里再接收一个输入。
 未实际执行的请求保留。计时器可压制该门；压制期间仍按普通推进／接收门判断。
 重置不重启 position、计时器或 pipe 存活位图。
 
@@ -449,17 +495,24 @@ function 没有 initializer 时对象不变；支持无参初始化时立即重�
 
 完整实现见 `examples/print.hpp`，验证见 `examples/print_smoke.cpp`。
 `print<"hello #">(os, "world ")` 输出 `hello world `。
-它以 `str_to_list` 建立 Generator，通过公开 `meta_ostream` 对象协议收集字符，并通过
-`stream_states_co` 处理流结束。用户条件用高 64 位的两个标志记录片段就绪及已推送。
-`#` 在窗口②检查，本轮正常接收结束符但不开回调门。
-下一轮暂停源，窗口③确认 Receiver 已初始化后才打开 `G_NOT_SKIP`，
-同时抑制一轮接收，避免重复接收结束符；随后继续暂停源一轮执行 reset。
-非输出轮关闭 `G_CONSUME`，回调统一删除片段末尾的结束符，再追加 `'\0'`。
-源中的末尾 `'\0'` 触发最后片段输出，额外的空字符串参数承接末尾文本；
-占位符与参数数量必须相等。接收器仍是原始 `meta_ostream<>`，没有额外适配。
-空片段也先接收结束符建立 payload，再由条件打开回调门；
-`G_NOT_SKIP` 在元编程调度阶段阻止未初始化对象对应的 lambda 实例化，
-lambda 不提供未初始化兜底分支。
+
+写法仍是旧版「逐字符推进 + `ready`/`delivered` 状态机 + 抑制计时器 + reset」，
+只是迁到了两字模型：
+
+- Receiver 是 `meta_ostream<>`（带参初始化对象，靠接收累积）；每个 `#` 或末尾
+  `'\0'` 是一个片段边界。
+- 条件用 `meta_ios::stream_run<condition, Receiver, Generator>` 启动（不是
+  `meta_states::run<stream_states_co<...>>`），它在入口一次性把生成器/接收器的
+  类型事实（是否未初始化、初始化函数能不能无参、有没有源）压进 8 bit 状态块。
+- 用户条件自己再打三个 USER 标记（bits 40/41/42，在 stream 8 bit 块 32..39 之外）：
+  `ready`（刚产出边界符）、`delivered`（片段已交付、待重置）、`hold`（本轮生成器
+  被压住未推进，区分「刚产出」和「压住后交付」）。
+- 交付那一轮用 `GATES_ARM` 同时置 `OBS|CONSUME` 并压制 `REC` 一轮，回调把累积的
+  片段 `pop_back`（去掉边界符）再 `push_back<'\0'>` 后按 C 串输出。
+- 交付后的下一轮用 `G_INITIALIZE` 重置 receiver 回「等待首次输入」的代理。
+
+`for_each_forward` 每轮消耗一个实参；片段数 = 占位符数 + 1，末尾片段由额外的空
+字符串实参承接；占位符与实参数量必须相等。`#` 与 `'\0'` 是切分边界，本身不进任何片段。
 
 ---
 
@@ -479,53 +532,34 @@ lambda 不提供未初始化兜底分支。
 占槽、覆盖及递减规则不变，但不会清除有效 flags 中的 `G_FINISH`；
 直接写入计时器字段也不能绕过此规则。
 
-### 11.1 计时器格式
+### 11.1 计时器格式（两字模型）
 
-每个槽存的是：
+每个槽分两处存：
 
-- 计数 + 目标位索引
+- **计数** `count`：8 位，在 looper word 的 `T0C`（bits 16–23）/ `T1C`（bits 24–31），`0` 表示空槽，`1..255` 合法。
+- **目标位下标** `target`：3 位，在 looper word 的 `TARGET0`（bits 10–12）/ `TARGET1`（bits 13–15），取值 `0..7`（对应 8 个门位）。
 
-具体布局由：
+`WINDOW` 只用了 0..3，原 8 位字段的空余 6 位让给了两个 target 下标。
 
-- `timer_count_shift = 6`
-- `timer_target_mask = 63`
+`apply` 在装表窗口把 `count` 和 `target` 一起写进槽，**当场**用 `effective` 逻辑清掉目标门（FINISH 永不压制），所以装表那一轮就能压住 `gen`。每轮尾 `tick` 递减一次。
 
-共同决定。
+### 11.2 相关 API（两字模型）
 
-每槽是 16 位，低 6 位存目标位下标，高 10 位存计数，`timer_max_count = 1023`。
-合法 Count 为 `1..1023`；清槽使用 `clear_timer`，不能用 Count 为 0 装表。
-`timer_value` 是整个编码字段，不等于剩余轮数；剩余轮数用 `timer_count`。
-空槽应通过 count 或 value 判断；空槽的 `timer_target` 本身没有有效目标含义。
+- `set_suppression_timer<TargetBit>(word, count)`：返回 `TIMER` 指令；`TargetBit` 是类型（单 bit 位值），内部 `countr_zero` 转下标。若槽满，`apply` 忽略并给 `reason_timer`。
+- `effective(looper)`：计算「被计时器压制后的有效 gates」字节（无模板参数，target 从字里读）。
+- `timer_count<Slot>(looper)`：读某槽剩余计数。
+- `tick_timers(looper)`：两个槽各递减一次（饱和，0 不变）。
+- `timer_target<Bit>` / `no_timer_target`：target 类型（供 `set_suppression_timer` 用）。
 
-### 11.2 相关 API
+### 11.3 区别与语义
 
-- `set_suppression_timer<Flags, Slot, Target, Count>`
-- `override_suppression_timer<Flags, Slot, Target, Count>`
-- `user_fn::set_suppression<Flags, Bit, Times>()`（自动选空槽）
-- `clear_timer<Flags, Slot>`
-- `tick_timers<Flags>`
-- `timer_value<Flags, Slot>`
-- `timer_count<Flags, Slot>`
-- `timer_target<Flags, Slot>`
-- `effective<Flags>`
+- `set_suppression_timer`：空槽才装表；槽满则 `apply` 忽略（`reason_timer`）。
+- `tick_timers`：两个槽都递减一次；`0` 停住不清。
+- `effective`：运行中的槽清掉目标位，空槽不动，FINISH 永不压制。
 
-### 11.3 区别
-
-- `set_suppression_timer`：如果槽位正在计时，不覆盖
-- `user_fn::set_suppression`：不写 Slot，先 0 号后 1 号自动选空槽；同目标已在计时时原样返回，
-  两个槽都被别的目标占着则 static_assert
-- `override_suppression_timer`：强制覆盖
-- `clear_timer`：清空某槽
-- `tick_timers`：让两个槽都递减一次
-- `effective`：计算“被计时器压制后的有效 flags”
-
-请求 flags 原样保留，looper 在门控判定时用 `effective<Flags>` 暂时清掉目标位。
-所以用户在计时期间再次置位，并不能绕过尚未到期的压制。
-每轮结束 tick 一次，包括任意窗口 `G_FINISH` 的提前结转；不按窗口重复递减。
-Count 为 1 且在轮首装表时覆盖当前整轮，到轮尾清槽；若中途装表，则只覆盖
-从装表处到当前轮尾的判定，不会追溯已经发生的动作。
-窗口④或 FINISH 的结转先 tick，随后的有效判定看到的是 tick 后计数，
-所以不要用“整轮压制”推断它还能控制轮尾之后的所有判定。
+引擎在 `apply` 内**自动**接压制（装表窗口即生效），不再是「condition 自己调 `effective`」。请求 gates 原样保留，压制只清「有效 gates」里的目标位，计时期间再次置位不能绕过。
+每轮尾 tick 一次（`meta_loop64::tick`），包括任意窗口提前结转；不按窗口重复递减。
+Count 为 1 且在轮首装表时覆盖当前整轮，到轮尾清槽；中途装表只覆盖装表处到轮尾的判定。
 
 ### 11.4 约束
 
@@ -563,12 +597,171 @@ looper_controlled_bit<Target>
 - 窗口③置位：在总闸、接收门等条件满足时，**自己的接收仍执行**，只跳过窗口④。
 - 窗口④置位：本来就到轮尾，仍只记账一次。
 
+截断是**实例化层面**的，不只是“结果被忽略”：被跳过的窗口根本不会进入
+（`meta_loop64::window_exchange` 走 `Enter == false` 分支），所以它的
+`communicate` 不会启动，用户条件也不会为该窗口的对象实例化。这也是为什么
+FINISH 重的轮次编译更快。
+
 实际进入的结束窗口负责 position 加 1、tick 和阶段复位；被截断的窗口不再重复结转。
-`G_FINISH` 本身不是跳过回调的门，是否回调仍取决于观察条件。
+`G_FINISH` 本身不是跳过回调的门：本轮回调仍由 `OBS` + `CONT` 决定、实参消耗仍由
+`CONSUME` 决定，门位从**结束本轮的那个窗口**取（`meta_loop64::step::decide_g`）。
+换句话说，截断只省实例化，不改变运行期语义；要关回调请自己清 `OBS`/`CONT`
+（AGENTS.md 规则 10）。
+
+---
+
+## 12.5 f_delay_gates：把门位脉冲预置到本轮某个窗口
+
+一条 `GATES` 只能决定**发出它的那个窗口**。想把决定留给本轮后面的窗口（例如在
+`pre_gen` 判定"这一轮不接收"，让 `pre_rec` 照此执行），可以在 `pre_rec` 再判一次
+（代价是那一窗口再实例化一次条件），也可以用 `f_delay_gates` 把门位**预置**下去：
+被预置的窗口可以**完全不跑握手**，于是那个窗口的条件 Fn 根本不会被实例化。
+
+### 编码
+
+`family = 5`（`meta_core64::isa::f_delay_gates`），ARG 13 位：
+
+```
+A0..A1  stage_window   目标窗口 0..3
+A2..A9  gates          8 位门位掩码（与 GATES 同一套，REC/GEN 需 CONT）
+A10     keep           1 = 覆盖到本轮结束；0 = 只覆盖首次生效的那个窗口
+A11     communicate    1 = 该窗口照常握手；0 = 该窗口不握手
+A12                    保留，必须 0
+```
+
+构造用 `meta_stream64::ops::delay_gates(word, stage, gates, keep, communicate)`，
+它返回带着这条指令的 user word（`isa::delay(...)` 只给 16 位 mail）。
+
+### step 里的待用槽
+
+`meta_loop64::step` 每轮维护一个 `u16` 待用指令加一个 `bool`（`delay1/2/3` /
+`has_delay1/2/3`），规则只有四条：
+
+| 情形 | 结果 |
+|---|---|
+| `stage <= 发出窗口` | 当场在发出窗口生效（发出窗口就是它的目标窗口） |
+| `stage > 发出窗口` | 发出窗口按默认脉冲结算（等同 `NOP`），指令进待用槽 |
+| 待用指令覆盖的窗口 | 该窗口的种子 mail 换成这条指令，门位就是 `gates` 字节 |
+| 之后又发一条 | 覆盖待用槽里那条（一轮只保留一条） |
+
+`keep = 0` 时，待用指令在"首次生效的那个窗口"之后立即清掉；`keep = 1` 时一直覆盖到
+窗口 3。**指令不跨轮**：`step` 的窗口 0 永远从 `NOP` 起，`state` 里没有这个槽。
+
+### keep = 1：固化门位（含三个语义位）
+
+`keep = 1` 的那条字节就是**本轮剩余窗口的固化门位**，不是只冻结 `REC/GEN` 之类的执行位：
+
+- `OBS` / `CONT` / `CONSUME` 三个**语义位**同样由它决定——回调是否调用（`OBS`+`CONT`）、
+  循环是否继续（`CONT`）、`for_each_forward` 是否取一个实参（`CONSUME`），
+  与被覆盖的窗口握不握手无关；
+- `communicate = 0` 短路掉的只是握手（省实例化），**不会**把这三位复位成"默认开"或
+  "默认关"；`communicate = 1` 时它是握手种子，只有用户返回自己的门位字节才会覆盖它；
+- 想关掉这三位，就在固化字节里关（这是"用户手动关闭"）；引擎不会替你关。
+
+`keep = 1` + `communicate = 0` 的典型用法就是"这一轮剩下的窗口按我说的走，别再问了"：
+连 `OBS`/`CONSUME` 也按这条字节走，`for_each` / `for_each_forward` 的语义因此可预测。
+
+### communicate 位的两种用法
+
+- `communicate = 1`：先 `apply` 这条指令、再跑握手。条件 Fn 看到的 `L` 里已经是这套
+  门位，`ACK` 的 `mirror` 也回显这套门位；返回原字就是"接受"，返回自己的
+  `GATES`/`TIMER` 就叠加在上面（用户指令优先）。
+- `communicate = 0`：不实例化 `communicate`，直接按这条指令结算。这是这一族的主要
+  价值——省掉一次握手，以及该窗口条件 Fn 的实例化。
+
+### 代价与坑
+
+- `communicate = 0` 跳过的不只是用户 Fn，还有**该窗口的流规则**：`stream_cond64` 在
+  `post_gen` 判 `eol`、在窗口 3 判停流，被预置关掉就都不会跑。需要这些规则时留
+  `communicate = 1`。
+- 门位是**完整脉冲**：`FWD` 在轮尾一次性消费、`CONT` 是总闸，不会因为"上一窗口是它们"
+  就自动保留。和 `ops::skip()` 必须显式重发 `FWD` 是同一个道理。
+- 先前的 halt（窗口 0/1 清了 `CONT`）仍然优先：预置的门位同样要过 `mask1`/`mask2`。
+- 条件要发出**一致**的 delay 字：`communicate` 靠"同一条请求重复"（`isa::key_of`）
+  收敛，每轮都产生同一条指令就不会多花往返。
+
+### 例子
+
+```cpp
+// 下面的 G_* 与 pre_rec_exec 取自 meta_states 命名空间。
+// 窗口①决定：这一轮不接收（REC 掉），并且 pre_rec 窗口不要握手。
+struct no_receive_this_round {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = W == 0
+      ? meta_stream64::ops::delay_gates(
+            U, meta_states::pre_rec_exec,
+            static_cast<u8>(G_CONTINUE | G_CALL_GENERATOR | G_NOT_SKIP |
+                            G_FORWARD | G_CONSUME),
+            /*keep=*/false, /*communicate=*/false)
+      : U;   // 其它窗口没有新指令（返回原字即收敛）
+};
+```
+
+这样 `pre_rec` 的 `communicate` 不会实例化，接收器这一轮不执行，`CONSUME` / `OBS`
+仍按预置的门位记账。
 
 ---
 
 ## 13. 可运行的有限流示例
+
+> 本节剩余部分是旧 128 位引擎的描述（该引擎已随两字模型迁移移除）。两字模型下
+> `stream_states_co` 的停流规则见下面「两字模型：流停止规则」；其余沿用本节的
+> 用户 Fn 协议与示例精神。
+
+### 两字模型：流停止规则
+
+`stream_states_co`（其窗口 Fn 是 `meta_stream64::stream_cond64`）的停流只靠下面三条规则，全部是
+**用户条件（condition）该做的**，引擎（`meta_loop64`）不硬编码任何一条。流不一定有
+`eol`（`meta_repeat_istream` 等无限流就没有），所以 `eol` 之外不能假设“流总会结束”。
+
+1. **没有生成器，接收器无法无参初始化 → 停机**（窗口② `pre_rec`）。
+2. **接收器 `eol` → 停机**（窗口③ `post_rec`，只对无源接收器做；`eol` 判定保留，
+   否则无源流没法停）。
+3. **接收器执行初始化后仍处于未初始化状态 → 停机**（窗口③ `post_rec`）。这条等价于
+   “生成器没初始化成功”：元对象协议规定一个元对象调用一个未初始化的元对象，结果仍是
+   一个未初始化的元对象，所以接收器调用生成器后仍未初始化，就意味着生成器自己没初始化
+   成功。判定用「生成器未初始化 && 生成器不能无参初始化」+ 本轮确实执行了 `REC`
+   （`G_INITIALIZE` 产生的 deferred 是正常重置，不算失败）。
+
+这三条的「是否未初始化 / 能否无参 / 有没有源」是**类型事实**，在入口（
+`meta_ios::stream_run<Fn, Receiver, Generator>`）一次性算好，压进 USER 的 8 bit 状态块
+（bits 32..39），之后 `stream_states_co` 自己保护、自己读写这块状态：用户 Fn 对这 8 bit
+的写入会被覆盖，只能打自己的标记（例如 `print` 用 bits 40/41/42）。这样 `drop_mask`
+读 bit 而不是每窗口重算类型 trait；`eol` 仍用 `exp_utilities::eol<meta_produce_t<Obj>>`
+逐窗口判定。
+
+### 入口形状：Condition 是 MSO，种子由它自己携带
+
+`meta_states_looper` 的公共入口与两字模型一致，仍然是四个参数、`Condition` 受
+`meta_loop64::window_condition_t` 约束：
+
+```cpp
+template<meta_loop64::window_condition_t Condition, meta_object_t Receiver,
+         meta_object_t Generator = meta_empty_o,
+         class DriverPolicy = default_driver_policy<meta_states_looper_budget>>
+struct meta_states_looper;
+```
+
+**不存在单独的 `u64 seed` 参数**。初始 user word 就是 `Condition::seed`，
+用户窗口 Fn 就是 `Condition::function`。`meta_loop64::window_condition<Seed, Fn>` 本身就是
+「Fn + 初始 seed」的合体，把这两半拆成两个参数等于把载体拆开。
+
+条件载体**不是元对象**（AGENTS.md 硬性规则 9）：它只有 `seed` 和 `function`，
+没有 `apply` / `meta_set`，所以类型面协议不可能把它误当成 MSO。MSO 的 `Fn` 必须满足
+`meta_function_t`；值面 Fn（`value` 协议）只能放进 `window_condition`。
+
+| 名称 | 形态 |
+|---|---|
+| `meta_ios::stream_states_co<Fn, Seed = u64{0}>` | `meta_loop64::window_condition<Seed, stream_cond64<Fn>>` |
+| `meta_ios::stream_run<Fn, Rec, Gen>` | 入口算好 `stream_seed_word<Gen, Rec>()`，用带该 seed 的 `stream_states_co` 启动 |
+| `meta_ios::node_con<Fn, Advance>` 等 | `meta_loop64::window_condition<u64{0}, node_con_t<Fn, ...>>` |
+| `meta_states::exactly_at_co<I, KeepBits, EmitBits>` | `meta_loop64::window_condition<u64{0}, stream_cond64<exactly_at<I, KeepBits, EmitBits>>>`（默认即“只在第 I 轮观察”；`args_at` 传 `finish|cont|consume` / `defaults|finish`，每轮在 pre_gen 收尾） |
+| `meta_states::ignore_rounds_co<First, Last, Mask>` | `meta_loop64::window_condition<u64{0}, stream_cond64<ignore_rounds<First, Last, Mask>>>`（闭区间抑制门位） |
+| `meta_states::ignore_for_co<I, Count, Mask>` | 同上，区间写成半开 `[I, I + Count)`；`Mask` 默认 `G_CALL_RECEIVER` |
+
+注意 `window_condition` 的种子（`Condition::seed`）始终是 `u64`。`stream_run` 是唯一知道
+Generator/Receiver 类型的入口，所以只有它把完整 8 bit 块烘进 seed；`stream_states_co<>`
+的默认 seed 为 0，此时 `pre_gen` 仍会按对象类型动态补 `no_generator`。
 
 `meta_ios::stream_states_co<Fn>` 是公开的流条件组合入口。
 省略 Fn 即 `stream_states_co<>`，默认用户执行器只做直通，
@@ -612,9 +805,8 @@ static_assert((result::states::get<meta_states::u8, meta_states::user_shift>
 `state_fn` 与用户 Fn 不需要转发执行标记。
 融合窗口路径与 `user_flags_control_o` 共用位运算控制函数，不额外实例化 control MSO。
 
-基础 bank 适配保留旧 `user_flags_control_o`，并在同一内部命名空间提供
-`bank_user_flags_control_o<N>`（`N >= 2`）。显式调用该 bank MSO 时，第 0 段提供
-控制窗口号；用户 Condition 仍是 `u128`。结算结果导入 bank 第 0、1 段，其他段保持不变。
+基础 bank 适配未接入当前两字引擎：控制字始终是 `u64`，bank 只作为独立的宽状态载体。
+`bank_user_flags_control_o` 与固定双段桥接实验已随 128 位载体一起退役。
 `enter_window<Stage, Condition, BankControl>` 支持此路径：调用保留 MSO 观察者协议，
 随后显式投影前两段，通过 `meta_transfer_object` 写回旧 Condition。
 这只是固定双段互操作，不提供 high 请求位、动态段映射或跨窗口持久 bank 状态。
@@ -631,7 +823,7 @@ static_assert((result::states::get<meta_states::u8, meta_states::user_shift>
 ### TODO: bank 通讯与域映射（2026-11-04）
 
 - [ ] 将 banker 元对象状态真正穿过四个窗口、循环迭代和结束路径，保存完整 bank；
-  不再从条件 high 重建 bank，默认旧 `u128` 路径保持兼容。
+  不再从条件 high 重建 bank；bank 只作为独立宽状态载体。
 - [ ] 在 `bank_user_flags_control_o` 的 function 中实现装载、提交与固定额外段映射；
   bank 只保留存储原语，不承担通讯或授权协议。
 - [ ] 让真实 `run<stream_states_co<条件>, meta_aligned_iterator<>,
@@ -649,15 +841,14 @@ static_assert((result::states::get<meta_states::u8, meta_states::user_shift>
 - [ ] 继续定位无类型列表时的调度实例化成本；只有出现可验证改善，再恢复 deep_smoke。
   空 `type_list` 替换目前没有收益，不作为恢复依据。
 
-bank 与旧 `u128` 控制结算共用 `user_flags_control::settle_low`，只对原生 `u64` 更新 position、
-timer、失败标志和阶段镜像；high 与其他段不参加运算。旧算法保存在
-`bench/legacy_control_reference.hpp` 中作差分与性能对照，不属于公开接口。
+bank 只作为独立的宽状态载体；控制结算只对原生 `u64` 更新 position、timer、失败标志和
+阶段镜像。`bench/legacy_control_reference.hpp` 已随 128 位载体一起删除。
 `examples/test_smoke.cpp` 默认执行 256 轮整数源与 `meta_iterator`，可通过
 `BENCH_ROUNDS` 调整规模。`BENCH_KIND=1/2/3` 分别测试 `exp_list` 输出、无成员
 `type_list` 输出和 `meta_aligned_iterator`，不使用 `meta_istream`。
 
 本次测量与说明保存在 `bench/results/segment-bank-2026-11-04/`。256 轮、各 3 次的
-同版本控制算法对照中，共享内核的 `u128` 中位耗时相对旧控制表达式降低约
+同版本控制算法对照中，共享内核的中位耗时相对旧控制表达式降低约
 GCC 3.1%、Clang 3.5%，峰值内存变化很小；bank 差值更小且不稳定，不能据此宣称
 数量级提升。旧参考只冻结控制表达式，仍共用现有计时器原语和外层 looper。
 512 轮默认 iterator 的最终峰值约为 GCC 1233 MiB、Clang 689 MiB。
@@ -712,30 +903,27 @@ int main() {
 
 ## 14. 进阶：手工拼 flags
 
-如果你已经理解布局，也可以直接操作 `flags_operator`：
+如果你已经理解布局，也可以直接操作 `flags_operator`（载体是单个 `u64`）：
 
 ```cpp
 #include "meta_states.hpp"
 
 using namespace meta_states;
 
-using f0 = flags_operator<u128{condition_seed, 7}>;
-using tagged = f0::field_or<u8, user_shift, 3>;
-using cleared_stage = tagged::field_and<u8, user_shift, 0x0F>;
-using f1 = cleared_stage::field_or<u8, user_shift, pre_rec_exec>;
-using f2 = f1::opSet<G_FINISH>;
+using f0 = flags_operator<u64{0x1234}>;      // one native u64 carrier
+using tagged = f0::field_or<u8, 8, 3>;
+using cleared = tagged::field_and<u8, 8, 0x0F>;
+using f1 = cleared::field_or<u8, 8, 2>;
 
-static_assert(f2::get<u8, user_shift> == (pre_rec_exec | 3));
-static_assert(f2::get<u64, 64> == 7);
-static_assert(f2::test<G_FINISH>);
-static_assert(f2::get<u16, position_shift> == 0);
+static_assert(f1::get<u8, 8> == 6);
+static_assert(f1::get<u16, 0> == 0x1234);
 
 int main() {}
 ```
 
-通常阶段由 looper 维护，不需要手工推进。上例仅演示如何保留低半字节后
-替换阶段镜像，并且保留高 64 位。`set<u64, 0, G_FINISH>` 会覆盖整个低 64 位，
-不是“仅置 FINISH 位”；应使用 `opSet<G_FINISH>`。
+通常阶段由 looper 维护，不需要手工推进。上例仅演示字段写入与清除；
+`set<u64, 0, G_FINISH>` 会覆盖整个低 64 位，不是"仅置 FINISH 位"；
+要只置位用 `opSet<G_FINISH>`。
 
 常见操作有：
 
@@ -754,9 +942,10 @@ int main() {}
 
 ### 15.1 读取流
 
-- `meta_istream<TL>`：从类型列表前往后读
-- `meta_ristream<TL>`：名字意在逆序读取，但当前实现复用了 `list_dec`（pop_front），ret 却取 `pop_last`；不能当成正确的逐元素逆序流使用
-- `meta_transform_istream<TL, F>`：读取时先对 `front` 做变换
+- `meta_istream<TL, direction = true>`：游标遍历，`payload = is_list<Tys...>`，
+  每轮只推进下标 `is_list_iter<I, direction, payload>`，读值才 `element_at`；
+  `direction = false` 从尾到头
+- `meta_transform_istream<TL, F>`：同一条游标遍历，读取时先对元素做变换 `F`
 - `meta_index_istream<start>`：永不结束，持续吐递增下标
 - `index_sequence_istream<Len>`：吐 `0..Len-1`，到头结束
 - `meta_repeat_istream<T>`：永不结束，重复吐同一个类型
@@ -831,9 +1020,13 @@ payload 可以是计数器等非列表状态；通用层不应假设存在 `fron
 几条实现约定：
 
 - `meta_istream`（带初始化器版）构造时不碰用户的类型列表：第一次调用时由 `initialize`
-  现场把用户列表**拷贝**成 `exp_list` 作 payload，之后只在 payload 上 `pop_front` / `front`。
+  把用户列表**重新标记**成 payload `is_list<Tys...>`（同一份元素包，不复制、不重拼），
+  之后每轮只推进游标 `is_list_iter<I, direction, payload>`，读值时才 `element_at`
+  （有 `__type_pack_element` 就是一次包展开，否则回落到 `exp_select_from` 的二分 drop）。
   所以用户列表原样不动，喂 `exp_list`、`std::tuple`、`std::variant` 这类"类型列表形状"都行，
   且初始状态是"未初始化"，由 looper 的无参初始化协议接管。
+  这一版取代了旧的 `pop_front` 形态（每轮把尾巴重新拼成一个更短的 `exp_list`）：1024/2048 轮
+  下旧形态要多花约 1.35–1.75x 的编译时间、2.3x 的模板实例化内存（见 README 的同名小节）。
 - `add_front` 把 T 插到任意"类型列表形状"的前面并保留它原来的模板（不强行变成
   `exp_list`）；每步都前插，所以最终列表是到达顺序的逆序（适合逆序析构）。
 - 过滤类 ostream 的两个分支都做成 thunk：谓词为假时 `add_f` 不会被实例化；谓词为真才收下，
@@ -868,9 +1061,9 @@ gates 字节是 looper 的控制区。
 
 它会在结转时清除，不要拿它当长期状态位。
 
-### 16.4 回调始终收到打包视图
+### 16.4 默认回调收到打包视图
 
-需要裸产物时，从视图中选择对象，再通过 `meta_produce_t` 读取。
+需要裸产物时，从视图中选择对象，再通过 `meta_produce_t` 读取，也可以用 §9.3 的变换重载直接传给回调。
 
 ### 16.5 注意版本更新
 
@@ -912,6 +1105,13 @@ gates 字节是 looper 的控制区。
 - `clear_timer`
 - `tick_timers`
 - `effective`
+
+### 预置门控（f_delay_gates）
+
+- `isa::delay(stage, gates, keep, communicate)`：编码成 16 位 mail
+- `ops::delay_gates(word, stage, gates, keep, communicate)`：带这条指令的 user word
+- `isa::delay_stage` / `delay_gates` / `delay_keep` / `delay_communicate`：读字段
+- `meta_loop64::step::delay1/2/3` + `has_delay1/2/3`：本轮待用槽
 
 ### 常用元对象流
 
@@ -955,7 +1155,7 @@ using offsets = meta_ios::meta_pipe<meta_istream_list<int, double, char>>
   （节点 0 的 `G_CALL_GENERATOR` 开，其余关）。
 - `all_to<Rec, con<C>>`：显式指定这段的 con（con 置后）。
 - `run<Rec>` / `run<Rec, con<C>, main_con<M>>`：最后一段 + 全局 main；
-  `::type` 是 `pipe_view`（`to` / `to_t` / `from` / `from_t` / `states` / `index()`）。
+  `::type` 是 `pipe_view`（`to` / `to_t` / `from` / `from_t` / `reg` / `index()`）。
 - `meta_pipe<>`：没有 gen，默认 `meta_empty_o`。
 
 实现上的关键点：
@@ -964,9 +1164,15 @@ using offsets = meta_ios::meta_pipe<meta_istream_list<int, double, char>>
   节点的 `rec'`（它已经是 generator），所以中间节点的 `G_CALL_GENERATOR` 默认关。
 - looper 的单步逻辑是 `meta_states_looper_step`（四窗口，不递归）；pipe 保留独立
   的节点单步实现，采用相同窗口语义，并增加 fold / emit / flush 规则。
-- 每段 con 的高 64 位有 `PIPE_EMIT`（bit 64）和 `PIPE_FLUSH`（bit 65）：
+- 每段节点 word 的 USER 字有 `PIPE_EMIT`（USER bit 46）和 `PIPE_FLUSH`（USER bit 47）：
   filter 用 EMIT 跳过元素；`wait_for_end_con<>` 活着只收不发，死亡那轮按 FLUSH
-  冲刷最终累积值。`main` 的高 64 位是节点存活位图。
+  冲刷最终累积值。
+- pipe 的运行状态只有两个 `u64` 位域字（硬性规则 2）：寄存器 `pipe_control`
+  （`PHASE`(0..7) / `REMAINING`(8..15) / `POS`(16..47)）和存活位图（bit k = 节点 k
+  存活，bit 0 是输入端）。每轮 `POS + 1`、`REMAINING - 1`；一个 chunk 用满
+  `REMAINING` 就把 `PHASE` 置 `more` 交给外层 driver，`main_con` 决定停时置 `done`。
+  跨轮的数值 / 布尔状态只在这两个位域里，模板参数只带类型；fold 另传一个 fold word
+  （`HAS_VALUE` / `DIED` 两个位），节点下标由 `sizeof...(Rest)` 现算。
 - 非输出最末节点死亡 → 本轮传完最终结果后 pipe 停；输出最末节点死亡 → 清位、
   以后不再调用，`main_con` 按位图决定是否继续。filter 不死亡，只 skip。
 - 一个 `meta_states_object` 可以放在 gen/rec 位（它的 flags 就是产出）；
@@ -1035,9 +1241,10 @@ loop::for_each([](auto stage) {
 pipe 用 `run<Rec, Con, Main, Policy>`，默认 `default_pipe_driver_policy`。
 
 - looper 的状态是 `(Condition, Receiver, Generator)`；
-- pipe 的状态是 `(Main, Nodes, Gen)`；
-- 预算就是“每段轮数”：`remaining` 从 B-1 递减到 0，正好 B 轮；
-  `pipe_chunk_budget` 对 pipe 按节点数自适应。
+- pipe 的状态是 `(Main, Nodes, Gen)`，外加两个位域字：寄存器
+  （`PHASE` / `REMAINING` / `POS`）和节点存活位图；
+- 预算就是“每段轮数”：pipe 的 `REMAINING` 从 `pipe_budget` 递减到 0，正好
+  `pipe_budget` 轮（`-DMETA_PIPE_BUDGET=...` 覆盖，默认 64，上限 255）。
 
 ```text
 depth ≈ O(Budget + Rounds / Budget)
@@ -1045,7 +1252,7 @@ depth ≈ O(Budget + Rounds / Budget)
 
 本轮 flags driver 重构后按用户要求没有跑 2000 轮 deep stress；100 轮 looper/pipe
 （跨默认预算边界）已通过。`examples/deep_smoke.cpp` 保留作需要时的 stress 入口。
-pipe 的预算按节点数自适应（`clamp(256 / (节点数 + 4), 1, 64)`），因为每轮还有一层 fold。
+pipe 的预算用 `META_PIPE_BUDGET` 覆盖（默认 64，受 `REMAINING` 的 u8 宽度限制 ≤ 255）。
 
 两个实现细节：
 
@@ -1141,6 +1348,10 @@ pipe 的预算按节点数自适应（`clamp(256 / (节点数 + 4), 1, 64)`）�
 - `any_observes` / `any_within` 是惰性判断：`Current` 为真时不再实例化 `Rest::observes`。
   直接写 `Current || Rest::observes` 时编译器为了拿到成员仍然会实例化 `Rest`，即使 `||`
   在常量求值时短路。
+- 同理，`meta_loop64::window_exchange<Enter, ...>` 把“这一窗口是否进入”做成模板参数：
+  `Enter == false` 时 `communicate` 根本不被指名，被截断的窗口既不跑握手也不调用用户
+  条件。窗口②的进入条件是 `!fin0`、窗口③是 `!fin0 && !fin1`、窗口④是
+  `!fin0 && !fin1 && !fin2`——只看 FINISH；关总闸（不置 FINISH）仍然照旧走完后续窗口。
 - driver 是一个 MSO，128 位 flags 就是它的寄存器（低 64 数据/计数器，高 64 控制/状态），
   布局由 `driver_control` 定义。
 - 字节级 SWAR：`zero_byte_flags` 用每个字节的 0x80 位精确表示"该字节为 0"，借位不会串到

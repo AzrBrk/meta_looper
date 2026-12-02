@@ -27,20 +27,11 @@
 //     to collect a reversed table of absolute coordinates (offsets still count from the
 //     buffer start; only the order is reversed). Each iterator owns its own table, and a
 //     slot index is that table subscript - no cross-table arithmetic.
-//   - Total size and maximum alignment come from meta_states::run<stream_states_co<>, ...>;
-//     the old meta_all_transfer / meta_object_construct layer is gone.
-//   - type_mask: run one stream with a meta_states_object on the receive side. The old
-//     type_mask relied on the MSO changed_pred plus stream_op bits, with the object
-//     recording which step changed; the new MSO is only flags, so those flags are the
-//     bitmap directly:
-//        bits 0..127 : match bitmap (u128; bit i = type i is usable as T, i.e. identical
-//                      or identical after adding const; removing const does not match)
-//     No counter field is needed: each step sets flags = (flags << 1) | hit bit, and after
-//     N steps the low N bits are reversed once. Those bits belong to that MSO alone and the
-//     looper does not interpret them; the looper position / user / timer layout stays in the
-//     condition flags, so the two never interfere. The bitmap is 128 bits wide, so the type
-//     limit is 128 (aligned_iterator_storage static_asserts it and rejects larger lists
-//     instead of returning a wrong safe()).
+//   - Total size: meta_pipe runs meta_aligned_iterator<> to the end and reads the last
+//     seek_to's advance_t; max alignment is a plain fold (max_alignof_v).
+//   - type_mask: a direct pack fold over const_convertible, packed into two u64 halves
+//     (low = bits 0..63, high = 64..127). The old class-type 128-bit MSO bitmap is retired (D1);
+//     the two-word shape keeps the 128-type limit with no class-type arithmetic.
 // ============================================================================
 
 #include <array>
@@ -60,6 +51,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "meta_core64.hpp"
 #include "meta_ios.hpp"
 #include "meta_stream.hpp"
 #include "meta_stream_control.hpp"
@@ -90,35 +82,25 @@ using stored_type_t =
 // 1) Layout computation
 // ============================================================================
 
-// Accumulates the type with the strictest alignment requirement; the payload is one type, not a list.
-struct larger_alignment_f {
-// It must be initialized with a real type: the no_arguments sentinel is rejected, or the
-// initial payload would be the sentinel and the first comparison would be wrong.
-  template <class from_ins>
-    requires (!no_arguments<from_ins>)
-  using initialize = from_ins;
-
-// Both operands are complete types, yet the lazy selection is kept to match the library rule.
-  template <class this_type, class from_ins>
-  using apply = select_if_t<(alignof(this_type) < alignof(from_ins)),
-                            always_fn<from_ins>, always_fn<this_type>>;
-};
-
-using larger_alignment_calculator = meta_object<larger_alignment_f>;
+// Strictest alignment across the (stored) types: field_size rounds by this when
+// Alignment == 0. A plain fold; the old larger_alignment_calculator looper is
+// gone because max-align is a value, not a type (no looper needed to fold it).
+template <class... Ty>
+constexpr std::size_t max_alignof_v = [] {
+  std::size_t result = 1;
+  ((result = alignof(Ty) > result ? alignof(Ty) : result), ...);
+  return result;
+}();
 
 namespace layout_details {
 
+// The aligned iterator after consuming every type: its ::type is the last
+// seek_to, whose advance_t is the end offset (before the tail rounding). The
+// old looper spelling is gone; the pipe is the receive-to-init walker now.
 template <std::size_t Alignment, class... Ty>
 using aligned_receiver_after_all =
-    typename meta_states::run<meta_ios::stream_states_co<>,
-                              meta_aligned_iterator<Alignment>,
-                              meta_istream_list<Ty...>>::type::to;
-
-template <class... Ty>
-using largest_aligned_type =
-    typename meta_states::run<meta_ios::stream_states_co<>,
-                              larger_alignment_calculator,
-                              meta_istream_list<Ty...>>::type::to_t;
+    typename meta_pipe<meta_istream_list<Ty...>>
+        ::template run<meta_aligned_iterator<Alignment>>::type::to;
 
 }  // namespace layout_details
 
@@ -135,24 +117,19 @@ consteval std::size_t field_size() {
       Alignment, stored_type_t<Ty>...>;
   constexpr std::size_t raw_end = end_seek::type::advance_t::value;
   constexpr std::size_t align =
-      Alignment == 0
-          ? alignof(layout_details::largest_aligned_type<stored_type_t<Ty>...>)
-          : Alignment;
+      Alignment == 0 ? max_alignof_v<stored_type_t<Ty>...> : Alignment;
   return raw_end + ((0 - raw_end) & (align - 1));
 }
 
 // ============================================================================
-// 2) type_mask: run one type stream with the MSO on the receive side
+// 2) type_mask: the "slot usable as T" bitmap, as two u64 words
 // ============================================================================
 //
-// The old version used same_states_iterator + transfer_until to obtain a bit history of
-// changes. The new one needs no changed_pred: the receiver is the bitmap itself, held in the MSO flags.
-//
-// Flags already are 128 bits (meta_objects::u128), so the bitmap uses all 128: no counter
-// field is opened to compute "which bit"; each step does flags = (flags << 1) | hit bit.
-// After N types the result is a reversed bitmap (type i sits at bit N-1-i); reversing the low
-// N bits once yields bit i = type i matched. The type limit therefore follows the bitmap
-// width: 64 -> 128.
+// Bit i is 1 iff Ty[i] is usable as T (identical, or equal after adding const).
+// The bitmap used to be a class-type 128-bit value accumulated through an MSO looper;
+// that carrier is retired (D1), so it is now two plain u64 words built directly over the
+// pack. low holds bits 0..63, high bits 64..127, which keeps the 128-type limit
+// without any class-type arithmetic.
 
 namespace mask_details {
 
@@ -167,70 +144,29 @@ inline constexpr bool const_convertible =
     (std::is_const_v<std::remove_reference_t<T>> ||
      !std::is_const_v<std::remove_reference_t<U>>);
 
-// Accumulate one step: shift left and write the hit into the low bit. After N steps the bitmap is reversed.
-template <class T>
-struct convertible_type_mask_fn {
-  template <class flags, class obj>
-  struct apply {
-    static constexpr bool match = const_convertible<T, meta_produce_t<obj>>;
-    static constexpr u128 value = [] {
-      u128 shifted = flags::value << 1;
-      if constexpr (match) {
-        shifted.low |= 1;
-      }
-      return shifted;
-    }();
-  };
+// The 128-bit match bitmap as two u64 halves (class-type carrier retired; D1).
+struct type_mask {
+  std::uint64_t low = 0;
+  std::uint64_t high = 0;
 };
-
-template <class T>
-using convertible_type_mask_o =
-    meta_states_object<0, convertible_type_mask_fn<T>>;
-
-// 64-bit bit reversal (SWAR), used once while computing the bitmap at compile time.
-constexpr std::uint64_t reverse_bits64(std::uint64_t x) noexcept {
-  x = ((x >> 1) & 0x5555'5555'5555'5555ull) |
-      ((x & 0x5555'5555'5555'5555ull) << 1);
-  x = ((x >> 2) & 0x3333'3333'3333'3333ull) |
-      ((x & 0x3333'3333'3333'3333ull) << 2);
-  x = ((x >> 4) & 0x0F0F'0F0F'0F0F'0F0Full) |
-      ((x & 0x0F0F'0F0F'0F0F'0F0Full) << 4);
-  x = ((x >> 8) & 0x00FF'00FF'00FF'00FFull) |
-      ((x & 0x00FF'00FF'00FF'00FFull) << 8);
-  x = ((x >> 16) & 0x0000'FFFF'0000'FFFFull) |
-      ((x & 0x0000'FFFF'0000'FFFFull) << 16);
-  return (x >> 32) | (x << 32);
-}
-
-// Reverses the low N bits (0 <= N <= 128); the result stays within the low N bits.
-// For N <= 64 only low matters; for N > 64 both halves are reversed and joined at N.
-template <std::size_t N>
-constexpr u128 reverse_low_bits(u128 value) noexcept {
-  if constexpr (N == 0) {
-    return {};
-  } else if constexpr (N <= 64) {
-    return {reverse_bits64(value.low) >> (64 - N)};
-  } else {
-// Both halves are reversed separately and joined at N; shifts go through u128 so N == 128
-// never triggers a 64-bit shift-by-64 UB.
-    return (u128{reverse_bits64(value.low)} << (N - 64)) |
-           u128{reverse_bits64(value.high) >> (128 - N)};
-  }
-}
 
 }  // namespace mask_details
 
 // Bit i is 1 iff Ty[i] is usable as T: identical, or equal after adding const to Ty[i].
 // Adding const matches (& -> const&); removing const does not.
-// T may repeat in the list; the limit is 128 types (the bitmap is the 128 flag bits).
+// T may repeat in the list; the limit is 128 types (low = bits 0..63, high = 64..127).
 template <class T, class... Ty>
-inline constexpr u128 type_mask_series = [] {
-  using run_t = meta_states::run<meta_ios::stream_states_co<>,
-                                 mask_details::convertible_type_mask_o<T>,
-                                 meta_istream_list<Ty...>>;
-// The accumulation produces a reversed bitmap; reverse the low N bits back to normal order.
-  return mask_details::reverse_low_bits<sizeof...(Ty)>(
-      run_t::type::to_t::value);
+inline constexpr mask_details::type_mask type_mask_series = [] {
+  static_assert(sizeof...(Ty) <= 128,
+                "type_safe_aligned_range supports at most 128 types");
+  mask_details::type_mask m{};
+  constexpr bool hits[] = {mask_details::const_convertible<T, Ty>...};
+  for (std::size_t i = 0; i < sizeof...(Ty); ++i) {
+    if (!hits[i]) continue;
+    if (i < 64) m.low |= (std::uint64_t{1} << i);
+    else m.high |= (std::uint64_t{1} << (i - 64));
+  }
+  return m;
 }();
 
 // The "member of the pack" test, with the same criterion as type_mask_series:
@@ -673,7 +609,7 @@ struct aligned_iterator_storage {
 // wider lists take the bit from one half with index & 63, which also performs the minus 64.
   template <class T>
   bool slot_mask_hit() const {
-    constexpr u128 mask = type_mask_series<T, stored_type_t<Ty>...>;
+    constexpr auto mask = type_mask_series<T, stored_type_t<Ty>...>;
     if constexpr (sizeof...(Ty) <= 64) {
       return ((mask.low >> m_type_index) & 1) != 0;
     } else {
@@ -733,24 +669,25 @@ struct aligned_layout {
   }
 };
 
-// Slot coordinate table: seek_to already carries the absolute offset and the type, so destruction
-// lets it do the work instead of re-running the type stream to find which type a cell holds.
-template <class SeekList, class IndexSeq>
-struct slot_table;
-
-template <class... Seek, std::size_t... I>
-struct slot_table<exp_list<Seek...>, std::index_sequence<I...>> {
-  static void destroy_at(std::size_t index, std::byte* base_ptr) {
-// The matched cell is destroyed; the fold boolean result is unused and discarded explicitly.
-// [[maybe_unused]] cannot express this (it does not apply to statements), and Clang
-// -Wunused-value wants the result cast to void.
-    (void)((index == I ? (Seek{}.destroy(base_ptr), true) : false) || ...);
-  }
-};
-
 // Every entry in the coordinate table remembers its cell type (seek_to<absolute offset, T>::type).
 template <class Seek>
 using seek_type = typename Seek::type;
+
+// One destroy thunk per coordinate: seek_to already carries offset and type, so
+// the thunk only fills in the base pointer. exp_list::for_each maps every seek to
+// its thunk and to<> packs them, giving the run-time index an O(1) indirect call
+// instead of a compare chain (the same shape as operation_tables below).
+template <class Seek>
+struct seek_destroyer {
+  static void destroy(std::byte* base_ptr) { Seek{}.destroy(base_ptr); }
+};
+
+template <class... Destroyer>
+struct destroy_table {
+  using fn = void (*)(std::byte*);
+  inline static constexpr std::array<fn, sizeof...(Destroyer)> value{
+      &Destroyer::destroy...};
+};
 
 }  // namespace layout_detail
 
@@ -840,8 +777,11 @@ class type_safe_aligned_reverse_iterator {
   using reversed_types =
       typename seek_list::template for_each<layout_detail::seek_type>;
   using proxy_type = typename reversed_types::template to<aligned_iterator_storage>;
-  using slot_table =
-      layout_detail::slot_table<seek_list, std::index_sequence_for<Ty...>>;
+// Reverse slot j -> its destroy thunk (built from the already reversed table).
+  using destroyer_list =
+      typename seek_list::template for_each<layout_detail::seek_destroyer>;
+  using destroy_table =
+      typename destroyer_list::template to<layout_detail::destroy_table>;
 
   std::byte* base_ptr_{nullptr};
 // Reverse index: 0 = the last cell of the layout, sizeof...(Ty) = rend.
@@ -872,7 +812,9 @@ class type_safe_aligned_reverse_iterator {
     return storage_;
   }
 
-// Destroys the object on the current slot: the coordinate object carries offset and type.
+// Destroys the object on the current slot: one indirect call through the reverse
+// slot's destroy thunk, so the run-time reverse index costs a table load, not a
+// walk over the slots.
   void destroy() {
     using storage_type = proxy_type;
     if (reverse_index_ >= sizeof...(Ty)) {
@@ -881,7 +823,7 @@ class type_safe_aligned_reverse_iterator {
     if (base_ptr_ == nullptr) {
       throw typename storage_type::exception(storage_type::error::null_pointer);
     }
-    slot_table::destroy_at(reverse_index_, base_ptr_);
+    destroy_table::value[reverse_index_](base_ptr_);
   }
 
   type_safe_aligned_reverse_iterator& operator++() {
@@ -982,7 +924,7 @@ class type_safe_aligned_range {
                     "T must be one of aligned_iterator_storage's types "
                     "(or a const-qualified version of one)");
     } else {
-      constexpr u128 mask = type_mask_series<T, stored_type_t<Ty>...>;
+      constexpr auto mask = type_mask_series<T, stored_type_t<Ty>...>;
       constexpr bool unique =
           (mask.high == 0 && std::has_single_bit(mask.low)) ||
           (mask.low == 0 && std::has_single_bit(mask.high));
@@ -1057,6 +999,22 @@ auto& get(type_safe_aligned_range<Alignment, Ty...> const& range) noexcept {
 // ============================================================================
 // 6) Construct every element (on exception, clean up the constructed prefix in reverse)
 // ============================================================================
+// The first Count slots are constructed and have to go in reverse: walk the
+// reversed seek table (the same walk destroy_range uses) and destroy only the
+// rounds that belong to those slots. Count is a compile-time constant, so this
+// is a compile-time-expanded loop, not a run-time one.
+template <std::size_t Count, std::size_t Alignment, class... Ty>
+void destroy_constructed(std::byte* data) {
+  using source =
+      meta_iostream::meta_istream<reverse_aligned_offset_stream<Alignment, Ty...>>;
+  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
+                   source>::for_each([data](auto ptr_stream) {
+    if constexpr (ptr_stream.index() >= sizeof...(Ty) - Count) {
+      ptr_stream.object().destroy(data);
+    }
+  });
+}
+
 template <std::size_t Alignment, class... Ty, class... Args>
 void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
                 Args&&... args) {
@@ -1072,16 +1030,9 @@ void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
         try {
           ptr_stream.object().emplace(data, std::forward<Arg>(value));
         } catch (...) {
-// ptr_stream.index() is this round (0-based) slot index; the first index elements are already
-// constructed, so destroy them in reverse and skip the current and later (unconstructed) slots.
-          constexpr auto index = ptr_stream.index();
-          auto destroy_iter = range.rbegin();
-          for (std::size_t i = 0; i < sizeof...(Ty) - index; ++i) {
-            ++destroy_iter;
-          }
-          for (; destroy_iter != range.rend(); ++destroy_iter) {
-            destroy_iter.destroy();
-          }
+// ptr_stream.index() is this round (0-based) slot index: the first index elements are
+// constructed, so destroy exactly those, in reverse.
+          destroy_constructed<ptr_stream.index(), Alignment, Ty...>(data);
           throw;
         }
       },

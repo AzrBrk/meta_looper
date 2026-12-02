@@ -4,121 +4,153 @@
 // meta_execution_context: coroutine execution contexts that switch to a real
 // function stack through naked functions.
 //
-// A naked swap_context (callee-saved registers + rsp only), one
+// A naked swap_context (callee-saved GPR/FP state + rsp), one
 // bump-allocated stack and an entry trampoline are all this needs - no
 // Boost.Context. The trade-off is that it is platform-locked: frame layout,
 // callee-saved set, entry alignment and exception unwinding are all bound to
 // the ABI. Only x86-64 Win64 and SysV are implemented; every other target
 // #errors out instead of degrading silently.
 //
-// Fiber frames come from stack_arena (bump, never freed, whole-arena reset), so
-// there is no heap allocation and no per-frame malloc churn.
+// Fiber frames come from stack_arena (bump, never freed, whole-arena reset).
+// A bound entry uses one separate allocation for its callable and arguments.
 //
 // Usage:
 //   std::byte memory[256 * 1024];
 //   meta_execution::stack_arena arena{memory, sizeof(memory)};
-//   meta_execution::fiber f{arena, 64 * 1024, [](meta_execution::fiber& self) {
+//   using task_fiber = meta_execution::fiber<64 * 1024, true>;
+//   task_fiber f{arena, [](task_fiber& self) {
 //     ...
-//     meta_execution::yield();     // an ordinary call at any depth suspends
+//     self.yield<int>(42);         // value survives until the next resume
 //   }};
 //   while (f.resume()) { ... }     // false once the fiber has finished
 //
 // Design notes: meta_execution_context.md.
 // ============================================================================
 
+#include "meta_abi_range.hpp"
+#include "type_safe_aligned_iterator.hpp"
+
+#include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <span>
+#include <type_traits>
 #include <utility>
 
 namespace meta_execution {
 
-// One suspended execution point: rsp plus floating-point control state.
-// FP state is stored separately because both ABIs treat it as callee-saved
-// while the XMM registers (Win64 only) are already spilled inside the frame
-// this rsp points at. Storing the whole MXCSR, sticky status flags included, is
-// harmless: restoring old flags cannot raise new exceptions.
-struct context {
-  void* sp = nullptr;
-  std::uint32_t mxcsr = 0;
-  std::uint16_t x87_cw = 0;
-};
-// The naked assembly below addresses these fields by fixed offset; any layout
-// change is an ABI bug.
-static_assert(offsetof(context, sp) == 0);
-static_assert(offsetof(context, mxcsr) == 8);
-static_assert(offsetof(context, x87_cw) == 12);
-
 namespace detail {
+
+#if defined(_WIN64)
+using native_abi = meta_abi::win_x64;
+#else
+using native_abi = meta_abi::sysv_x64;
+#endif
+
+using context_layout = meta_abi::meta_abi_range<320, native_abi>;
+
+static_assert(context_layout::ret_address_offset -
+                  context_layout::frame_offset ==
+              0);
+static_assert(context_layout::return_address_offset -
+                  context_layout::frame_offset ==
+              8);
+
+#if defined(_WIN64)
+static_assert(context_layout::fp_offset - context_layout::frame_offset == 48);
+static_assert(context_layout::gpr_offset - context_layout::frame_offset == 224);
+static_assert(context_layout::sp_offset - context_layout::frame_offset == 288);
+static_assert(offsetof(meta_abi::win_x64_fp_state, xmm6_xmm15) == 0);
+static_assert(offsetof(meta_abi::win_x64_fp_state, control) == 160);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, rbx) == 0);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, rbp) == 8);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, rdi) == 16);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, rsi) == 24);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, r12) == 32);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, r13) == 40);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, r14) == 48);
+static_assert(offsetof(meta_abi::win_x64_gpr_state, r15) == 56);
+#else
+static_assert(context_layout::fp_offset - context_layout::frame_offset == 16);
+static_assert(context_layout::gpr_offset - context_layout::frame_offset == 32);
+static_assert(context_layout::sp_offset - context_layout::frame_offset == 80);
+static_assert(offsetof(meta_abi::x86_fp_state, control) == 0);
+static_assert(offsetof(meta_abi::sysv_x64_gpr_state, rbx) == 0);
+static_assert(offsetof(meta_abi::sysv_x64_gpr_state, rbp) == 8);
+static_assert(offsetof(meta_abi::sysv_x64_gpr_state, r12) == 16);
+static_assert(offsetof(meta_abi::sysv_x64_gpr_state, r13) == 24);
+static_assert(offsetof(meta_abi::sysv_x64_gpr_state, r14) == 32);
+static_assert(offsetof(meta_abi::sysv_x64_gpr_state, r15) == 40);
+#endif
+static_assert(offsetof(meta_abi::x86_control, x87_control_word) == 4);
+
+struct context {
+  alignas(16) std::array<std::byte, context_layout::frame_bytes> frame{};
+};
 
 // ---------------------------------------------------------------------------
 // swap_context(from, to)
 //
-// naked: the compiler emits no prologue/epilogue, so at entry the argument
-// registers still hold the caller's values (Win64: rcx/rdx, SysV: rdi/rsi).
-// The save order is the reverse of the restore order:
-//   push rbp, rbx, rsi, rdi, r12..r15   (plus xmm6..xmm15 on Win64)
-//   [rsp] -> *from, rsp = *to, pop the same registers, ret.
-// The initial form of a fresh stack must match this restore path byte for
-// byte; see fiber::prepare_stack.
+// The arguments are frame bases using meta_abi_range's fixed layout. The
+// current RSP is saved in the frame's SP slot; restoring a context loads its
+// nonvolatile registers and then returns through the saved stack address.
 // ---------------------------------------------------------------------------
 #if defined(_WIN64) && (defined(__GNUC__) || defined(__clang__))
 
-// Win64: xmm6..xmm15 are callee-saved, so both fibers must spill them or they
-// clobber each other's floating-point state.
-__attribute__((naked, noinline, used)) void swap_context(context* /*from*/,
-                                                          context* /*to*/) {
+// Win64: xmm6..xmm15 are callee-saved. These offsets are pinned to win_x64.
+__attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
+                                                          std::byte* /*to*/) {
   __asm__ volatile(
-      "pushq %rbp\n\t"
-      "pushq %rbx\n\t"
-      "pushq %rsi\n\t"
-      "pushq %rdi\n\t"
-      "pushq %r12\n\t"
-      "pushq %r13\n\t"
-      "pushq %r14\n\t"
-      "pushq %r15\n\t"
-      "subq $160, %rsp\n\t"
-      "movups %xmm6, 0(%rsp)\n\t"
-      "movups %xmm7, 16(%rsp)\n\t"
-      "movups %xmm8, 32(%rsp)\n\t"
-      "movups %xmm9, 48(%rsp)\n\t"
-      "movups %xmm10, 64(%rsp)\n\t"
-      "movups %xmm11, 80(%rsp)\n\t"
-      "movups %xmm12, 96(%rsp)\n\t"
-      "movups %xmm13, 112(%rsp)\n\t"
-      "movups %xmm14, 128(%rsp)\n\t"
-      "movups %xmm15, 144(%rsp)\n\t"
-      // FP control state first, while rcx still holds from: stmxcsr stores the
-      // whole MXCSR and fnstcw reads the x87 control word without waiting.
-      "stmxcsr 8(%rcx)\n\t"
-      "fnstcw 12(%rcx)\n\t"
-      "movq %rsp, (%rcx)\n\t"
-      "movq (%rdx), %rsp\n\t"
-      // On the target stack, restore its FP control state right away (rdx = to
-      // is still live).
-      "ldmxcsr 8(%rdx)\n\t"
-      "fldcw 12(%rdx)\n\t"
-      "movups 0(%rsp), %xmm6\n\t"
-      "movups 16(%rsp), %xmm7\n\t"
-      "movups 32(%rsp), %xmm8\n\t"
-      "movups 48(%rsp), %xmm9\n\t"
-      "movups 64(%rsp), %xmm10\n\t"
-      "movups 80(%rsp), %xmm11\n\t"
-      "movups 96(%rsp), %xmm12\n\t"
-      "movups 112(%rsp), %xmm13\n\t"
-      "movups 128(%rsp), %xmm14\n\t"
-      "movups 144(%rsp), %xmm15\n\t"
-      "addq $160, %rsp\n\t"
-      "popq %r15\n\t"
-      "popq %r14\n\t"
-      "popq %r13\n\t"
-      "popq %r12\n\t"
-      "popq %rdi\n\t"
-      "popq %rsi\n\t"
-      "popq %rbx\n\t"
-      "popq %rbp\n\t"
+      "movq %rbx, 224(%rcx)\n\t"
+      "movq %rbp, 232(%rcx)\n\t"
+      "movq %rdi, 240(%rcx)\n\t"
+      "movq %rsi, 248(%rcx)\n\t"
+      "movq %r12, 256(%rcx)\n\t"
+      "movq %r13, 264(%rcx)\n\t"
+      "movq %r14, 272(%rcx)\n\t"
+      "movq %r15, 280(%rcx)\n\t"
+      "movups %xmm6, 48(%rcx)\n\t"
+      "movups %xmm7, 64(%rcx)\n\t"
+      "movups %xmm8, 80(%rcx)\n\t"
+      "movups %xmm9, 96(%rcx)\n\t"
+      "movups %xmm10, 112(%rcx)\n\t"
+      "movups %xmm11, 128(%rcx)\n\t"
+      "movups %xmm12, 144(%rcx)\n\t"
+      "movups %xmm13, 160(%rcx)\n\t"
+      "movups %xmm14, 176(%rcx)\n\t"
+      "movups %xmm15, 192(%rcx)\n\t"
+      "stmxcsr 208(%rcx)\n\t"
+      "fnstcw 212(%rcx)\n\t"
+      "movq %rsp, 288(%rcx)\n\t"
+      "movq 288(%rdx), %rax\n\t"
+      "ldmxcsr 208(%rdx)\n\t"
+      "fldcw 212(%rdx)\n\t"
+      "movups 48(%rdx), %xmm6\n\t"
+      "movups 64(%rdx), %xmm7\n\t"
+      "movups 80(%rdx), %xmm8\n\t"
+      "movups 96(%rdx), %xmm9\n\t"
+      "movups 112(%rdx), %xmm10\n\t"
+      "movups 128(%rdx), %xmm11\n\t"
+      "movups 144(%rdx), %xmm12\n\t"
+      "movups 160(%rdx), %xmm13\n\t"
+      "movups 176(%rdx), %xmm14\n\t"
+      "movups 192(%rdx), %xmm15\n\t"
+      "movq 224(%rdx), %rbx\n\t"
+      "movq 232(%rdx), %rbp\n\t"
+      "movq 240(%rdx), %rdi\n\t"
+      "movq 248(%rdx), %rsi\n\t"
+      "movq 256(%rdx), %r12\n\t"
+      "movq 264(%rdx), %r13\n\t"
+      "movq 272(%rdx), %r14\n\t"
+      "movq 280(%rdx), %r15\n\t"
+      "movq %rax, %rsp\n\t"
       "ret\n\t");
 }
 
@@ -126,27 +158,28 @@ __attribute__((naked, noinline, used)) void swap_context(context* /*from*/,
 
 // SysV AMD64: rdi = from, rsi = to; six callee-saved GPRs and no callee-saved
 // XMM. MXCSR control bits and the x87 control word are callee-saved as well.
-__attribute__((naked, noinline, used)) void swap_context(context* /*from*/,
-                                                          context* /*to*/) {
+__attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
+                                                          std::byte* /*to*/) {
   __asm__ volatile(
-      "pushq %rbp\n\t"
-      "pushq %rbx\n\t"
-      "pushq %r12\n\t"
-      "pushq %r13\n\t"
-      "pushq %r14\n\t"
-      "pushq %r15\n\t"
-      "stmxcsr 8(%rdi)\n\t"
-      "fnstcw 12(%rdi)\n\t"
-      "movq %rsp, (%rdi)\n\t"
-      "movq (%rsi), %rsp\n\t"
-      "ldmxcsr 8(%rsi)\n\t"
-      "fldcw 12(%rsi)\n\t"
-      "popq %r15\n\t"
-      "popq %r14\n\t"
-      "popq %r13\n\t"
-      "popq %r12\n\t"
-      "popq %rbx\n\t"
-      "popq %rbp\n\t"
+      "movq %rbx, 32(%rdi)\n\t"
+      "movq %rbp, 40(%rdi)\n\t"
+      "movq %r12, 48(%rdi)\n\t"
+      "movq %r13, 56(%rdi)\n\t"
+      "movq %r14, 64(%rdi)\n\t"
+      "movq %r15, 72(%rdi)\n\t"
+      "stmxcsr 16(%rdi)\n\t"
+      "fnstcw 20(%rdi)\n\t"
+      "movq %rsp, 80(%rdi)\n\t"
+      "movq 80(%rsi), %rax\n\t"
+      "ldmxcsr 16(%rsi)\n\t"
+      "fldcw 20(%rsi)\n\t"
+      "movq 32(%rsi), %rbx\n\t"
+      "movq 40(%rsi), %rbp\n\t"
+      "movq 48(%rsi), %r12\n\t"
+      "movq 56(%rsi), %r13\n\t"
+      "movq 64(%rsi), %r14\n\t"
+      "movq 72(%rsi), %r15\n\t"
+      "movq %rax, %rsp\n\t"
       "ret\n\t");
 }
 
@@ -156,9 +189,14 @@ __attribute__((naked, noinline, used)) void swap_context(context* /*from*/,
 
 }  // namespace detail
 
-// Currently running fiber, or nullptr on the main flow.
+using context = detail::context;
+
+class fiber_control;
+template <std::size_t StackBytes, bool HasYieldValue = false>
 class fiber;
-inline thread_local fiber* running_fiber = nullptr;
+
+// Currently running fiber, or nullptr on the main flow.
+inline thread_local fiber_control* running_fiber = nullptr;
 
 namespace detail {
 
@@ -167,6 +205,49 @@ namespace detail {
 // (see prepare_stack), so it may run a normal prologue. Defined after fiber
 // because it needs the complete type.
 [[noreturn]] void fiber_trampoline();
+
+template <class T>
+decltype(auto) forward_entry_arg(T& arg) {
+  if constexpr (std::is_reference_v<std::unwrap_reference_t<T>>) {
+    return arg.get();
+  } else {
+    return std::move(arg);
+  }
+}
+
+template <class Fiber, class Fn, class... Args>
+  requires std::invocable<Fn&, Fiber&,
+                          decltype(forward_entry_arg(std::declval<Args&>()))...>
+class bound_fiber_entry {
+  using range_type = type_safe_aligned::type_safe_aligned_range<0, Fn, Args...>;
+  using indices = typename meta_states::run<
+      meta_ios::stream_states_co<>, meta_iostream::meta_ostream<>,
+      meta_iostream::index_sequence_istream<1 + sizeof...(Args)>>::type::to_t;
+
+ public:
+  template <class F, class... A>
+  explicit bound_fiber_entry(F&& fn, A&&... args) {
+    type_safe_aligned::initialize(range_type{storage_}, std::forward<F>(fn),
+                                  std::forward<A>(args)...);
+  }
+
+  ~bound_fiber_entry() {
+    type_safe_aligned::destroy_range(range_type{storage_});
+  }
+
+  void invoke(Fiber& self) { invoke(self, indices{}); }
+
+ private:
+  template <class F, class... I>
+  void invoke(Fiber& self, exp_utilities::exp_list<F, I...>) {
+    range_type range{storage_};
+    std::invoke(range.template get<F::value>(), self,
+                forward_entry_arg(range.template get<I::value>())...);
+  }
+
+  alignas(type_safe_aligned::max_alignof_v<Fn, Args...>)
+      std::byte storage_[range_type::bytes];
+};
 
 }  // namespace detail
 
@@ -217,22 +298,10 @@ class stack_arena {
   std::byte* cursor_;
 };
 
-// ---------------------------------------------------------------------------
-// fiber: one real stack plus one save point. resume() enters or continues it,
-// and yield() suspends from any call depth.
-// ---------------------------------------------------------------------------
-class fiber {
+class fiber_control {
  public:
-  using entry_type = void (*)(fiber&);
-
-  fiber(stack_arena& arena, std::size_t stack_bytes, entry_type entry)
-      : entry_(entry) {
-    stack_ = arena.allocate(stack_bytes);
-    prepare_stack();
-  }
-
-  fiber(fiber const&) = delete;
-  fiber& operator=(fiber const&) = delete;
+  fiber_control(fiber_control const&) = delete;
+  fiber_control& operator=(fiber_control const&) = delete;
 
   // Returns true while the fiber keeps running after this resume. An exception
   // thrown inside the fiber is rethrown here, on the caller's stack.
@@ -244,9 +313,11 @@ class fiber {
       }
       return false;
     }
-    fiber* previous = running_fiber;
+    void* empty = nullptr;
+    std::memcpy(yield_slot_, &empty, sizeof(empty));
+    fiber_control* previous = running_fiber;
     running_fiber = this;
-    detail::swap_context(&caller_, &ctx_);
+    detail::swap_context(caller_.frame.data(), stack_frame_);
     running_fiber = previous;
     if (finished_ && failure_ != nullptr) {
       std::exception_ptr failure = std::exchange(failure_, nullptr);
@@ -255,8 +326,7 @@ class fiber {
     return !finished_;
   }
 
-  // Suspend from any call depth and return to the resumer.
-  void suspend() { detail::swap_context(&ctx_, &caller_); }
+  void suspend() { detail::swap_context(stack_frame_, caller_.frame.data()); }
 
   bool finished() const noexcept { return finished_; }
   std::byte* stack_low() const noexcept { return stack_.low; }
@@ -265,97 +335,167 @@ class fiber {
     return pointer >= stack_.low && pointer < stack_.high;
   }
 
-  // Called by the trampoline: runs the user function, marks the fiber finished
-  // and suspends forever. Exceptions are caught here (a naked frame has no unwind
-  // info, so letting them escape is UB); the resumer rethrows on its own stack.
   [[noreturn]] void run() {
     try {
-      entry_(*this);
+      entry_(entry_object_);
     } catch (...) {
       failure_ = std::current_exception();
     }
     finished_ = true;
     suspend();
-    std::abort();  // A finished fiber must never be resumed (resume() refuses too).
+    std::abort();
+  }
+
+ protected:
+  template <std::size_t StackBytes, bool HasYieldValue>
+  fiber_control(stack_arena& arena,
+                std::integral_constant<std::size_t, StackBytes>,
+                std::bool_constant<HasYieldValue>,
+                void* entry_object,
+                void (*entry)(void*))
+      : entry_object_(entry_object), entry_(entry) {
+    static_assert(
+        !HasYieldValue ||
+            (StackBytes % 16 == 0 &&
+             StackBytes <= std::numeric_limits<std::size_t>::max() -
+                               sizeof(void*)),
+        "value-yield fibers require a 16-byte-sized range and room for a pointer");
+    constexpr std::size_t storage_bytes =
+        StackBytes + (HasYieldValue ? sizeof(void*) : 0);
+    using layout_type =
+        meta_abi::meta_abi_range<storage_bytes, detail::native_abi>;
+    static_assert(!HasYieldValue ||
+                  storage_bytes - layout_type::layout_bytes == sizeof(void*));
+    stack_ = arena.allocate(storage_bytes);
+    layout_type layout{std::span<std::byte>{stack_.low, storage_bytes}};
+    stack_frame_ = layout.frame();
+    if constexpr (HasYieldValue) {
+      yield_slot_ = layout.layout_end();
+      std::memset(yield_slot_, 0, sizeof(void*));
+    } else {
+      yield_slot_ =
+          reinterpret_cast<std::byte*>(&unused_yield_slot_storage_);
+    }
+    prepare_stack(layout);
+  }
+
+  void publish_yielded_address(void* value) noexcept {
+    std::memcpy(yield_slot_, &value, sizeof(value));
+  }
+
+  void* yielded_address() const noexcept {
+    void* value = nullptr;
+    std::memcpy(&value, yield_slot_, sizeof(value));
+    return value;
   }
 
  private:
-  // The initial stack image must match swap_context's restore path byte for
-  // byte (Win64):
-  //   [xmm 160][r15..rbp 64][trampoline address][entry return slot][shadow 32]
-  //                         ^ top                 ^ rsp at entry
-  // Restoring pops the xmm registers, then the eight GPRs, then ret consumes
-  // [top], so control lands on the trampoline with rsp = top + 8 and
-  // rsp % 16 == 8 - exactly as if it had been called.
-  //
-  // Three slots that are easy to confuse:
-  //   - [top]     : the ret target (the trampoline address). ret consumes it,
-  //                 so it is nobody's return-address slot.
-  //   - [top+8]   : [rsp] at trampoline entry, where a callee's return address
-  //                 would sit. The trampoline is [[noreturn]] and never rets,
-  //                 but the slot must exist: it is what makes rsp % 16 == 8.
-  //   - [top+16..]: the 32-byte Win64 shadow space owned by the trampoline (it
-  //                 may spill RCX/RDX/R8/R9 there). ret never reads it, so the
-  //                 contents are ABI-undefined; zeroing keeps first frames
-  //                 reproducible for debugging.
-  void prepare_stack() {
-    constexpr std::size_t saved_gprs =
-#if defined(_WIN64)
-        8 * sizeof(void*);
-#else
-        6 * sizeof(void*);
-#endif
-    constexpr std::size_t saved_xmm =
-#if defined(_WIN64)
-        160;
-#else
-        0;
-#endif
-    constexpr std::size_t saved = saved_gprs + saved_xmm;
-    constexpr std::size_t entry_bytes = sizeof(void*) +
-  #if defined(_WIN64)
-      32;
-  #else
-      0;
-  #endif
+  template <std::size_t StackBytes>
+  void prepare_stack(
+      meta_abi::meta_abi_range<StackBytes, detail::native_abi> const& layout) {
+    std::memset(layout.frame(), 0,
+                meta_abi::meta_abi_range<StackBytes,
+                                         detail::native_abi>::frame_bytes);
+    auto* trampoline = reinterpret_cast<void*>(&detail::fiber_trampoline);
+    std::memcpy(layout.ret_address(), &trampoline, sizeof(trampoline));
+    auto* initial_sp = layout.initial_sp();
+    std::memcpy(layout.sp(), &initial_sp, sizeof(initial_sp));
 
-    // ret consumes the jump slot; entry still needs a return-address slot and,
-    auto* top = reinterpret_cast<std::byte*>(
-      (reinterpret_cast<std::uintptr_t>(stack_.high) - sizeof(void*) -
-       entry_bytes) &
-        ~std::uintptr_t{15});
-    auto* frame = top - saved;
-    std::memset(frame, 0, saved + sizeof(void*) + entry_bytes);
-    *reinterpret_cast<void**>(top) =
-        reinterpret_cast<void*>(&detail::fiber_trampoline);
-    ctx_.sp = frame;
-
-    // A new fiber inherits the creator's current FP control state, never 0:
-    // MXCSR = 0 enables every exception and clears DAZ/FTZ; x87 CW = 0 means
-    // single precision with unmasked exceptions. Seeding with the real current
-    // values keeps the first resume from running with a broken state.
     std::uint32_t mxcsr = 0;
     std::uint16_t fpucw = 0;
     __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
     __asm__ __volatile__("fnstcw %0" : "=m"(fpucw));
-    ctx_.mxcsr = mxcsr;
-    ctx_.x87_cw = fpucw;
+    std::memcpy(layout.fp_control(), &mxcsr, sizeof(mxcsr));
+    std::memcpy(layout.fp_control() + sizeof(mxcsr), &fpucw, sizeof(fpucw));
   }
 
-  context ctx_{};
-  context caller_{};
-  entry_type entry_;
+  detail::context caller_{};
+  void* unused_yield_slot_storage_ = nullptr;
+  void* entry_object_;
+  void (*entry_)(void*);
   stack_arena::bounds stack_{};
+  std::byte* stack_frame_ = nullptr;
+  std::byte* yield_slot_ = nullptr;
   bool finished_ = false;
   std::exception_ptr failure_{};
+};
+
+// ---------------------------------------------------------------------------
+// fiber: one real stack plus one save point. Yield-value storage is opt-in and
+// part of the type so a fiber without that slot cannot publish a value.
+// ---------------------------------------------------------------------------
+template <std::size_t StackBytes, bool HasYieldValue>
+class fiber : public fiber_control {
+ public:
+  using entry_type = void (*)(fiber&);
+
+  fiber(stack_arena& arena, entry_type entry)
+      : fiber_control(arena,
+                      std::integral_constant<std::size_t, StackBytes>{},
+                      std::bool_constant<HasYieldValue>{}, this, &invoke_entry),
+        entry_(entry) {}
+
+  template <class Fn, class... Args>
+    requires((sizeof...(Args) != 0 || !std::convertible_to<Fn, entry_type>) &&
+             (!std::is_lvalue_reference_v<Args> && ...) &&
+             std::constructible_from<std::decay_t<Fn>, Fn> &&
+             (std::constructible_from<std::decay_t<Args>, Args> && ...) &&
+             std::invocable<std::decay_t<Fn>&, fiber&,
+                            decltype(detail::forward_entry_arg(
+                                std::declval<std::decay_t<Args>&>()))...>)
+  fiber(stack_arena& arena, Fn&& fn, Args&&... args)
+      : fiber(arena, std::make_unique<detail::bound_fiber_entry<
+                         fiber, std::decay_t<Fn>, std::decay_t<Args>...>>(
+                         std::forward<Fn>(fn), std::forward<Args>(args)...)) {}
+
+  void yield() { suspend(); }
+
+  template <class T>
+    requires(HasYieldValue && std::is_object_v<T> &&
+             !std::is_array_v<T> && std::is_same_v<T, std::remove_cv_t<T>>)
+  void yield(std::type_identity_t<T> value) {
+    publish_yielded_address(std::addressof(value));
+    suspend();
+  }
+
+  template <class T>
+    requires(HasYieldValue && std::is_object_v<T> &&
+             !std::is_array_v<T> && std::is_same_v<T, std::remove_cv_t<T>>)
+  T const* yielded_value() const noexcept {
+    return static_cast<T const*>(yielded_address());
+  }
+
+ private:
+  template <class Bound>
+  fiber(stack_arena& arena, std::unique_ptr<Bound> bound)
+      : fiber_control(arena,
+                      std::integral_constant<std::size_t, StackBytes>{},
+                      std::bool_constant<HasYieldValue>{}, this,
+                      &invoke_bound<Bound>),
+        bound_(bound.release(),
+               [](void* object) { delete static_cast<Bound*>(object); }) {}
+
+  static void invoke_entry(void* object) {
+    auto& self = *static_cast<fiber*>(object);
+    self.entry_(self);
+  }
+
+  template <class Bound>
+  static void invoke_bound(void* object) {
+    auto& self = *static_cast<fiber*>(object);
+    static_cast<Bound*>(self.bound_.get())->invoke(self);
+  }
+
+  entry_type entry_ = nullptr;
+  std::unique_ptr<void, void (*)(void*)> bound_{nullptr, nullptr};
 };
 
 namespace detail {
 
 [[noreturn]] inline void fiber_trampoline() {
-  fiber* self = running_fiber;
-  self->run();   // user function -> mark finished -> switch back to the resumer
-  std::abort();  // run() never returns
+  fiber_control* self = running_fiber;
+  self->run();
+  std::abort();
 }
 
 }  // namespace detail
@@ -365,7 +505,7 @@ inline void yield() {
   if (running_fiber != nullptr) running_fiber->suspend();
 }
 
-inline fiber* current_fiber() noexcept { return running_fiber; }
+inline fiber_control* current_fiber() noexcept { return running_fiber; }
 
 // Current rsp. With always_inline this reads the caller's stack pointer,
 // which is how the smoke test proves a fiber really runs on its own stack.
