@@ -50,8 +50,21 @@ std::byte* g_stack_a = nullptr;
 std::byte* g_stack_b = nullptr;
 std::byte* g_stack_a_after = nullptr;
 
-void entry_a(plain_fiber&) {
+void entry_a(plain_fiber& self) {
+  using namespace meta_execution;
   g_stack_a = static_cast<std::byte*>(meta_execution::stack_pointer());
+  const auto depth = current_stack_depth();
+  assert(depth == static_cast<std::size_t>(self.stack_high() - g_stack_a));
+  const auto headroom =
+      static_cast<std::size_t>(g_stack_a - self.stack_low());
+#if defined(_WIN64)
+  constexpr std::size_t red_zone = 0;
+#else
+  constexpr std::size_t red_zone = 128;
+#endif
+  const auto available = headroom - sizeof(std::uint64_t) - red_zone;
+  assert(is_at_safe_depth(available));
+  assert(!is_at_safe_depth(available + 1));
   meta_execution::yield();
   g_stack_a_after = static_cast<std::byte*>(meta_execution::stack_pointer());
 }
@@ -235,6 +248,9 @@ void check_bound_entries() {
 
 int main() {
   using namespace meta_execution;
+
+  assert(!current_stack_depth());
+  assert(!is_at_safe_depth(0));
 
   alignas(64) std::byte memory[512 * 1024 + 64];
   stack_arena arena{memory, sizeof(memory)};

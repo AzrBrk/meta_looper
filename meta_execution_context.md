@@ -30,7 +30,7 @@
      Win64 上是非易失的，漏了就是两台协程互相踩浮点寄存器）；
    - SysV：只有 `rbp`/`rbx`/`r12..r15` 六个，没有非易失 XMM。
 2. **`stack_arena`** —— 从一整块内存里按 64 字节对齐 bump 出协程栈，不回收，
-   整块 `reset()`。低端写一个 canary，越界能当场发现。
+   整块 `reset()`。低端有一个标记，但不检查它，不能用来拦截越界。
 3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
    配置：一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意深度挂起，
    `finished()` 判断是否结束；是否保留值 yield 指针槽由模板参数决定。
@@ -164,7 +164,7 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
 ## stack_arena 与入口槽位
 
 - arena 中每块栈按 64 字节对齐 bump 分配，`fiber<StackBytes>` 要求容量在编译期确定；
-  帧及栈顶由 `meta_abi_range<N, Abi>` 给出。低端写 8 字节 canary。
+  帧及栈顶由 `meta_abi_range<N, Abi>` 给出。低端保留 8 字节标记。
 - 分配只向前 bump、不回收；`reset()` 把整块内存清零并把游标拨回起点。
 - `swap_context` 将 GPR、FP 状态与当前 RSP 直接读写到 `meta_abi_range` 的固定槽位，
   不再使用独立的 push/pop 栈图。新协程的 SP 槽初始化为 `initial_sp()`，第一次恢复时
@@ -176,6 +176,26 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
 - `frame()+0` 的 `resume_pc` 是第一次 `ret` 的目标；`frame()+8` 的 `exit_pc` 是
   trampoline 的入口返回地址占位。Win64 的 `frame()+16..48` 是 32 字节 shadow
   space，属于 trampoline；SysV 没有 shadow space。
+
+## 在协程体内检查栈余量
+
+`meta_execution::current_stack_depth()` 直接采样调用处的 RSP，返回
+`std::optional<std::size_t>`。深度按「分配区高地址 − RSP」计算，包含顶部 ABI 帧及
+可选的 yield 值槽。没有当前 fiber，或 RSP 不在其栈范围内时，返回 `std::nullopt`。
+
+在进入递归或其他预计需要较大栈空间的路径**之前**，可以显式传入所需的字节预算：
+
+```cpp
+if (meta_execution::is_at_safe_depth(required_bytes)) {
+    run_on_stack();
+} else {
+    run_with_heap_workspace();
+}
+```
+
+`is_at_safe_depth()` 从采样余量中扣除低端标记和 ABI red zone（SysV 为 128 字节，
+Win64 为 0）；无法采样时返回 `false`。预算仍须覆盖后续调用的栈帧和调用开销。
+这是当前采样点的检查，不会预知下一次调用的实际用量，也不能保护已经执行的函数 prologue。
 
 ## 和 `static_function_series` 的关系
 

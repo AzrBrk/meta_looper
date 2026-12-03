@@ -40,6 +40,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -55,6 +56,7 @@ using native_abi = meta_abi::sysv_x64;
 #endif
 
 using context_layout = meta_abi::meta_abi_range<320, native_abi>;
+inline constexpr std::size_t stack_marker_bytes = sizeof(std::uint64_t);
 
 static_assert(context_layout::ret_address_offset -
                   context_layout::frame_offset ==
@@ -267,18 +269,15 @@ class stack_arena {
         size_(bytes),
         cursor_(static_cast<std::byte*>(memory)) {}
 
-  // Stacks are 64-byte aligned: the ABI asks for 16, the rest is headroom for
-  // SIMD and a future guard page. A canary sits at the low end so overruns
-  // surface immediately.
+  // Stacks are 64-byte aligned. The low-end marker is not a guard page.
   bounds allocate(std::size_t bytes) noexcept {
     constexpr std::size_t alignment = 64;
-    constexpr std::size_t guard = sizeof(std::uint64_t);
     auto* low = reinterpret_cast<std::byte*>(
         (reinterpret_cast<std::uintptr_t>(cursor_) + alignment - 1) &
         ~std::uintptr_t{alignment - 1});
     auto* high = low + bytes;
     if (high > base_ + size_) std::abort();
-    std::memset(low, 0, guard);
+    std::memset(low, 0, detail::stack_marker_bytes);
     cursor_ = high;
     return {low, high};
   }
@@ -329,8 +328,12 @@ class fiber_control {
   void suspend() { detail::swap_context(stack_frame_, caller_.frame.data()); }
 
   bool finished() const noexcept { return finished_; }
-  std::byte* stack_low() const noexcept { return stack_.low; }
-  std::byte* stack_high() const noexcept { return stack_.high; }
+  __attribute__((always_inline)) std::byte* stack_low() const noexcept {
+    return stack_.low;
+  }
+  __attribute__((always_inline)) std::byte* stack_high() const noexcept {
+    return stack_.high;
+  }
   bool owns(std::byte const* pointer) const noexcept {
     return pointer >= stack_.low && pointer < stack_.high;
   }
@@ -517,6 +520,39 @@ __attribute__((always_inline)) inline void* stack_pointer() noexcept {
 #error "stack_pointer: only x86-64 is implemented"
 #endif
   return sp;
+}
+
+namespace detail {
+
+__attribute__((always_inline)) inline std::uintptr_t sample_stack_pointer(
+    const fiber_control* fiber) noexcept {
+  if (fiber == nullptr) return 0;
+  const auto sp = reinterpret_cast<std::uintptr_t>(stack_pointer());
+  const auto low = reinterpret_cast<std::uintptr_t>(fiber->stack_low());
+  const auto high = reinterpret_cast<std::uintptr_t>(fiber->stack_high());
+  return low <= sp && sp < high ? sp : 0;
+}
+
+}  // namespace detail
+
+[[nodiscard]] __attribute__((always_inline)) inline std::optional<std::size_t>
+current_stack_depth() noexcept {
+  const auto* fiber = running_fiber;
+  const auto sp = detail::sample_stack_pointer(fiber);
+  if (sp == 0) return std::nullopt;
+  return reinterpret_cast<std::uintptr_t>(fiber->stack_high()) - sp;
+}
+
+[[nodiscard]] __attribute__((always_inline)) inline bool is_at_safe_depth(
+    std::size_t required_bytes) noexcept {
+  const auto* fiber = running_fiber;
+  const auto sp = detail::sample_stack_pointer(fiber);
+  if (sp == 0) return false;
+  const auto headroom =
+      sp - reinterpret_cast<std::uintptr_t>(fiber->stack_low());
+  constexpr auto reserved =
+      detail::stack_marker_bytes + detail::native_abi::red_zone_bytes;
+  return headroom >= reserved && required_bytes <= headroom - reserved;
 }
 
 }  // namespace meta_execution
