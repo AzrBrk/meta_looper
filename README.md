@@ -27,7 +27,7 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 | `meta_invoke_protocols.hpp` | `meta_invoke` / `invoke_if` 等调用协议 |
 | `meta_utilities.hpp` | `exp_list`、`exp_select` / `exp_select_from`、`take`、`exp_size`、`length_*`、`value_is` 等基础件 |
 | `meta_debug_type_name.hpp` | 调试用可读类型名：`type_name<T>()`（constexpr）、`META_TYPE_NAME` / `META_SHOW_TYPE` 宏、`demangle`（还原 `typeid().name()`） |
-| `meta_execution_context.hpp` | naked 换栈的运行时上下文：`swap_context` / `stack_arena` / `fiber`，在真正的 CPU 栈上任意点挂起；参见 [运行时执行上下文](meta_execution_context.md) |
+| `meta_execution_context.hpp` | 手写换栈的运行时上下文：GCC/Clang 用 naked 内联汇编、MSVC 用 `assemble/meta_execution_context_win64.asm`；`swap_context` / `stack_arena` / `fiber`，在真正的 CPU 栈上任意点挂起；参见 [运行时执行上下文](meta_execution_context.md) |
 
 `meta_stream` 的部分在本仓库里只保留管道（`meta_stream.hpp`）：它不再把
 `(To, From)` 塞进一个 meta object。管道在扁平的节点槽和模板参数之间传递状态，
@@ -1138,11 +1138,16 @@ g++ -std=c++23 -O2 -I. -o type_name examples/type_name_smoke.cpp && ./type_name
 目前受上述对齐布局实例化失败影响。
 `abi_switch_smoke` 仅用于 Windows x64，需和 `assemble/abi_switch_win64.s`、
 `assemble/abi_switch_probe_win64.s` 一起链接。
+`execution_context_smoke` 在 GCC/Clang 上零依赖；MSVC ABI 构建需要把
+`assemble/meta_execution_context_win64.asm` 按 MASM 项一起编译（**cl 与 clang-cl 都
+可用**，cl 要加 `/utf-8`；GNU as 版是同目录的 `.s`，可用
+`-DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM` 在 MinGW 上验证同一条路径），步骤见
+[运行时执行上下文](meta_execution_context.md#msvc--visual-studio)。
 
 ## 文档
 
 - [meta_states_looper.md](meta_states_looper.md) —— 引擎设计说明与用法
-- [meta_execution_context.md](meta_execution_context.md) —— naked 换栈、ABI 栈区间、协程里的 `static_function_series`
+- [meta_execution_context.md](meta_execution_context.md) —— 手写换栈（GCC/Clang 用 naked 内联汇编、MSVC 用独立汇编文件）、ABI 栈区间、协程里的 `static_function_series`
 
 ### 头文件设计说明索引
 
@@ -1159,7 +1164,7 @@ g++ -std=c++23 -O2 -I. -o type_name examples/type_name_smoke.cpp && ./type_name
 | `winapi_series.hpp` | [winapi_ui.md](winapi_ui.md)「Header Design Notes」、本文「WinAPI 窗口流程」 |
 | `winapi_ui.hpp` | [winapi_ui.md](winapi_ui.md)「Header Design Notes」、本文「组件化 UI」 |
 | `meta_objects.hpp` | [meta_objects.md](meta_objects.md)「7. 实现备注」、§2–§3 |
-| `meta_execution_context.hpp` | [meta_execution_context.md](meta_execution_context.md)「浮点控制状态」「stack_arena 与入口槽位」 |
+| `meta_execution_context.hpp` | [meta_execution_context.md](meta_execution_context.md)「Win64 的 TEB 栈界限」「浮点控制状态」「stack_arena 与入口槽位」 |
 | `meta_states.hpp` | [meta_states_looper.md](meta_states_looper.md)「2. 对外入口在哪」「3. flags」「11. 计时器机制」 |
 | `meta_states_looper.hpp` | [meta_states_looper.md](meta_states_looper.md)「22. 内部实现要点」+ 全书 |
 | `meta_iostream.hpp` | 本文「字节布局迭代器」、[meta_states_looper.md](meta_states_looper.md)「15. 常用元对象流」 |

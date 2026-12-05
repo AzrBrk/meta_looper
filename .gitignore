@@ -9,3 +9,7 @@ smoke
 # editor / IDE
 .vscode/
 .vs/
+
+# local scratch
+output/
+vs_template_debug/

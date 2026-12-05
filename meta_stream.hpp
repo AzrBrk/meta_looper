@@ -678,15 +678,14 @@ struct pipe_chunk {
       return rest::feed_fn();
   }
 
-  // "Does any round observe from here to the end of this chunk?" — precomputed
-  // as a bool (lazily via rest::observes), so for_each reads it O(1) instead of
-  // recursing per call. `if constexpr` keeps the search from instantiating the
-  // recursive branch once an observed round is found.
-  static constexpr bool observes = [] {
+  // Does any round observe from here to the end of this chunk? Keep the search
+  // behind a function so type-only pipe evaluation does not instantiate it.
+  // `if constexpr` bounds the search to this chunk and stops at the first hit.
+  static consteval bool observes_fn() {
     if constexpr (round::observe_) return true;
     else if constexpr (ended || spent) return false;
-    else return rest::observes;
-  }();
+    else return rest::observes_fn();
+  }
 
   // Does any of the next N rounds observe? (N arguments remain to consume)
   template <std::size_t N, bool Across = false>
@@ -719,7 +718,7 @@ struct pipe_chunk {
         (void)std::invoke(f, view{}, std::forward<A>(a)...);
         return rest::for_each(std::forward<F>(f), std::forward<A>(a)...);
       } else {
-        if constexpr (!rest::observes) {
+        if constexpr (!rest::observes_fn()) {
           return std::invoke(f, view{}, std::forward<A>(a)...);
         } else {
           (void)std::invoke(f, view{}, std::forward<A>(a)...);
@@ -811,7 +810,7 @@ struct pipe_driver_impl<State, true> {
   static constexpr void for_each(F&&, A&&...) noexcept {}
   template <class F, class First, class... A>
   static constexpr void for_each_forward(F&&, First&&, A&&...) noexcept {}
-  static constexpr bool observes = false;
+  static consteval bool observes_fn() { return false; }
   template <std::size_t N>
   static consteval bool observes_within_fn() { return false; }
 };
@@ -833,8 +832,12 @@ struct pipe_driver_impl<State, false> {
       return chunk::feed_fn();
   }())::type;
 
-  // Cross-chunk: does any round observe from here to the end?
-  static constexpr bool observes = chunk::observes || next::observes;
+  // Cross-chunk observation lookahead is only needed by the callback path.
+  static consteval bool observes_fn() {
+    if constexpr (chunk::observes_fn()) return true;
+    else if constexpr (has_more_fn()) return next::observes_fn();
+    else return false;
+  }
   template <std::size_t N>
   static consteval bool observes_within_fn() {
     return chunk::template observes_within_fn<N, true>();
@@ -847,7 +850,7 @@ struct pipe_driver_impl<State, false> {
       if constexpr (std::is_same_v<std::remove_cvref_t<r>,
                                    meta_core64::control::stop_t>) {
         return chunk::for_each(std::forward<F>(f), std::forward<A>(a)...);
-      } else if constexpr (next::observes) {
+      } else if constexpr (next::observes_fn()) {
         (void)chunk::for_each(std::forward<F>(f), std::forward<A>(a)...);
         return next::for_each(std::forward<F>(f), std::forward<A>(a)...);
       } else {

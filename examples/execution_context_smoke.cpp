@@ -13,6 +13,7 @@
 
 #include <emmintrin.h>
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -29,10 +30,27 @@
 
 #include "meta_static_function_series.hpp"
 
+// assert 在 NDEBUG 下整条表达式都不求值，所以“恢复协程 / 挂起协程”这类有副作用的
+// 动作必须先落进变量再断言，否则 Release 构建下这些 fiber 根本不会被恢复。
+// [[maybe_unused]] 压掉 NDEBUG 构建里“变量只被 assert 用”的未用告警。
+#define META_EXECUTION_CHECK(expr)             \
+  do {                                         \
+    [[maybe_unused]] const bool ok_ = (expr);  \
+    assert(ok_);                               \
+  } while (false)
+
 namespace {
 
 using plain_fiber = meta_execution::fiber<64 * 1024>;
 using value_fiber = meta_execution::fiber<64 * 1024, true>;
+
+// 示例需要的栈内存很大（主检查用 512 KiB），放在函数栈帧里会触发 MSVC 的 C6262
+// （函数栈开销超阈值）。这里统一放堆上：over-aligned 类型走 aligned operator new，
+// 保证 64 字节对齐，std::make_unique 负责释放，生命周期随作用域。
+template <std::size_t Bytes>
+struct aligned_buffer {
+  alignas(64) std::array<std::byte, Bytes> bytes{};
+};
 
 template <class Fiber>
 concept accepts_typed_yield =
@@ -53,8 +71,16 @@ std::byte* g_stack_a_after = nullptr;
 void entry_a(plain_fiber& self) {
   using namespace meta_execution;
   g_stack_a = static_cast<std::byte*>(meta_execution::stack_pointer());
+  const auto sampled_depth =
+      static_cast<std::size_t>(self.stack_high() - g_stack_a);
   const auto depth = current_stack_depth();
-  assert(depth == static_cast<std::size_t>(self.stack_high() - g_stack_a));
+  assert(depth.has_value());
+  // MSVC 的 /Od 不内联 __forceinline：current_stack_depth() 内部又取一次 rsp，
+  // 会比上面那次采样低一个栈帧，drift 就是这段帧差；内联构建（含 Release）下为 0。
+  const auto measured_depth = depth.value_or(sampled_depth);
+  const auto drift =
+      measured_depth > sampled_depth ? measured_depth - sampled_depth
+                                     : std::size_t{0};
   const auto headroom =
       static_cast<std::size_t>(g_stack_a - self.stack_low());
 #if defined(_WIN64)
@@ -63,8 +89,17 @@ void entry_a(plain_fiber& self) {
   constexpr std::size_t red_zone = 128;
 #endif
   const auto available = headroom - sizeof(std::uint64_t) - red_zone;
-  assert(is_at_safe_depth(available));
-  assert(!is_at_safe_depth(available + 1));
+  // current_stack_depth() / is_at_safe_depth() 每次都自己取 rsp：内联构建（含 Release）
+  // 下与上面的采样同一个栈帧，drift == 0，边界可以精确到 1 字节；MSVC /Od 不内联
+  // __forceinline，两次采样会差一两个栈帧，只能验证“离边界很远时安全 / 越过边界不安全”。
+  assert(drift <= available / 4);
+  if (drift == 0) {
+    META_EXECUTION_CHECK(is_at_safe_depth(available));
+    META_EXECUTION_CHECK(!is_at_safe_depth(available + 1));
+  } else {
+    META_EXECUTION_CHECK(is_at_safe_depth(available / 2));
+    META_EXECUTION_CHECK(!is_at_safe_depth(available + 4096));
+  }
   meta_execution::yield();
   g_stack_a_after = static_cast<std::byte*>(meta_execution::stack_pointer());
 }
@@ -90,7 +125,7 @@ void stage3() {
   g_simd_after = _mm_cvtsd_f64(keep);
 }
 
-void stage2(int a) {
+void stage2([[maybe_unused]] int a) {
   assert(a == 5);
   stage3();
   assert(a == 5);  // stage3 挂起过，stage2 的栈帧完好
@@ -146,21 +181,15 @@ void entry_throws(plain_fiber&) {
 constexpr std::uint32_t kMxcsrRcMask = 0x6000;  // bits 13:14 = 取整模式
 constexpr std::uint16_t kX87PcMask = 0x0300;    // bits 8:9   = 精度控制
 
-std::uint32_t read_mxcsr() {
-  std::uint32_t value = 0;
-  __asm__ __volatile__("stmxcsr %0" : "=m"(value));
-  return value;
-}
+// FP 控制字读写统一走 header 的可移植入口：GNU 构建是内联汇编，MSVC 构建在
+// assemble/meta_execution_context_win64.{s,asm} 里实现。
+std::uint32_t read_mxcsr() { return meta_execution::detail::read_mxcsr(); }
 void write_mxcsr(std::uint32_t value) {
-  __asm__ __volatile__("ldmxcsr %0" : : "m"(value));
+  meta_execution::detail::write_mxcsr(value);
 }
-std::uint16_t read_x87_cw() {
-  std::uint16_t value = 0;
-  __asm__ __volatile__("fnstcw %0" : "=m"(value));
-  return value;
-}
+std::uint16_t read_x87_cw() { return meta_execution::detail::read_fpucw(); }
 void write_x87_cw(std::uint16_t value) {
-  __asm__ __volatile__("fldcw %0" : : "m"(value));
+  meta_execution::detail::write_fpucw(value);
 }
 
 std::uint32_t g_main_mxcsr_rc = 0;
@@ -202,8 +231,8 @@ void entry_value(value_fiber& self) {
   g_after_value_yield = 1;
 }
 
-void entry_args(plain_fiber& self, std::vector<int> values,
-                int const* original_data, int& calls) {
+void entry_args(plain_fiber& self, [[maybe_unused]] std::vector<int> values,
+                [[maybe_unused]] int const* original_data, int& calls) {
   ++calls;
   assert(self.owns(static_cast<std::byte*>(meta_execution::stack_pointer())));
   assert(values.data() == original_data && values.size() == 512);
@@ -217,19 +246,19 @@ static_assert(!std::is_constructible_v<
               std::vector<int>&, int const*, std::reference_wrapper<int>>);
 
 void check_bound_entries() {
-  alignas(64) std::byte memory[2 * 64 * 1024];
-  meta_execution::stack_arena arena{memory, sizeof(memory)};
+  auto memory = std::make_unique<aligned_buffer<2 * 64 * 1024>>();
+  meta_execution::stack_arena arena{memory->bytes.data(), sizeof(*memory)};
   std::vector<int> values(512, 42);
   int const* original_data = values.data();
   int calls = 0;
   plain_fiber worker{arena, entry_args, std::move(values),
                      std::move(original_data), std::ref(calls)};
   assert(calls == 0);
-  assert(worker.resume());
+  META_EXECUTION_CHECK(worker.resume());
   assert(calls == 1);
   ++calls;
-  assert(!worker.resume());
-  assert(!worker.resume() && calls == 3);
+  META_EXECUTION_CHECK(!worker.resume());
+  META_EXECUTION_CHECK(!worker.resume() && calls == 3);
 
   bool destroyed = false;
   {
@@ -244,16 +273,44 @@ void check_bound_entries() {
   assert(destroyed);
 }
 
+void check_yield_to() {
+  using namespace meta_execution;
+
+  auto memory = std::make_unique<aligned_buffer<2 * 64 * 1024>>();
+  stack_arena arena{memory->bytes.data(), memory->bytes.size()};
+  int b_step = 0;
+
+  plain_fiber b{arena, [&](plain_fiber& self){
+    b_step = 1;
+    self.yield();
+    b_step = 2;
+  }};
+
+  plain_fiber a{arena, [&](plain_fiber& self){
+    if (!self.yield_to(b) || b_step != 1 || current_fiber() != &self) {
+      throw std::runtime_error("B's yield did not return to A");
+    }
+    if (self.yield_to(b) || b_step != 2 || current_fiber() != &self) {
+      throw std::runtime_error("B's completion did not return to A");
+    }
+  }};
+
+  if(a.resume() || !a.finished() || !b.finished() || current_fiber() != nullptr) {
+    throw std::runtime_error("nested yieid_to did not return to main()");
+  }
+}
+
 }  // namespace
 
 int main() {
   using namespace meta_execution;
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
 
   assert(!current_stack_depth());
   assert(!is_at_safe_depth(0));
 
-  alignas(64) std::byte memory[512 * 1024 + 64];
-  stack_arena arena{memory, sizeof(memory)};
+  auto memory = std::make_unique<aligned_buffer<512 * 1024 + 64>>();
+  stack_arena arena{memory->bytes.data(), sizeof(*memory)};
 
   // ---- 1) 两块协程栈互不重叠，且都在 arena 里
   plain_fiber a{arena, entry_a};
@@ -281,8 +338,8 @@ int main() {
               sizeof(void*) + stack_layout::shadow_bytes);
 
   std::printf("arena: %zu bytes\n", arena.size());
-  assert(a.resume());
-  assert(b.resume());
+  META_EXECUTION_CHECK(a.resume());
+  META_EXECUTION_CHECK(b.resume());
   assert(g_stack_a != nullptr && g_stack_b != nullptr);
   assert(a.owns(g_stack_a));
   assert(b.owns(g_stack_b));
@@ -297,11 +354,11 @@ int main() {
 
   // ---- 2/3) 深层嵌套 + 跨挂起点的局部变量与 XMM
   plain_fiber nested{arena, entry_nested};
-  assert(nested.resume());
+  META_EXECUTION_CHECK(nested.resume());
   assert(g_depth3_local_before == 7);
   assert(g_simd_before == 3.5);
-  assert(g_depth3_local_after == 0);  // 还没恢复
-  assert(nested.resume() == false);   // 第二次恢复后跑完
+  assert(g_depth3_local_after == 0);      // 还没恢复
+  META_EXECUTION_CHECK(nested.resume() == false);  // 第二次恢复后跑完
   assert(g_depth3_local_after == 7);
   assert(g_simd_after == 3.5);
   std::printf("nested: local %d -> %d, simd %.1f -> %.1f\n",
@@ -309,7 +366,7 @@ int main() {
               g_simd_after);
 
   // 恢复之后 a 的栈指针仍然落在自己那块栈里，而不是跑到 nested 的栈上
-  assert(a.resume() == false);
+  META_EXECUTION_CHECK(a.resume() == false);
   assert(a.owns(g_stack_a_after));
   std::printf("fiber a after resume sp=%p (still in its own stack)\n",
               static_cast<void*>(g_stack_a_after));
@@ -320,9 +377,9 @@ int main() {
   g_series = &series;
 
   plain_fiber worker{arena, entry_series};
-  assert(worker.resume());            // 停在第 2 段中间
-  assert(g_series_stage2_done == 0);  // 还没跑完
-  assert(worker.resume() == false);   // 继续到结束
+  META_EXECUTION_CHECK(worker.resume());  // 停在第 2 段中间
+  assert(g_series_stage2_done == 0);      // 还没跑完
+  META_EXECUTION_CHECK(worker.resume() == false);  // 继续到结束
   assert(g_series_stage2_done == 1);
 
   auto [incremented, scaled, text] = series.returns();
@@ -348,17 +405,17 @@ int main() {
     caught = std::string(error.what()) == "fiber boom";
   }
   assert(caught);
-  assert(bad.resume() == false);  // 异常只会抛出一次
+  META_EXECUTION_CHECK(bad.resume() == false);  // 异常只会抛出一次
   std::puts("fiber exception rethrown on the caller stack");
 
   // ---- 7) MXCSR 控制位 / x87 控制字跨协程隔离
   g_main_mxcsr_rc = read_mxcsr() & kMxcsrRcMask;
   g_main_x87_pc = read_x87_cw() & kX87PcMask;
   plain_fiber fp{arena, entry_fp};
-  assert(fp.resume());  // 协程改成不同模式后挂起
+  META_EXECUTION_CHECK(fp.resume());  // 协程改成不同模式后挂起
   assert((read_mxcsr() & kMxcsrRcMask) == g_main_mxcsr_rc);
   assert((read_x87_cw() & kX87PcMask) == g_main_x87_pc);
-  assert(fp.resume() == false);
+  META_EXECUTION_CHECK(fp.resume() == false);
   assert(g_fiber_mxcsr_rc == g_fiber_mxcsr_set);
   assert(g_fiber_x87_pc == g_fiber_x87_set);
   std::printf("fp: main rc=%#x pc=%#x | fiber rc=%#x->%#x pc=%#x->%#x\n",
@@ -368,13 +425,14 @@ int main() {
   value_fiber value_worker{arena, entry_value};
   assert(value_worker.stack_high() - value_worker.stack_low() ==
          64 * 1024 + sizeof(void*));
-  assert(value_worker.resume());
+  META_EXECUTION_CHECK(value_worker.resume());
   auto const* yielded = value_worker.yielded_value<yielded_payload>();
-  assert(yielded != nullptr && yielded->value == 42);
+  META_EXECUTION_CHECK(yielded != nullptr && yielded->value == 42);
   assert(!g_value_destroyed);
-  assert(value_worker.owns(reinterpret_cast<std::byte const*>(yielded)));
+  META_EXECUTION_CHECK(
+      value_worker.owns(reinterpret_cast<std::byte const*>(yielded)));
   assert(g_after_value_yield == 0);
-  assert(value_worker.resume() == false);
+  META_EXECUTION_CHECK(value_worker.resume() == false);
   assert(value_worker.yielded_value<yielded_payload>() == nullptr);
   assert(g_value_destroyed);
   assert(g_after_value_yield == 1);
@@ -383,5 +441,6 @@ int main() {
   std::printf("arena used total: %zu of %zu\n", arena.used(), arena.size());
 
   check_bound_entries();
+  check_yield_to();
   std::puts("execution_context_smoke: ok");
 }
