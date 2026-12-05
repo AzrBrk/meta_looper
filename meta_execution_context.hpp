@@ -11,10 +11,12 @@
 // the ABI. Only x86-64 Win64 and SysV are implemented; every other target
 // #errors out instead of degrading silently.
 //
-// Fiber frames come from stack_arena (bump, never freed, whole-arena reset).
+// Fiber frames come from stack_arena (released together on reset).
 // A bound entry uses one separate allocation for its callable and arguments.
 //
 // Usage:
+//   // On Linux, stack_arena arena{256 * 1024} supplies guarded stacks.
+//   // On other platforms, supply the backing buffer:
 //   std::byte memory[256 * 1024];
 //   meta_execution::stack_arena arena{memory, sizeof(memory)};
 //   using task_fiber = meta_execution::fiber<64 * 1024, true>;
@@ -44,6 +46,15 @@
 #include <span>
 #include <type_traits>
 #include <utility>
+
+#if defined(__linux__)
+#include <cerrno>
+#include <forward_list>
+#include <stdexcept>
+#include <system_error>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace meta_execution {
 
@@ -254,8 +265,8 @@ class bound_fiber_entry {
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
-// stack_arena: bump-allocates fiber stacks downward from one block; nothing is
-// freed, and reset() rewinds the whole arena.
+// stack_arena: accounts for stack allocations until reset(). On Linux each
+// stack has its own mapping; elsewhere, stacks come from the caller's buffer.
 // ---------------------------------------------------------------------------
 class stack_arena {
  public:
@@ -264,6 +275,75 @@ class stack_arena {
     std::byte* high;
   };
 
+#if defined(__linux__)
+  explicit stack_arena(std::size_t bytes)
+      : size_(bytes), page_size_(page_size()) {}
+
+  // Keep existing call sites working without protecting any caller-owned pages.
+  stack_arena(void*, std::size_t bytes) : stack_arena(bytes) {}
+
+  stack_arena(stack_arena const&) = delete;
+  stack_arena& operator=(stack_arena const&) = delete;
+
+  bounds allocate(std::size_t bytes) {
+    const auto padding = (alignment - used_ % alignment) % alignment;
+    if (padding > size_ - used_ || bytes > size_ - used_ - padding)
+      std::abort();
+    if (bytes < detail::stack_marker_bytes)
+      throw std::invalid_argument("fiber stack cannot fit its low-end marker");
+
+    const auto pages = (bytes - 1) / page_size_ + 1;
+    if (pages >= std::numeric_limits<std::size_t>::max() / page_size_)
+      throw std::length_error("fiber stack mapping is too large");
+    const auto mapping_bytes = (pages + 1) * page_size_;
+    void* base = ::mmap(nullptr, mapping_bytes, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+      throw std::system_error(errno, std::generic_category(), "mmap fiber stack");
+
+    stack_mapping mapping{static_cast<std::byte*>(base), unmap{mapping_bytes}};
+    auto* low = mapping.get() + page_size_;
+    if (::mprotect(low, mapping_bytes - page_size_, PROT_READ | PROT_WRITE) != 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "mprotect fiber stack");
+
+    // Keep the low bound adjacent to the guard; any rounding is above high.
+    mappings_.push_front(std::move(mapping));
+    used_ += padding + bytes;
+    return {low, low + bytes};
+  }
+
+  std::size_t used() const noexcept { return used_; }
+  std::size_t size() const noexcept { return size_; }
+  void reset() noexcept {
+    mappings_.clear();
+    used_ = 0;
+  }
+
+ private:
+  static constexpr std::size_t alignment = 64;
+
+  struct unmap {
+    std::size_t bytes;
+
+    void operator()(std::byte* base) const noexcept {
+      if (::munmap(base, bytes) != 0) std::abort();
+    }
+  };
+  using stack_mapping = std::unique_ptr<std::byte, unmap>;
+
+  static std::size_t page_size() {
+    const auto bytes = ::sysconf(_SC_PAGESIZE);
+    if (bytes <= 0 || bytes % alignment != 0)
+      throw std::runtime_error("invalid Linux page size for a fiber stack");
+    return static_cast<std::size_t>(bytes);
+  }
+
+  std::size_t size_;
+  std::size_t page_size_;
+  std::size_t used_ = 0;
+  std::forward_list<stack_mapping> mappings_;
+#else
   stack_arena(void* memory, std::size_t bytes) noexcept
       : base_(static_cast<std::byte*>(memory)),
         size_(bytes),
@@ -295,6 +375,7 @@ class stack_arena {
   std::byte* base_;
   std::size_t size_;
   std::byte* cursor_;
+#endif
 };
 
 class fiber_control {
@@ -335,7 +416,13 @@ class fiber_control {
     return stack_.high;
   }
   bool owns(std::byte const* pointer) const noexcept {
+#if defined(__linux__)
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return address >= reinterpret_cast<std::uintptr_t>(stack_.low) &&
+           address < reinterpret_cast<std::uintptr_t>(stack_.high);
+#else
     return pointer >= stack_.low && pointer < stack_.high;
+#endif
   }
 
   [[noreturn]] void run() {

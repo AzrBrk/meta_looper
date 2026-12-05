@@ -5,9 +5,12 @@
 
 using namespace meta_execution;
 
+#if defined(__linux__)
+stack_arena memory_arena{512 * 1024};
+#else
 std::unique_ptr<std::array<std::byte, 512 * 1024>> memory_ptr = std::make_unique<std::array<std::byte, 512 * 1024>>();
-
 stack_arena memory_arena(memory_ptr->data(), memory_ptr->size());
+#endif
 
 void int_series(fiber<64 * 1024, true>& f)
 {

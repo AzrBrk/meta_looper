@@ -29,8 +29,8 @@
    - Win64：保存 `rbp`/`rbx`/`rsi`/`rdi`/`r12..r15` 和 `xmm6..xmm15`（XMM 在
      Win64 上是非易失的，漏了就是两台协程互相踩浮点寄存器）；
    - SysV：只有 `rbp`/`rbx`/`r12..r15` 六个，没有非易失 XMM。
-2. **`stack_arena`** —— 从一整块内存里按 64 字节对齐 bump 出协程栈，不回收，
-   整块 `reset()`。低端有一个标记，但不检查它，不能用来拦截越界。
+2. **`stack_arena`** —— Linux 为每块栈创建独立映射，并在低地址端设置保护页；
+   其他平台仍从调用方提供的缓冲区按 64 字节对齐分配。栈空间由 arena 统一管理。
 3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
    配置：一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意深度挂起，
    `finished()` 判断是否结束；是否保留值 yield 指针槽由模板参数决定。
@@ -70,7 +70,11 @@ range.ret_address();  // 初始恢复时 `ret` 消耗的 resume_pc 槽
 range.sp();           // 换栈时保存 / 恢复的 rsp 槽
 range.frame();        // 被调函数入口帧的起点（16 字节对齐）
 
+#if defined(__linux__)
+meta_execution::stack_arena arena{sizeof(storage)};
+#else
 meta_execution::stack_arena arena{storage, sizeof(storage)};
+#endif
 meta_execution::fiber<64 * 1024> worker{arena, run_pipeline};
 ```
 
@@ -142,8 +146,7 @@ worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
   交给 arena 不再使用。
 - **调试与栈回溯看不到跨协程的调用链。** 每个协程是独立栈，`backtrace` 只看
   得到当前这一条。
-- **只在 x86-64 上实现。** Win64 路径在本机实测；SysV 路径只做了汇编级校验
-  （本机没有 Linux 工具链，未运行）。
+- **只在 x86-64 上实现。** 汇编换栈路径分为 Win64 和 SysV。
 
 ## 浮点控制状态
 
@@ -163,9 +166,14 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
 
 ## stack_arena 与入口槽位
 
-- arena 中每块栈按 64 字节对齐 bump 分配，`fiber<StackBytes>` 要求容量在编译期确定；
-  帧及栈顶由 `meta_abi_range<N, Abi>` 给出。低端保留 8 字节标记。
-- 分配只向前 bump、不回收；`reset()` 把整块内存清零并把游标拨回起点。
+- `fiber<StackBytes>` 要求容量在编译期确定；帧及栈顶由 `meta_abi_range<N, Abi>`
+  给出。每块栈至少按 64 字节对齐，低端保留 8 字节标记。
+- Linux 使用 `stack_arena{budget_bytes}`。旧的 `stack_arena{buffer, bytes}` 仍可调用，
+  但只使用容量参数，不读写传入的缓冲区。`used()` 统计布局字节和 64 字节对齐开销，
+  不计入保护页或系统页对齐的额外映射空间。
+- 分配不单独回收。Linux 上 `reset()` 和 arena 析构会解除全部映射；其他平台的
+  `reset()` 将调用方缓冲区清零并重置游标。调用 `reset()` 前必须销毁使用该 arena
+  的 fiber；arena 的寿命也必须超过其 fiber。
 - `swap_context` 将 GPR、FP 状态与当前 RSP 直接读写到 `meta_abi_range` 的固定槽位，
   不再使用独立的 push/pop 栈图。新协程的 SP 槽初始化为 `initial_sp()`，第一次恢复时
   `ret` 消耗 `resume_pc` 并进入 trampoline。
@@ -176,6 +184,17 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
 - `frame()+0` 的 `resume_pc` 是第一次 `ret` 的目标；`frame()+8` 的 `exit_pc` 是
   trampoline 的入口返回地址占位。Win64 的 `frame()+16..48` 是 32 字节 shadow
   space，属于 trampoline；SysV 没有 shadow space。
+
+### Linux 栈溢出
+
+每块可写栈的低地址端紧邻一个 `PROT_NONE` 页，页对齐填充位于栈顶一侧，不算在
+`stack_low()` 到 `stack_high()` 的容量内。向下增长的栈碰到保护页时，Linux 触发
+`SIGSEGV`（默认终止进程），不是可由 `resume()` 捕获的 C++ 异常。本库不安装信号
+处理器，也不尝试恢复或展开溢出的 fiber。
+
+用 GCC 16.2 和 `-fstack-clash-protection` 编译可能在 fiber 上运行的代码，
+让大的栈帧逐页探测；未经探测的大步长栈调整（包括手写汇编）可能跳过保护页。
+`is_at_safe_depth()` 仍可用于调用前的显式余量检查。
 
 ## 在协程体内检查栈余量
 
@@ -216,7 +235,11 @@ auto* job = &series;
 using pipeline_fiber = meta_execution::fiber<64 * 1024>;
 void run_pipeline(pipeline_fiber&) { job->execute_feed(); }
 
+#if defined(__linux__)
+meta_execution::stack_arena arena{512 * 1024};
+#else
 meta_execution::stack_arena arena{memory, sizeof(memory)};
+#endif
 pipeline_fiber worker{arena, run_pipeline};
 
 worker.resume();   // 停在第 2 段中间
@@ -225,8 +248,11 @@ worker.resume();   // 跑完
 
 ## 验证
 
+Linux 使用 GCC 16.2；下面的换栈测试也会验证子进程实际触碰保护页并收到
+`SIGSEGV`，以及 `reset()` 解除映射后 arena 可以重用。
+
 ```sh
-g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -O2 -I. \
+g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -fstack-clash-protection -O2 -I. \
     examples/execution_context_smoke.cpp -o output/execution_context_smoke && \
     ./output/execution_context_smoke
 

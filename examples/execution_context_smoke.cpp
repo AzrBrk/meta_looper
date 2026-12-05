@@ -27,6 +27,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "meta_static_function_series.hpp"
 
 namespace {
@@ -217,8 +225,12 @@ static_assert(!std::is_constructible_v<
               std::vector<int>&, int const*, std::reference_wrapper<int>>);
 
 void check_bound_entries() {
+#if defined(__linux__)
+  meta_execution::stack_arena arena{2 * 64 * 1024};
+#else
   alignas(64) std::byte memory[2 * 64 * 1024];
   meta_execution::stack_arena arena{memory, sizeof(memory)};
+#endif
   std::vector<int> values(512, 42);
   int const* original_data = values.data();
   int calls = 0;
@@ -244,6 +256,77 @@ void check_bound_entries() {
   assert(destroyed);
 }
 
+#if defined(__linux__)
+[[gnu::noinline]] unsigned consume_stack(unsigned depth) {
+  volatile unsigned char frame[1024];
+  frame[0] = 1;
+  asm volatile("" : : "r"(frame) : "memory");
+  if (depth == 0) return frame[0];
+  return consume_stack(depth - 1) + frame[0];
+}
+
+void entry_overflows(plain_fiber&) { (void)consume_stack(128); }
+
+std::uintptr_t guard_begin = 0;
+std::uintptr_t guard_end = 0;
+
+void check_guard_fault(int, siginfo_t* info, void*) {
+  const auto address = reinterpret_cast<std::uintptr_t>(info->si_addr);
+  _exit(info->si_code == SEGV_ACCERR &&
+                guard_begin <= address && address < guard_end
+            ? 0
+            : 1);
+}
+
+void check_guarded_stacks() {
+  constexpr std::size_t budget = 64 * 1024;
+  meta_execution::stack_arena arena{nullptr, budget};
+  const auto page_size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+  std::uintptr_t stack_low = 0;
+  {
+    plain_fiber worker{arena, entry_overflows};
+    assert(arena.used() == budget);
+    stack_low = reinterpret_cast<std::uintptr_t>(worker.stack_low());
+    assert(stack_low % page_size == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      const rlimit no_core{0, 0};
+      if (setrlimit(RLIMIT_CORE, &no_core) != 0) _exit(2);
+      guard_begin = stack_low - page_size;
+      guard_end = stack_low;
+      std::byte signal_stack[64 * 1024];
+      stack_t alt_stack{};
+      alt_stack.ss_sp = signal_stack;
+      alt_stack.ss_size = sizeof(signal_stack);
+      struct sigaction action {};
+      action.sa_sigaction = check_guard_fault;
+      action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+      if (sigaltstack(&alt_stack, nullptr) != 0 ||
+          sigemptyset(&action.sa_mask) != 0 ||
+          sigaction(SIGSEGV, &action, nullptr) != 0)
+        _exit(2);
+      worker.resume();
+      _exit(3);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+      waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  arena.reset();
+  unsigned char residency = 0;
+  assert(mincore(reinterpret_cast<void*>(stack_low), page_size, &residency) ==
+             -1 &&
+         errno == ENOMEM);
+  assert(arena.used() == 0);
+  plain_fiber worker{arena, +[](plain_fiber&) {}};
+  assert(!worker.resume());
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -252,8 +335,12 @@ int main() {
   assert(!current_stack_depth());
   assert(!is_at_safe_depth(0));
 
+#if defined(__linux__)
+  stack_arena arena{512 * 1024 + 64};
+#else
   alignas(64) std::byte memory[512 * 1024 + 64];
   stack_arena arena{memory, sizeof(memory)};
+#endif
 
   // ---- 1) 两块协程栈互不重叠，且都在 arena 里
   plain_fiber a{arena, entry_a};
@@ -383,5 +470,8 @@ int main() {
   std::printf("arena used total: %zu of %zu\n", arena.used(), arena.size());
 
   check_bound_entries();
+#if defined(__linux__)
+  check_guarded_stacks();
+#endif
   std::puts("execution_context_smoke: ok");
 }
