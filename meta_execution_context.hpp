@@ -60,6 +60,10 @@
 #define NOMINMAX
 #endif // !NOMINMAX
 #include<windows.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 // MSVC has no GNU inline asm and no naked function on x64. When this macro is
@@ -450,7 +454,40 @@ class bound_fiber_entry {
     ::GetSystemInfo(&info);
     return info.dwPageSize;
   }
+#elif defined(__linux__)
+class virtual_stack_reservation {
+ public:
+  explicit virtual_stack_reservation(std::size_t bytes) : bytes_(bytes) {
+    void* base = ::mmap(nullptr, bytes_, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+      throw std::system_error(errno, std::generic_category(), "mmap fiber arena");
+    base_ = static_cast<std::byte*>(base);
+  }
 
+  virtual_stack_reservation(virtual_stack_reservation const&) = delete;
+  virtual_stack_reservation& operator=(virtual_stack_reservation const&) = delete;
+
+  ~virtual_stack_reservation() noexcept {
+    if (::munmap(base_, bytes_) != 0) std::abort();
+  }
+
+  std::byte* data() const noexcept { return base_; }
+
+ private:
+  std::size_t bytes_;
+  std::byte* base_;
+};
+
+inline std::size_t linux_page_size() {
+  const auto bytes = ::sysconf(_SC_PAGESIZE);
+  if (bytes <= 0)
+    throw std::runtime_error("could not determine Linux page size");
+  return static_cast<std::size_t>(bytes);
+}
+#endif
+
+#if defined(_WIN64) || defined(__linux__)
   struct guarded_stack_layout{
     std::size_t stack_begin;
     std::size_t stack_end;
@@ -483,8 +520,8 @@ class bound_fiber_entry {
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
-// stack_arena: bump-allocates fiber stacks downward from one block; nothing is
-// freed, and reset() rewinds the whole arena.
+// stack_arena: bump-allocates downward-growing fiber stacks from one block.
+// Stacks are not individually freed; reset() rewinds the whole arena.
 // ---------------------------------------------------------------------------
 class stack_arena {
  public:
@@ -497,29 +534,39 @@ class stack_arena {
       : base_(static_cast<std::byte*>(memory)),
         size_(bytes),
         cursor_(static_cast<std::byte*>(memory)) {}
-#if defined(_WIN64)
+#if defined(_WIN64) || defined(__linux__)
   explicit stack_arena(std::size_t bytes)
     : reservation_(std::in_place, bytes),
+#if defined(_WIN64)
       page_size_(detail::windows_page_size()),
+#else
+      page_size_(detail::linux_page_size()),
+#endif
       base_(reservation_->data()),
       size_(bytes),
       cursor_(base_){}
 #endif
 
-  // Stacks are 64-byte aligned. The low-end marker is not a guard page.
+  // Owned arenas leave a guard page below each stack's writable span.
   bounds allocate(std::size_t bytes) {
-#if defined (_WIN64)
+#if defined(_WIN64) || defined(__linux__)
     if (reservation_) {
       const auto layout = detail::plan_guarded_stack(size_, used(), bytes, page_size_);
       if (!layout) std::abort();
 
       auto * low = base_ + layout->stack_begin;
       const auto commit_bytes = layout->next_offset - layout->stack_begin;
+#if defined(_WIN64)
       if (::VirtualAlloc(low, commit_bytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
         const auto error = GetLastError();
         throw std::system_error(static_cast<int>(error), std::system_category(),
                                 "VirtualAlloc(MEMC_COMMIT)");
       }
+#else
+      if (::mprotect(low, commit_bytes, PROT_READ | PROT_WRITE) != 0)
+        throw std::system_error(errno, std::generic_category(),
+                                "mprotect fiber stack");
+#endif
 
       std::memset(low, 0, detail::stack_marker_bytes);
       cursor_ = base_ + layout->next_offset;
@@ -542,12 +589,19 @@ class stack_arena {
   }
   std::size_t size() const noexcept { return size_; }
   void reset() noexcept {
-#if defined (_WIN64)
+#if defined(_WIN64) || defined(__linux__)
     if (reservation_) {
       const auto bytes = used();
+#if defined(_WIN64)
       if (bytes != 0 && !::VirtualFree(base_, bytes, MEM_DECOMMIT)) {
         std::abort();
       }
+#else
+      if (bytes != 0 &&
+          (::mprotect(base_, bytes, PROT_NONE) != 0 ||
+           ::madvise(base_, bytes, MADV_DONTNEED) != 0))
+        std::abort();
+#endif
       cursor_ = base_;
       return;
     } 
@@ -557,7 +611,7 @@ class stack_arena {
   }
 
  private:
-#if defined(_WIN64)
+#if defined(_WIN64) || defined(__linux__)
   std::optional<detail::virtual_stack_reservation> reservation_;
   std::size_t page_size_ = 0;
 #endif

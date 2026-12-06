@@ -42,8 +42,8 @@ MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(n
    - 同一份汇编文件还提供协作入口：`meta_execution_context_stack_pointer`（采样本调用
      点 rsp）和 `meta_execution_context_read/write_mxcsr`、
      `meta_execution_context_read/write_fpucw`（MXCSR / x87 控制字读写）。
-2. **`stack_arena`** —— 从一整块内存里按 64 字节对齐 bump 出协程栈，不回收，
-   整块 `reset()`。低端有一个标记，但不检查它，不能用来拦截越界。
+2. **`stack_arena`** —— 从一整块内存里 bump 出协程栈，不逐栈回收。
+   Win64 和 Linux 的自有 arena 在每块栈下方留保护页。
 3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
    配置：一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意深度挂起，
    `finished()` 判断是否结束；是否保留值 yield 指针槽由模板参数决定。
@@ -156,8 +156,7 @@ worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
   交给 arena 不再使用。
 - **调试与栈回溯看不到跨协程的调用链。** 每个协程是独立栈，`backtrace` 只看
   得到当前这一条。
-- **只在 x86-64 上实现。** Win64 路径在本机实测；SysV 路径只做了汇编级校验
-  （本机没有 Linux 工具链，未运行）。
+- **只在 x86-64 上实现。** Win64 和 Linux 分别使用 Win64 和 SysV ABI。
 
 ## Win64 的 TEB 栈界限
 
@@ -202,8 +201,10 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
 - arena 中每块栈按 64 字节对齐 bump 分配，`fiber<StackBytes>` 要求容量在编译期确定；
   帧及栈顶由 `meta_abi_range<N, Abi>` 给出。低端保留 8 字节标记。
 - 分配只向前 bump、不逐栈回收。借用缓冲的 `stack_arena{memory, bytes}` 没有保护页；
-  `reset()` 会清零缓冲并拨回游标。Win64 的 `stack_arena{bytes}` 自己预留地址空间，
-  每块栈的低地址侧留一页未提交；`reset()` 撤销已用区间的提交并拨回游标。
+  `reset()` 会清零缓冲并拨回游标。Win64 和 Linux 的 `stack_arena{bytes}` 预留一整块
+  地址空间，在其中为每块栈留一页低地址保护区；`bytes` 和 `used()` 都计入保护页
+  和页对齐填充。只有可写的逻辑栈区间传给 `meta_abi_range`，固定帧和 yield 槽不变。
+  `reset()` 回收已用区间的物理页并拨回游标，保留虚拟地址以便重用；析构释放整块预留区。
   重置前必须确保没有 fiber 还依赖该 arena。
 - `swap_context` 将 GPR、FP 状态与当前 RSP 直接读写到 `meta_abi_range` 的固定槽位，
   不再使用独立的 push/pop 栈图。新协程的 SP 槽初始化为 `initial_sp()`，第一次恢复时
@@ -223,6 +224,11 @@ Win64 上，运行编译自 `execution.cpp` 的程序，可用两个独立探针
 - `--probe-guard-page`：从一个 fiber 写入另一个 fiber 栈底紧邻的未提交页；
   此探针应以访问违例 `0xC0000005` 结束进程，需单独运行。它验证的是触碰保护页会失败，
   不代表可以拦住跳过保护页的写入。
+
+Linux 使用 `mmap` 预留整块 `PROT_NONE` 区域，用 `mprotect` 逐栈开放可写页。
+触碰保护页时会收到 `SIGSEGV`；库不捕获信号，也不尝试恢复。用 GCC 16.2 和
+`-fstack-clash-protection` 编译运行在 fiber 上的代码，让大的栈帧逐页探测，避免
+越过保护页。
 
 ## 在协程体内检查栈余量
 
