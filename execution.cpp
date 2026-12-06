@@ -194,6 +194,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
     }
     test_::test(); 
     if(!test_::test_guarded_reset()) return 1;
+#endif
+#if defined(_WIN64) || defined(__linux__)
     stack_arena memory_arena{512 * 1024};
 #else
     std::unique_ptr<std::array<std::byte, 512 * 1024>> memory_ptr = std::make_unique<std::array<std::byte, 512 * 1024>>();

@@ -28,6 +28,15 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <concepts>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "meta_static_function_series.hpp"
 
 // assert 在 NDEBUG 下整条表达式都不求值，所以“恢复协程 / 挂起协程”这类有副作用的
@@ -43,6 +52,74 @@ namespace {
 
 using plain_fiber = meta_execution::fiber<64 * 1024>;
 using value_fiber = meta_execution::fiber<64 * 1024, true>;
+
+#if defined(__linux__)
+bool faults_in_child(std::invocable auto probe) {
+  const pid_t child = ::fork();
+  if (child < 0) return false;
+  if (child == 0) {
+    const rlimit no_core{0, 0};
+    if (::setrlimit(RLIMIT_CORE, &no_core) != 0) ::_exit(2);
+    probe();
+    ::_exit(1);
+  }
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = ::waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  return waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
+
+[[gnu::noinline]] unsigned consume_stack(unsigned depth) {
+  volatile unsigned char frame[1024];
+  frame[0] = 1;
+  asm volatile("" : : "r"(frame) : "memory");
+  if (depth == 0) return frame[0];
+  return consume_stack(depth - 1) + frame[0];
+}
+
+bool check_linux_guarded_arena() {
+  constexpr std::size_t stack_bytes = 64 * 1024;
+  const auto page = meta_execution::detail::linux_page_size();
+  const auto slot_size = [page](std::size_t bytes) {
+    return page + ((bytes + page - 1) / page) * page;
+  };
+  const auto first_slot = slot_size(stack_bytes);
+  const auto second_slot = slot_size(stack_bytes + sizeof(void*));
+  meta_execution::stack_arena arena{first_slot + second_slot};
+  std::uintptr_t first_low = 0;
+  {
+    plain_fiber first{arena, +[](plain_fiber&) {}};
+    value_fiber second{arena, +[](value_fiber& self) { self.yield<int>(42); }};
+    first_low = reinterpret_cast<std::uintptr_t>(first.stack_low());
+    const auto second_low = reinterpret_cast<std::uintptr_t>(second.stack_low());
+    if (first_low % page != 0 || second_low != first_low + first_slot ||
+        arena.used() != arena.size() ||
+        second.stack_high() - second.stack_low() != stack_bytes + sizeof(void*) ||
+        first.resume() || !second.resume() ||
+        !second.yielded_value<int>() || *second.yielded_value<int>() != 42 ||
+        second.resume())
+      return false;
+    if (!faults_in_child([second_low] {
+          *reinterpret_cast<volatile unsigned char*>(second_low - 1) = 1;
+        }))
+      return false;
+    first.stack_low()[256] = std::byte{42};
+  }
+
+  arena.reset();
+  if (arena.used() != 0 || !faults_in_child([first_low] {
+        *reinterpret_cast<volatile unsigned char*>(first_low) = 1;
+      }))
+    return false;
+
+  plain_fiber reused{arena, +[](plain_fiber&) { (void)consume_stack(128); }};
+  return reinterpret_cast<std::uintptr_t>(reused.stack_low()) == first_low &&
+         reused.stack_low()[256] == std::byte{0} &&
+         faults_in_child([&reused] { reused.resume(); });
+}
+#endif
 
 // 示例需要的栈内存很大（主检查用 512 KiB），放在函数栈帧里会触发 MSVC 的 C6262
 // （函数栈开销超阈值）。这里统一放堆上：over-aligned 类型走 aligned operator new，
@@ -304,6 +381,13 @@ void check_yield_to() {
 
 int main() {
   using namespace meta_execution;
+
+#if defined(__linux__)
+  if (!check_linux_guarded_arena()) {
+    std::fputs("Linux guarded arena check failed\n", stderr);
+    return 1;
+  }
+#endif
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 
   assert(!current_stack_depth());
