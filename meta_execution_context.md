@@ -1,8 +1,8 @@
-# 运行时执行上下文：用 naked 函数换出真正的函数栈
+# 运行时执行上下文：手写换栈，切到真正的函数栈
 
 > 解决的问题：`static_function_series` 已经把参数压在一块对齐缓冲里（“公共参数栈”），
 > 但它只是数据布局，函数调用本身仍然是“取参 → 调用 → 存结果”的逐段推进。
-> 能不能用 naked 函数换出一块真正的 CPU 栈，在里面直接套娃调用、任意点挂起？
+> 能不能用一段手写汇编换出一块真正的 CPU 栈，在里面直接套娃调用、任意点挂起？
 >
 > 结论：**行，而且不需要 Boost.Context；但它是平台锁定的原型，不是可移植的库能力。**
 
@@ -10,8 +10,8 @@
 
 | 方案 | 可行性 | 代价 |
 |---|---|---|
-| x86-64 SysV：naked trampoline + 手写 `swap_context`，arena 当栈 | 可行 | ABI 锁定；不能跨栈抛异常；调试器/栈回溯看不到协程栈 |
-| x86-64 Win64：同上 | 可行，本仓库已跑通 | 必须保存 XMM6..15；SEH 没有 naked 帧的 unwind 信息 |
+| x86-64 SysV：手写 `swap_context` + 普通 C++ trampoline，arena 当栈 | 可行 | ABI 锁定；不能跨栈抛异常；调试器/栈回溯看不到协程栈 |
+| x86-64 Win64：同上 | 可行，本仓库已跑通 | 必须保存 XMM6..15；SEH 没有换栈帧的 unwind 信息，协程栈上的 `throw` 依赖 TEB 栈界限同步（见「Win64 的 TEB 栈界限」） |
 | AArch64 | 原理相同（x19–x28 / d8–d15 / fp/lr） | 本仓库只提供帧布局，不提供切换实现 |
 | 库级可移植 | 不可行 | 等于重写 Boost.Context 的 ABI 与 OS 层 |
 | C++20 无栈协程 | 可行但语义不同 | 只能在 `co_await` 点挂起，且默认一帧一次堆分配 |
@@ -21,16 +21,29 @@
 哪些寄存器是非易失的、新栈的初始形态怎么和恢复路径逐字节对上、入口的
 `rsp % 16` 对齐、以及异常不能穿过没有 unwind 信息的帧。
 
+MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(naked)` 只在 x86 上
+存在），所以 Win64 按编译器分成两条路：GCC/Clang/MinGW 用 naked 内联汇编，MSVC 用
+独立汇编文件 `assemble/meta_execution_context_win64.asm`；两条路必须逐条对应，见
+「MSVC / Visual Studio」一节。VS 2026 Insiders 的 cl 14.52 / 14.53 已实测能编本库并
+跑通这个例子（Debug 与 Release 都通过），前提是加 `/utf-8`；较早的修订会在只包本
+头文件的最小 TU 上因框架的急切实例化撞上 `C7752` 深实例化，细节见该节。
+
 ## 组成
 
 `meta_execution_context.hpp` 的核心由三部分组成，加上一个入口 trampoline：
 
-1. **`swap_context(from, to)`** —— `naked`，函数体就是一段汇编。
+1. **`swap_context(from, to)`** —— 一段没有 prologue/epilogue 的汇编：
+   GCC/Clang/MinGW 下是 `naked` 内联汇编；MSVC 下 `meta_execution_context.hpp` 只声明
+   `extern "C"` 入口，实现在 `assemble/meta_execution_context_win64.asm`（MASM，ml64）
+   或 `assemble/meta_execution_context_win64.s`（GNU as，同一份语义）。
    - Win64：保存 `rbp`/`rbx`/`rsi`/`rdi`/`r12..r15` 和 `xmm6..xmm15`（XMM 在
      Win64 上是非易失的，漏了就是两台协程互相踩浮点寄存器）；
    - SysV：只有 `rbp`/`rbx`/`r12..r15` 六个，没有非易失 XMM。
-2. **`stack_arena`** —— Linux 为每块栈创建独立映射，并在低地址端设置保护页；
-   其他平台仍从调用方提供的缓冲区按 64 字节对齐分配。栈空间由 arena 统一管理。
+   - 同一份汇编文件还提供协作入口：`meta_execution_context_stack_pointer`（采样本调用
+     点 rsp）和 `meta_execution_context_read/write_mxcsr`、
+     `meta_execution_context_read/write_fpucw`（MXCSR / x87 控制字读写）。
+2. **`stack_arena`** —— 从一整块内存里 bump 出协程栈，不逐栈回收。
+   Win64 和 Linux 的自有 arena 在每块栈下方留保护页。
 3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
    配置：一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意深度挂起，
    `finished()` 判断是否结束；是否保留值 yield 指针槽由模板参数决定。
@@ -70,11 +83,7 @@ range.ret_address();  // 初始恢复时 `ret` 消耗的 resume_pc 槽
 range.sp();           // 换栈时保存 / 恢复的 rsp 槽
 range.frame();        // 被调函数入口帧的起点（16 字节对齐）
 
-#if defined(__linux__)
-meta_execution::stack_arena arena{sizeof(storage)};
-#else
 meta_execution::stack_arena arena{storage, sizeof(storage)};
-#endif
 meta_execution::fiber<64 * 1024> worker{arena, run_pipeline};
 ```
 
@@ -139,14 +148,34 @@ worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
 
 ## 例外与边界
 
-- **异常不穿过裸帧。** 协程里抛出的异常在 `run()` 里被就地截住，`resume()` 在
-  调用者的栈上重抛；否则 unwind 会走进没有 `.pdata` 的 naked 帧，直接 UB。
+- **异常不穿过换栈帧。** 协程里抛出的异常在 `run()` 里被就地截住，`resume()` 在
+  调用者的栈上重抛；否则 unwind 会走进没有 `.pdata` / `.eh_frame` 的换栈帧，直接 UB。
+  Win64 上这条路径还要求协程栈在系统眼里是“活动栈”，见「Win64 的 TEB 栈界限」。
 - **协程栈上的对象析构由 C++ 自己保证**（正常 return / 异常都会被展开到
   `run()` 之前），但**引用协程栈的指针不能逃逸**：`fiber` 一结束，那块栈就
   交给 arena 不再使用。
 - **调试与栈回溯看不到跨协程的调用链。** 每个协程是独立栈，`backtrace` 只看
   得到当前这一条。
-- **只在 x86-64 上实现。** 汇编换栈路径分为 Win64 和 SysV。
+- **只在 x86-64 上实现。** Win64 和 Linux 分别使用 Win64 和 SysV ABI。
+
+## Win64 的 TEB 栈界限
+
+Windows x64 的 SEH 不沿 `rbp` 链找帧，而是读 TEB 里的 `StackBase`（`gs:[0x08]`）和
+`StackLimit`（`gs:[0x10]`）判断“这个地址是不是活动栈”。协程栈在 arena（堆或静态缓冲）
+里时，这两个字段仍指向线程栈，于是协程栈上 `throw` 出来的异常会让 OS 判定
+“不是栈地址”而走偏，进程直接 `0xC0000005`——普通函数调用、局部 `std::vector` 不受影响，
+只有会抛异常或 `_alloca` 大对象的路径才踩到。
+
+因此 `fiber_control::resume()` / `suspend()` 在换栈前后成对切换这两个字段：
+
+- `resume()`：先记下调用者的 `(base, limit)`，把 TEB 换成协程栈，`swap_context` 回到
+  调用者后再换回调用者的；
+- `suspend()`：先换回调用者的，进入协程栈后再换成协程栈的；
+- MSVC 用 `__readgsqword` / `__writegsqword`（偏移 0x08 / 0x10），GCC/Clang Win64 用
+  `%gs:(0x08)` 的内联汇编，SysV 没有 TEB，整套是 no-op（异常靠 `.eh_frame`）。
+
+代价是每次切换多两次 GS 写。效果是「在 fiber 体内 `throw`、由 `try/catch` 接住」在
+线程栈之外也能成立（smoke 里“异常在 caller 栈上重抛”的用例就依赖它）。
 
 ## 浮点控制状态
 
@@ -163,17 +192,20 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
   首次恢复就会带着坏状态跑。
 - `meta_execution_context.hpp` 的 `static_assert` 将汇编使用的槽位偏移与
   `meta_abi_range` 钉在一起；变更 ABI 帧字段布局时，编译会及早失败。
+- `prepare_stack` 读创建者的 MXCSR / x87 CW、以及 smoke 测试逐项翻转 FP 模式，都走
+  header 里的 `detail::read_mxcsr` / `read_fpucw` / `write_mxcsr` / `write_fpucw`：
+  GCC/Clang 是内联汇编，MSVC 落到同一汇编文件里的 `meta_execution_context_*` 入口。
 
 ## stack_arena 与入口槽位
 
-- `fiber<StackBytes>` 要求容量在编译期确定；帧及栈顶由 `meta_abi_range<N, Abi>`
-  给出。每块栈至少按 64 字节对齐，低端保留 8 字节标记。
-- Linux 使用 `stack_arena{budget_bytes}`。旧的 `stack_arena{buffer, bytes}` 仍可调用，
-  但只使用容量参数，不读写传入的缓冲区。`used()` 统计布局字节和 64 字节对齐开销，
-  不计入保护页或系统页对齐的额外映射空间。
-- 分配不单独回收。Linux 上 `reset()` 和 arena 析构会解除全部映射；其他平台的
-  `reset()` 将调用方缓冲区清零并重置游标。调用 `reset()` 前必须销毁使用该 arena
-  的 fiber；arena 的寿命也必须超过其 fiber。
+- arena 中每块栈按 64 字节对齐 bump 分配，`fiber<StackBytes>` 要求容量在编译期确定；
+  帧及栈顶由 `meta_abi_range<N, Abi>` 给出。低端保留 8 字节标记。
+- 分配只向前 bump、不逐栈回收。借用缓冲的 `stack_arena{memory, bytes}` 没有保护页；
+  `reset()` 会清零缓冲并拨回游标。Win64 和 Linux 的 `stack_arena{bytes}` 预留一整块
+  地址空间，在其中为每块栈留一页低地址保护区；`bytes` 和 `used()` 都计入保护页
+  和页对齐填充。只有可写的逻辑栈区间传给 `meta_abi_range`，固定帧和 yield 槽不变。
+  `reset()` 回收已用区间的物理页并拨回游标，保留虚拟地址以便重用；析构释放整块预留区。
+  重置前必须确保没有 fiber 还依赖该 arena。
 - `swap_context` 将 GPR、FP 状态与当前 RSP 直接读写到 `meta_abi_range` 的固定槽位，
   不再使用独立的 push/pop 栈图。新协程的 SP 槽初始化为 `initial_sp()`，第一次恢复时
   `ret` 消耗 `resume_pc` 并进入 trampoline。
@@ -185,16 +217,18 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
   trampoline 的入口返回地址占位。Win64 的 `frame()+16..48` 是 32 字节 shadow
   space，属于 trampoline；SysV 没有 shadow space。
 
-### Linux 栈溢出
+Win64 上，运行编译自 `execution.cpp` 的程序，可用两个独立探针验证保护范围：
 
-每块可写栈的低地址端紧邻一个 `PROT_NONE` 页，页对齐填充位于栈顶一侧，不算在
-`stack_low()` 到 `stack_high()` 的容量内。向下增长的栈碰到保护页时，Linux 触发
-`SIGSEGV`（默认终止进程），不是可由 `resume()` 捕获的 C++ 异常。本库不安装信号
-处理器，也不尝试恢复或展开溢出的 fiber。
+- `--probe-cross-fiber-write`：从一个 fiber 写入另一个挂起 fiber 栈上的测试字节；
+  后者恢复后应看到变化，进程正常退出。保护页不隔离同一进程内已提交的栈页。
+- `--probe-guard-page`：从一个 fiber 写入另一个 fiber 栈底紧邻的未提交页；
+  此探针应以访问违例 `0xC0000005` 结束进程，需单独运行。它验证的是触碰保护页会失败，
+  不代表可以拦住跳过保护页的写入。
 
-用 GCC 16.2 和 `-fstack-clash-protection` 编译可能在 fiber 上运行的代码，
-让大的栈帧逐页探测；未经探测的大步长栈调整（包括手写汇编）可能跳过保护页。
-`is_at_safe_depth()` 仍可用于调用前的显式余量检查。
+Linux 使用 `mmap` 预留整块 `PROT_NONE` 区域，用 `mprotect` 逐栈开放可写页。
+触碰保护页时会收到 `SIGSEGV`；库不捕获信号，也不尝试恢复。用 GCC 16.2 和
+`-fstack-clash-protection` 编译运行在 fiber 上的代码，让大的栈帧逐页探测，避免
+越过保护页。
 
 ## 在协程体内检查栈余量
 
@@ -235,27 +269,142 @@ auto* job = &series;
 using pipeline_fiber = meta_execution::fiber<64 * 1024>;
 void run_pipeline(pipeline_fiber&) { job->execute_feed(); }
 
-#if defined(__linux__)
-meta_execution::stack_arena arena{512 * 1024};
-#else
 meta_execution::stack_arena arena{memory, sizeof(memory)};
-#endif
 pipeline_fiber worker{arena, run_pipeline};
 
 worker.resume();   // 停在第 2 段中间
 worker.resume();   // 跑完
 ```
 
+## MSVC / Visual Studio
+
+MSVC x64 不支持内联汇编，`__declspec(naked)` 也只在 x86 上存在，所以头文件在
+`_MSC_VER` 下把六个底层入口声明成 `extern "C"`，实现放在
+`assemble/meta_execution_context_win64.asm`（MASM，ml64 用）。GCC/Clang/MinGW 默认
+仍走头文件里的内联版本（零依赖、header-only）；MinGW 想验证汇编文件这条路径时，
+定义 `META_EXECUTION_CONTEXT_EXTERNAL_ASM` 并一起编译
+`assemble/meta_execution_context_win64.s`（GNU as 版，与 MASM 版逐条对应）。
+
+**MSVC 目标必须加 `/utf-8`**：仓库源码是 UTF-8 中文注释，cl 在没有该选项时按代码页
+936 解析无 BOM 文件，会报 C4819，甚至在个别位置把紧跟注释的 `#include` 行吃掉。
+
+VS 2026 Insiders（cl 14.52 / 14.53）已实测能编本库：`/std:c++latest` 下只包含
+`meta_execution_context.hpp` 的 TU 能过，Debug 与 Release 都跑出
+`execution_context_smoke: ok`。前提是框架里不能有会被 cl 提前求值的静态成员——较早的
+修订在 `pipe_chunk` / `pipe_driver_impl` 里用 `static constexpr bool observes = ...`，
+cl 会在换栈帧之外把整条 pipe 递归实例化到爆，报
+`C7752: 由于模板实例化过多，调用堆栈溢出`；本仓库已改成 `observes_fn()` 惰性写法，
+同类改动不要回退。将来若再现该错误，先查是不是某个 `static constexpr` 成员又被提前
+求值，而不是去加大 `/templateDepth`。
+
+**clang-cl（MSVC ABI）** 是另一条已实测路径，需要 VS 2026 的 STL（要求 clang ≥ 22，
+低于此会直接报 `error STL1000: expected Clang 22 or newer`；VS 里在 Installer 装
+“C++ Clang tools for Windows”）。本机用 llvm-mingw 的 clang 23.1.4 +
+`--target=x86_64-pc-windows-msvc`，分别链接 ml64 汇编的 `.asm` 与 clang 集成汇编器
+汇编的 `.s`，两条都跑出 `execution_context_smoke: ok`。汇编文件按 **Microsoft Macro
+Assembler** 项类型交给 ml64，和 C++ 工具集无关。
+
+在 VS 里跑这个例子（默认 MSVC 工具集；clang-cl 同理，见上）：
+
+仓库根目录已经带了可直接打开的 `vs_template_debug/vs_template_debug.sln`：里面有最小
+模板复现工程和这个例子的工程，x64 Debug/Release、MASM 项、`/std:c++latest`、`/utf-8`、
+包含目录都配好了。想自己从头建也可以按下面几步：
+
+1. 新建 x64 的“空项目”，加入 `examples/execution_context_smoke.cpp`；
+2. 加入 `assemble/meta_execution_context_win64.asm`，选中该文件 → 属性 → “项类型”设为
+   **Microsoft Macro Assembler**；
+3. 项目属性 → 常规 → 平台工具集保持默认（本机是 v145 / cl；也可选 LLVM (clang-cl)）；
+4. 项目属性 → C/C++ → 语言 → C++ 语言标准选 **/std:c++latest**（C++23），C/C++ →
+   命令行加 `/utf-8`（建议一并加 `/permissive-`）；
+5. 项目属性 → C/C++ → 常规 → 附加包含目录加仓库根目录（`meta_execution_context.hpp`
+   所在目录）；
+6. Ctrl+F5。
+
+在“x64 Native Tools Command Prompt for VS”里（本机 cl 14.53 已实测，Debug `/Od` 与
+Release `/O2 /GL /DNDEBUG` 都通过）：
+
+```bat
+cl /nologo /std:c++latest /O2 /W4 /EHsc /utf-8 /permissive- /I. ^
+   /c /Fo execution_context_smoke.obj examples\execution_context_smoke.cpp
+ml64 /nologo /c /Fo execution_context_ctx.obj assemble\meta_execution_context_win64.asm
+link /nologo /SUBSYSTEM:CONSOLE /OUT:execution_context_smoke.exe ^
+     execution_context_smoke.obj execution_context_ctx.obj
+execution_context_smoke.exe
+```
+
+Debug 构建（`/Od`）不内联 `__forceinline`，`stack_pointer()` 在不同调用点会取到不同的
+rsp，所以例子 `entry_a` 的深度断言按两种口径写：内联构建（含 Release）精确到 1 字节，
+未内联时只验证“离边界很远安全 / 越过边界不安全”。另外例子里恢复协程的动作写成
+`META_EXECUTION_CHECK(worker.resume())` 而不是 `assert(worker.resume())`——`NDEBUG`
+下 `assert` 整条表达式不参与求值，否则 Release 构建里协程根本不会被恢复。
+
+例子把两个 64 KiB / 512 KiB 的 arena 都放在 `std::make_unique` 的堆块上，不占测试函数
+的栈帧（旧版直接开在栈上，MSVC 代码分析会报 `C6262`“函数使用堆栈 131988 / 527936 字节”；
+现在不会）。`cl /Od`（断言全开）与 `/O2`、`/O2 /GL /DNDEBUG` 都已实测输出同样的
+`execution_context_smoke: ok`。
+
+clang-cl 的命令行等价形式（本机已实测）：
+
+```bat
+clang --driver-mode=cl --target=x86_64-pc-windows-msvc /nologo /std:c++latest /O2 ^
+      /EHsc /utf-8 /I. /c /Fo execution_context_smoke.obj examples\execution_context_smoke.cpp
+ml64 /nologo /c /Fo execution_context_ctx.obj assemble\meta_execution_context_win64.asm
+clang --driver-mode=cl --target=x86_64-pc-windows-msvc /nologo ^
+      /Fe execution_context_smoke.exe execution_context_smoke.obj execution_context_ctx.obj
+execution_context_smoke.exe
+```
+
+VS 里的 `clang-cl` 就是同一个 cl 驱动，去掉 `--driver-mode=cl --target=...` 即可。
+GNU as 版 `.s` 也能被 clang 的集成汇编器按 COFF 汇编（实测同样跑通）：
+
+```bat
+clang --target=x86_64-pc-windows-msvc -c assemble\meta_execution_context_win64.s ^
+      -o execution_context_ctx.obj
+```
+
+两个汇编文件都不写 `.pdata` / `.seh_proc`：换栈之后原帧已经不在当前栈上，给它写
+unwind 信息只会描述一个不存在的帧；异常仍然只允许在换栈边界内被
+`fiber_control::run()` 就地截住。改汇编或改 `meta_abi_range` 的帧字段时必须两边同步，
+头文件的 `static_assert` 会钉住偏移。
+
+LLVM 自带的 `llvm-ml` 不认 `OPTION CASEMAP:NONE`，做语法检查时需要去掉该行；真正的
+MSVC 构建用 ml64。
+
 ## 验证
 
-Linux 使用 GCC 16.2；下面的换栈测试也会验证子进程实际触碰保护页并收到
-`SIGSEGV`，以及 `reset()` 解除映射后 arena 可以重用。
+GCC/Clang 默认走头文件内联汇编（header-only）：
 
 ```sh
-g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -fstack-clash-protection -O2 -I. \
+g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -O2 -I. \
     examples/execution_context_smoke.cpp -o output/execution_context_smoke && \
     ./output/execution_context_smoke
+```
 
+强制走外部汇编（同一份 `.s`；MSVC 构建走的就是这条路径）：
+
+```sh
+g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -O2 -I. \
+    -DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM \
+    examples/execution_context_smoke.cpp assemble/meta_execution_context_win64.s \
+    -o output/execution_context_smoke_ext && \
+    ./output/execution_context_smoke_ext
+```
+
+MSVC 工具集（cl + ml64；本机已实测，需先 `vcvars64.bat` 进入 VS 环境；clang-cl 的
+命令行见「MSVC / Visual Studio」）：
+
+```bat
+cl /nologo /std:c++latest /O2 /W4 /EHsc /utf-8 /permissive- /I. ^
+   /c /Fo execution_context_smoke.obj examples\execution_context_smoke.cpp
+ml64 /nologo /c /Fo execution_context_ctx.obj assemble\meta_execution_context_win64.asm
+link /nologo /SUBSYSTEM:CONSOLE /OUT:execution_context_smoke.exe ^
+     execution_context_smoke.obj execution_context_ctx.obj
+execution_context_smoke.exe
+```
+
+ABI 帧布局：
+
+```sh
 g++ -std=c++23 -Wall -Wextra -pedantic-errors -O2 -I. \
     examples/meta_abi_range_smoke.cpp -o output/meta_abi_range_smoke && \
     ./output/meta_abi_range_smoke
@@ -272,6 +421,7 @@ fiber a after resume sp=...8fb50 (still in its own stack)
 series: 3, 12, "12"
 ping: 1000 yields, 1000 resumes
 fiber exception rethrown on the caller stack
+fp: main rc=0 pc=0x300 | fiber rc=0x6000->0x6000 pc=0x200->0x200
 value yield: address stayed live while suspended
 arena used total: 524296 of 524352
 execution_context_smoke: ok
@@ -279,8 +429,17 @@ execution_context_smoke: ok
 
 `clang++` 编同一个例子时需要额外加 `-Wno-unused-lambda-capture`：`-Werror` 下
 `meta_static_function_series.hpp` 里原有的 `[this]` 捕获会触发该诊断（与本次改动无关，
-任何用 `link_static` 的例子在 clang 上都会遇到）。
+任何用 `link_static` 的例子在 clang 上都会遇到）。较新的 clang（如 23）还会因为
+`meta_core64.hpp` 里既有的按位运算报 `-Wbitwise-instead-of-logical`，一并加
+`-Wno-bitwise-instead-of-logical` 即可通过。
 
-这四行分别证明：两块协程栈互不重叠且都落在 arena 里；嵌套调用在第三层挂起后
+外部汇编路径（`-DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM` + `.s`）实测输出与上表一致，
+最后一行同样是 `execution_context_smoke: ok`。MSVC 侧（VS 2026 Insiders 环境）实测两
+条路：cl 14.53 + ml64（Debug 与 Release 都 ok），以及 clang 23.1.4 +
+`--target=x86_64-pc-windows-msvc` 分别链接 ml64 汇编的 `.asm` 和 clang 集成汇编器
+汇编的 `.s`；`ml64` 对本仓库 `.asm` 的汇编本身也已实测通过。VS 工程本身也验证过：
+MASM 项 + C++ 一起构建，Debug 与 Release 跑出同样的 `execution_context_smoke: ok`。
+
+上面这些行分别证明：两块协程栈互不重叠且都落在 arena 里；嵌套调用在第三层挂起后
 局部变量与 `__m128d` 原样还在；编译期流水线能从中间挂起再续；1000 次往返与
 协程内异常的路径都稳定。

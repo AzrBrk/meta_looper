@@ -2,21 +2,22 @@
 
 // ============================================================================
 // meta_execution_context: coroutine execution contexts that switch to a real
-// function stack through naked functions.
+// function stack.
 //
-// A naked swap_context (callee-saved GPR/FP state + rsp), one
-// bump-allocated stack and an entry trampoline are all this needs - no
-// Boost.Context. The trade-off is that it is platform-locked: frame layout,
-// callee-saved set, entry alignment and exception unwinding are all bound to
-// the ABI. Only x86-64 Win64 and SysV are implemented; every other target
-// #errors out instead of degrading silently.
+// One swap_context (callee-saved GPR/FP state + rsp), one bump-allocated stack
+// and an entry trampoline are all this needs - no Boost.Context. GCC/Clang use
+// a naked inline-asm swap_context and the header stays header-only; MSVC x64
+// has neither inline asm nor naked functions, so Win64 builds take the switch
+// from assemble/meta_execution_context_win64.{s,asm} (GNU as or MASM) and the
+// header only declares the entry points. The trade-off is that it is
+// platform-locked: frame layout, callee-saved set, entry alignment and
+// exception unwinding are all bound to the ABI. Only x86-64 Win64 and SysV are
+// implemented; every other target #errors out instead of degrading silently.
 //
-// Fiber frames come from stack_arena (released together on reset).
+// Fiber frames come from stack_arena (bump, never freed, whole-arena reset).
 // A bound entry uses one separate allocation for its callable and arguments.
 //
 // Usage:
-//   // On Linux, stack_arena arena{256 * 1024} supplies guarded stacks.
-//   // On other platforms, supply the backing buffer:
 //   std::byte memory[256 * 1024];
 //   meta_execution::stack_arena arena{memory, sizeof(memory)};
 //   using task_fiber = meta_execution::fiber<64 * 1024, true>;
@@ -44,16 +45,44 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
-#if defined(__linux__)
+
+#if defined(_MSC_VER) && defined(_WIN64)
+#include <intrin.h>
+#endif
+
+#if defined(_WIN64)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif // !NOMINMAX
+#include<windows.h>
+#elif defined(__linux__)
 #include <cerrno>
-#include <forward_list>
-#include <stdexcept>
-#include <system_error>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+
+// MSVC has no GNU inline asm and no naked function on x64. When this macro is
+// defined (and whenever MSVC is used) the six low-level entry points below are
+// declared extern "C" and implemented in assemble/meta_execution_context_win64.s
+// (GNU as, AT&T) or assemble/meta_execution_context_win64.asm (MASM, for the
+// MSVC toolset). A build links exactly one of the two. GCC/Clang keep the
+// inline versions and stay header-only.
+#if defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && !defined(_WIN64)
+#error "meta_execution_context: external asm is only implemented for Win64"
+#endif
+#if defined(_MSC_VER) && !defined(_M_X64)
+#error "meta_execution_context: MSVC is only supported on x64"
+#endif
+
+#if defined(_MSC_VER)
+#define META_EXECUTION_ALWAYS_INLINE __forceinline
+#else
+#define META_EXECUTION_ALWAYS_INLINE inline __attribute__((always_inline))
 #endif
 
 namespace meta_execution {
@@ -115,7 +144,28 @@ struct context {
 // current RSP is saved in the frame's SP slot; restoring a context loads its
 // nonvolatile registers and then returns through the saved stack address.
 // ---------------------------------------------------------------------------
-#if defined(_WIN64) && (defined(__GNUC__) || defined(__clang__))
+#if defined(_MSC_VER) || (defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && defined(_WIN64))
+
+// MSVC x64 has neither GNU inline asm nor a naked function, so Win64 builds
+// take the switch from assemble/meta_execution_context_win64.s (GNU as, AT&T)
+// or assemble/meta_execution_context_win64.asm (MASM, ml64): only the entry
+// points are declared here with C linkage, the call sites stay the same.
+// Both files implement the identical contract - offsets are pinned by the
+// static_asserts above and in meta_abi_range.
+extern "C" {
+void meta_execution_context_swap(std::byte* from, std::byte* to) noexcept;
+void* meta_execution_context_stack_pointer() noexcept;
+std::uint32_t meta_execution_context_read_mxcsr() noexcept;
+void meta_execution_context_write_mxcsr(std::uint32_t value) noexcept;
+std::uint16_t meta_execution_context_read_fpucw() noexcept;
+void meta_execution_context_write_fpucw(std::uint16_t value) noexcept;
+}
+
+inline void swap_context(std::byte* from, std::byte* to) noexcept {
+  meta_execution_context_swap(from, to);
+}
+
+#elif defined(_WIN64) && (defined(__GNUC__) || defined(__clang__))
 
 // Win64: xmm6..xmm15 are callee-saved. These offsets are pinned to win_x64.
 __attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
@@ -200,6 +250,116 @@ __attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
 #error "meta_execution_context: only x86-64 Win64/SysV context switching is implemented"
 #endif
 
+// ---------------------------------------------------------------------------
+// MXCSR / x87 control word access.
+//
+// prepare_stack seeds a fresh stack from the creator's FP control state, and
+// the smoke test flips FP modes per fiber. MSVC (and any external-asm build)
+// gets these from the assembly file; GNU builds keep the inline version and
+// stay header-only.
+// ---------------------------------------------------------------------------
+#if defined(_MSC_VER) || (defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && defined(_WIN64))
+
+inline std::uint32_t read_mxcsr() noexcept {
+  return meta_execution_context_read_mxcsr();
+}
+inline void write_mxcsr(std::uint32_t value) noexcept {
+  meta_execution_context_write_mxcsr(value);
+}
+inline std::uint16_t read_fpucw() noexcept {
+  return meta_execution_context_read_fpucw();
+}
+inline void write_fpucw(std::uint16_t value) noexcept {
+  meta_execution_context_write_fpucw(value);
+}
+
+#else
+
+inline std::uint32_t read_mxcsr() noexcept {
+  std::uint32_t value = 0;
+  __asm__ __volatile__("stmxcsr %0" : "=m"(value));
+  return value;
+}
+inline void write_mxcsr(std::uint32_t value) noexcept {
+  __asm__ __volatile__("ldmxcsr %0" : : "m"(value));
+}
+inline std::uint16_t read_fpucw() noexcept {
+  std::uint16_t value = 0;
+  __asm__ __volatile__("fnstcw %0" : "=m"(value));
+  return value;
+}
+inline void write_fpucw(std::uint16_t value) noexcept {
+  __asm__ __volatile__("fldcw %0" : : "m"(value));
+}
+
+#endif
+
+// ---------------------------------------------------------------------------
+// TEB stack limits (Win64)
+//
+// x64 Windows decides whether a frame belongs to the current thread by checking
+// the active rsp against the TEB's StackBase / StackLimit. A hand-rolled swap
+// that only moves rsp therefore leaves the old limits in place: a fiber stack
+// carved out of the thread stack keeps working by accident (its addresses are
+// inside the thread stack range), but a fiber stack on the heap or in static
+// storage makes throw/catch miss every handler - even a `catch` in the same
+// function - and the process dies on an unhandled C++ exception. resume() and
+// suspend() therefore publish the target stack's limits around the swap. SysV
+// needs none of this: unwinding is FDE based and has no stack-bound check.
+// ---------------------------------------------------------------------------
+#if defined(_WIN64) && defined(_MSC_VER)
+
+struct stack_limits {
+  void* base = nullptr;
+  void* limit = nullptr;
+};
+
+inline stack_limits read_stack_limits() noexcept {
+  return stack_limits{reinterpret_cast<void*>(__readgsqword(0x08)),
+                      reinterpret_cast<void*>(__readgsqword(0x10))};
+}
+inline void write_stack_limits(stack_limits limits) noexcept {
+  __writegsqword(0x08, reinterpret_cast<std::uint64_t>(limits.base));
+  __writegsqword(0x10, reinterpret_cast<std::uint64_t>(limits.limit));
+}
+inline void write_stack_limits(void* base, void* limit) noexcept {
+  write_stack_limits(stack_limits{base, limit});
+}
+
+#elif defined(_WIN64)
+
+struct stack_limits {
+  void* base = nullptr;
+  void* limit = nullptr;
+};
+
+inline stack_limits read_stack_limits() noexcept {
+  stack_limits limits{};
+  __asm__ __volatile__("movq %%gs:0x08, %0" : "=r"(limits.base));
+  __asm__ __volatile__("movq %%gs:0x10, %0" : "=r"(limits.limit));
+  return limits;
+}
+inline void write_stack_limits(stack_limits limits) noexcept {
+  __asm__ __volatile__("movq %0, %%gs:0x08" : : "r"(limits.base) : "memory");
+  __asm__ __volatile__("movq %0, %%gs:0x10" : : "r"(limits.limit) : "memory");
+}
+inline void write_stack_limits(void* base, void* limit) noexcept {
+  write_stack_limits(stack_limits{base, limit});
+}
+
+#else
+
+struct stack_limits {
+  void* base = nullptr;
+  void* limit = nullptr;
+};
+
+inline constexpr stack_limits read_stack_limits() noexcept { return {}; }
+inline constexpr void write_stack_limits(stack_limits) noexcept {}
+inline constexpr void write_stack_limits(void*, void*) noexcept {}
+
+#endif
+
 }  // namespace detail
 
 using context = detail::context;
@@ -262,11 +422,106 @@ class bound_fiber_entry {
       std::byte storage_[range_type::bytes];
 };
 
+#if defined(_WIN64)
+  class virtual_stack_reservation{
+    public:
+     explicit virtual_stack_reservation(std::size_t bytes)
+      : base_(static_cast<std::byte*>(
+            ::VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS))){
+              if(base_ == nullptr){
+                const auto error = ::GetLastError();
+                throw std::system_error(static_cast<int>(error), std::system_category(),
+                                        "VirtualAlloc(MEM_RESERVE)");
+              }
+
+     }
+
+     virtual_stack_reservation(const virtual_stack_reservation&) = delete;
+     virtual_stack_reservation& operator=(const virtual_stack_reservation&) = delete;
+
+     ~virtual_stack_reservation() noexcept{
+      if(!::VirtualFree(base_, 0, MEM_RELEASE)) std::abort();
+     }
+    
+     std::byte* data() const noexcept{ return base_; }
+    
+    private:
+     std::byte* base_;
+  };
+
+  inline std::size_t windows_page_size() noexcept{
+    SYSTEM_INFO info{};
+    ::GetSystemInfo(&info);
+    return info.dwPageSize;
+  }
+#elif defined(__linux__)
+class virtual_stack_reservation {
+ public:
+  explicit virtual_stack_reservation(std::size_t bytes) : bytes_(bytes) {
+    void* base = ::mmap(nullptr, bytes_, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+      throw std::system_error(errno, std::generic_category(), "mmap fiber arena");
+    base_ = static_cast<std::byte*>(base);
+  }
+
+  virtual_stack_reservation(virtual_stack_reservation const&) = delete;
+  virtual_stack_reservation& operator=(virtual_stack_reservation const&) = delete;
+
+  ~virtual_stack_reservation() noexcept {
+    if (::munmap(base_, bytes_) != 0) std::abort();
+  }
+
+  std::byte* data() const noexcept { return base_; }
+
+ private:
+  std::size_t bytes_;
+  std::byte* base_;
+};
+
+inline std::size_t linux_page_size() {
+  const auto bytes = ::sysconf(_SC_PAGESIZE);
+  if (bytes <= 0)
+    throw std::runtime_error("could not determine Linux page size");
+  return static_cast<std::size_t>(bytes);
+}
+#endif
+
+#if defined(_WIN64) || defined(__linux__)
+  struct guarded_stack_layout{
+    std::size_t stack_begin;
+    std::size_t stack_end;
+    std::size_t next_offset;
+  };
+
+  inline std::optional<guarded_stack_layout> plan_guarded_stack(
+    std::size_t arena_bytes, std::size_t cursor,
+    std::size_t stack_bytes, std::size_t page_size)noexcept{
+      if (page_size == 0 || cursor % page_size != 0 ||
+         cursor > arena_bytes || stack_bytes < stack_marker_bytes){
+          return std::nullopt;
+         }
+      const auto remaining = arena_bytes - cursor;
+      if (remaining < page_size) return std::nullopt;
+
+      const auto available = remaining - page_size;
+      if (stack_bytes > available) return std::nullopt;
+      
+      const auto tail = stack_bytes % page_size;
+      const auto padding = tail == 0 ? 0 : page_size - tail;
+      if (padding > available - stack_bytes) return std::nullopt;
+
+      const auto stack_begin = cursor + page_size;
+      const auto stack_end = stack_begin + stack_bytes;
+      return guarded_stack_layout{ stack_begin, stack_end, stack_end + padding};
+    }
+#endif
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
-// stack_arena: accounts for stack allocations until reset(). On Linux each
-// stack has its own mapping; elsewhere, stacks come from the caller's buffer.
+// stack_arena: bump-allocates downward-growing fiber stacks from one block.
+// Stacks are not individually freed; reset() rewinds the whole arena.
 // ---------------------------------------------------------------------------
 class stack_arena {
  public:
@@ -275,82 +530,49 @@ class stack_arena {
     std::byte* high;
   };
 
-#if defined(__linux__)
-  explicit stack_arena(std::size_t bytes)
-      : size_(bytes), page_size_(page_size()) {}
-
-  // Keep existing call sites working without protecting any caller-owned pages.
-  stack_arena(void*, std::size_t bytes) : stack_arena(bytes) {}
-
-  stack_arena(stack_arena const&) = delete;
-  stack_arena& operator=(stack_arena const&) = delete;
-
-  bounds allocate(std::size_t bytes) {
-    const auto padding = (alignment - used_ % alignment) % alignment;
-    if (padding > size_ - used_ || bytes > size_ - used_ - padding)
-      std::abort();
-    if (bytes < detail::stack_marker_bytes)
-      throw std::invalid_argument("fiber stack cannot fit its low-end marker");
-
-    const auto pages = (bytes - 1) / page_size_ + 1;
-    if (pages >= std::numeric_limits<std::size_t>::max() / page_size_)
-      throw std::length_error("fiber stack mapping is too large");
-    const auto mapping_bytes = (pages + 1) * page_size_;
-    void* base = ::mmap(nullptr, mapping_bytes, PROT_NONE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED)
-      throw std::system_error(errno, std::generic_category(), "mmap fiber stack");
-
-    stack_mapping mapping{static_cast<std::byte*>(base), unmap{mapping_bytes}};
-    auto* low = mapping.get() + page_size_;
-    if (::mprotect(low, mapping_bytes - page_size_, PROT_READ | PROT_WRITE) != 0)
-      throw std::system_error(errno, std::generic_category(),
-                              "mprotect fiber stack");
-
-    // Keep the low bound adjacent to the guard; any rounding is above high.
-    mappings_.push_front(std::move(mapping));
-    used_ += padding + bytes;
-    return {low, low + bytes};
-  }
-
-  std::size_t used() const noexcept { return used_; }
-  std::size_t size() const noexcept { return size_; }
-  void reset() noexcept {
-    mappings_.clear();
-    used_ = 0;
-  }
-
- private:
-  static constexpr std::size_t alignment = 64;
-
-  struct unmap {
-    std::size_t bytes;
-
-    void operator()(std::byte* base) const noexcept {
-      if (::munmap(base, bytes) != 0) std::abort();
-    }
-  };
-  using stack_mapping = std::unique_ptr<std::byte, unmap>;
-
-  static std::size_t page_size() {
-    const auto bytes = ::sysconf(_SC_PAGESIZE);
-    if (bytes <= 0 || bytes % alignment != 0)
-      throw std::runtime_error("invalid Linux page size for a fiber stack");
-    return static_cast<std::size_t>(bytes);
-  }
-
-  std::size_t size_;
-  std::size_t page_size_;
-  std::size_t used_ = 0;
-  std::forward_list<stack_mapping> mappings_;
-#else
   stack_arena(void* memory, std::size_t bytes) noexcept
       : base_(static_cast<std::byte*>(memory)),
         size_(bytes),
         cursor_(static_cast<std::byte*>(memory)) {}
+#if defined(_WIN64) || defined(__linux__)
+  explicit stack_arena(std::size_t bytes)
+    : reservation_(std::in_place, bytes),
+#if defined(_WIN64)
+      page_size_(detail::windows_page_size()),
+#else
+      page_size_(detail::linux_page_size()),
+#endif
+      base_(reservation_->data()),
+      size_(bytes),
+      cursor_(base_){}
+#endif
 
-  // Stacks are 64-byte aligned. The low-end marker is not a guard page.
-  bounds allocate(std::size_t bytes) noexcept {
+  // Owned arenas leave a guard page below each stack's writable span.
+  bounds allocate(std::size_t bytes) {
+#if defined(_WIN64) || defined(__linux__)
+    if (reservation_) {
+      const auto layout = detail::plan_guarded_stack(size_, used(), bytes, page_size_);
+      if (!layout) std::abort();
+
+      auto * low = base_ + layout->stack_begin;
+      const auto commit_bytes = layout->next_offset - layout->stack_begin;
+#if defined(_WIN64)
+      if (::VirtualAlloc(low, commit_bytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+        const auto error = GetLastError();
+        throw std::system_error(static_cast<int>(error), std::system_category(),
+                                "VirtualAlloc(MEMC_COMMIT)");
+      }
+#else
+      if (::mprotect(low, commit_bytes, PROT_READ | PROT_WRITE) != 0)
+        throw std::system_error(errno, std::generic_category(),
+                                "mprotect fiber stack");
+#endif
+
+      std::memset(low, 0, detail::stack_marker_bytes);
+      cursor_ = base_ + layout->next_offset;
+      return {low, base_ + layout->stack_end};
+    }
+#endif
     constexpr std::size_t alignment = 64;
     auto* low = reinterpret_cast<std::byte*>(
         (reinterpret_cast<std::uintptr_t>(cursor_) + alignment - 1) &
@@ -367,15 +589,35 @@ class stack_arena {
   }
   std::size_t size() const noexcept { return size_; }
   void reset() noexcept {
+#if defined(_WIN64) || defined(__linux__)
+    if (reservation_) {
+      const auto bytes = used();
+#if defined(_WIN64)
+      if (bytes != 0 && !::VirtualFree(base_, bytes, MEM_DECOMMIT)) {
+        std::abort();
+      }
+#else
+      if (bytes != 0 &&
+          (::mprotect(base_, bytes, PROT_NONE) != 0 ||
+           ::madvise(base_, bytes, MADV_DONTNEED) != 0))
+        std::abort();
+#endif
+      cursor_ = base_;
+      return;
+    } 
+#endif
     std::memset(base_, 0, size_);
     cursor_ = base_;
   }
 
  private:
+#if defined(_WIN64) || defined(__linux__)
+  std::optional<detail::virtual_stack_reservation> reservation_;
+  std::size_t page_size_ = 0;
+#endif
   std::byte* base_;
   std::size_t size_;
   std::byte* cursor_;
-#endif
 };
 
 class fiber_control {
@@ -383,46 +625,42 @@ class fiber_control {
   fiber_control(fiber_control const&) = delete;
   fiber_control& operator=(fiber_control const&) = delete;
 
-  // Returns true while the fiber keeps running after this resume. An exception
-  // thrown inside the fiber is rethrown here, on the caller's stack.
   bool resume() {
-    if (finished_) {
-      if (failure_ != nullptr) {
-        std::exception_ptr failure = std::exchange(failure_, nullptr);
-        std::rethrow_exception(failure);
-      }
-      return false;
-    }
-    void* empty = nullptr;
-    std::memcpy(yield_slot_, &empty, sizeof(empty));
-    fiber_control* previous = running_fiber;
-    running_fiber = this;
-    detail::swap_context(caller_.frame.data(), stack_frame_);
-    running_fiber = previous;
-    if (finished_ && failure_ != nullptr) {
-      std::exception_ptr failure = std::exchange(failure_, nullptr);
-      std::rethrow_exception(failure);
-    }
-    return !finished_;
+    return resume_impl(nullptr, nullptr);
   }
 
-  void suspend() { detail::swap_context(stack_frame_, caller_.frame.data()); }
+  template<class T>
+    requires(std::same_as<T, std::remove_cvref_t<T>> &&
+             std::constructible_from<T, T&&>)
+  bool resume_with(T value) {
+    return resume_impl(&yield_type_token<T>, std::addressof(value));
+  }
+
+  //Runs target until it yields or finishes, then return to this fiber
+  bool yield_to(fiber_control& target) {
+    if (running_fiber != this) {
+      throw std::logic_error("yield_to requires the currently running fiber");
+    }
+    return target.resume();
+  }
+  void suspend() {
+    // Same TEB switch in the other direction. The trailing write is redundant
+    // after resume() restored the fiber limits before swapping in, but keeps
+    // the invariant local to this function.
+    detail::write_stack_limits(caller_limits_);
+    detail::swap_context(stack_frame_, caller_.frame.data());
+    detail::write_stack_limits(stack_.high, stack_.low);
+  }
 
   bool finished() const noexcept { return finished_; }
-  __attribute__((always_inline)) std::byte* stack_low() const noexcept {
+  META_EXECUTION_ALWAYS_INLINE std::byte* stack_low() const noexcept {
     return stack_.low;
   }
-  __attribute__((always_inline)) std::byte* stack_high() const noexcept {
+  META_EXECUTION_ALWAYS_INLINE std::byte* stack_high() const noexcept {
     return stack_.high;
   }
   bool owns(std::byte const* pointer) const noexcept {
-#if defined(__linux__)
-    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    return address >= reinterpret_cast<std::uintptr_t>(stack_.low) &&
-           address < reinterpret_cast<std::uintptr_t>(stack_.high);
-#else
     return pointer >= stack_.low && pointer < stack_.high;
-#endif
   }
 
   [[noreturn]] void run() {
@@ -478,6 +716,25 @@ class fiber_control {
     std::memcpy(&value, yield_slot_, sizeof(value));
     return value;
   }
+  struct yield_request {
+    const void* expected_type;
+    void* incoming_value = nullptr;
+  };
+
+  template<class T>
+  static inline constexpr std::byte yield_type_token{};
+
+  void* suspend_for(const void* expected_type) {
+    if (running_fiber != this) {
+      throw std::logic_error("yield_for requires the currently running fiber");
+    }
+
+    yield_request request{expected_type};
+    pending_yield_ = &request;
+    suspend();
+    pending_yield_ = nullptr;
+    return request.incoming_value;
+  }
 
  private:
   template <std::size_t StackBytes>
@@ -491,15 +748,60 @@ class fiber_control {
     auto* initial_sp = layout.initial_sp();
     std::memcpy(layout.sp(), &initial_sp, sizeof(initial_sp));
 
-    std::uint32_t mxcsr = 0;
-    std::uint16_t fpucw = 0;
-    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-    __asm__ __volatile__("fnstcw %0" : "=m"(fpucw));
+    const std::uint32_t mxcsr = detail::read_mxcsr();
+    const std::uint16_t fpucw = detail::read_fpucw();
     std::memcpy(layout.fp_control(), &mxcsr, sizeof(mxcsr));
     std::memcpy(layout.fp_control() + sizeof(mxcsr), &fpucw, sizeof(fpucw));
   }
+  bool resume_impl(const void* supplied_type, void* incomming_value) {
+    for(auto* active = running_fiber; active != nullptr; 
+      active = active->active_caller_){
+      if(active == this){
+        throw std::logic_error("cannot resume a fiber on the active caller chain");
+      }
+    }
+    if (pending_yield_ != nullptr) {
+      if (supplied_type == nullptr) {
+        throw std::logic_error("fiber is waiting for a value; use resume_with");
+      }
+      if (supplied_type != pending_yield_->expected_type) {
+        throw std::logic_error("resume_with value type does not match yield_for");
+      }
+      pending_yield_->incoming_value = incomming_value;
+    } else if (supplied_type != nullptr) {
+      throw std::logic_error("fiber is not waiting for a value");
+    }
+    if (finished_) {
+      if (failure_ != nullptr) {
+        std::exception_ptr failure = std::exchange(failure_, nullptr);
+        std::rethrow_exception(failure);
+      }
+      return false;
+    }
+    void* empty = nullptr;
+    std::memcpy(yield_slot_, &empty, sizeof(empty));
+    fiber_control* previous = running_fiber;
+    active_caller_ = previous;
+    running_fiber = this;
+    // Publish the fiber's stack as the active stack for the TEB, or a thrown
+    // exception will not find any handler (Win64 only; no-op elsewhere). The
+    // window between this write and the swap only runs a few instructions with
+    // no stack traffic, so it is safe on either stack.
+    caller_limits_ = detail::read_stack_limits();
+    detail::write_stack_limits(stack_.high, stack_.low);
+    detail::swap_context(caller_.frame.data(), stack_frame_);
+    detail::write_stack_limits(caller_limits_);
+    running_fiber = previous;
+    active_caller_ = nullptr;
+    if (finished_ && failure_ != nullptr) {
+      std::exception_ptr failure = std::exchange(failure_, nullptr);
+      std::rethrow_exception(failure);
+    }
+    return !finished_;
+  }
 
   detail::context caller_{};
+  detail::stack_limits caller_limits_{};
   void* unused_yield_slot_storage_ = nullptr;
   void* entry_object_;
   void (*entry_)(void*);
@@ -508,6 +810,8 @@ class fiber_control {
   std::byte* yield_slot_ = nullptr;
   bool finished_ = false;
   std::exception_ptr failure_{};
+  fiber_control* active_caller_ = nullptr;
+  yield_request* pending_yield_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -539,6 +843,14 @@ class fiber : public fiber_control {
                          std::forward<Fn>(fn), std::forward<Args>(args)...)) {}
 
   void yield() { suspend(); }
+
+  template <class T>
+    requires(std::same_as<T, std::remove_cvref_t<T>> &&
+             std::constructible_from<T, T&&>)
+  T yield_for() {
+    auto* value = static_cast<T*>(suspend_for(&yield_type_token<T>));
+    return T(std::move(*value));
+  }
 
   template <class T>
     requires(HasYieldValue && std::is_object_v<T> &&
@@ -584,8 +896,7 @@ namespace detail {
 
 [[noreturn]] inline void fiber_trampoline() {
   fiber_control* self = running_fiber;
-  self->run();
-  std::abort();
+  self->run();  // run() is [[noreturn]] too; it aborts after the fiber finishes.
 }
 
 }  // namespace detail
@@ -599,19 +910,23 @@ inline fiber_control* current_fiber() noexcept { return running_fiber; }
 
 // Current rsp. With always_inline this reads the caller's stack pointer,
 // which is how the smoke test proves a fiber really runs on its own stack.
-__attribute__((always_inline)) inline void* stack_pointer() noexcept {
+META_EXECUTION_ALWAYS_INLINE void* stack_pointer() noexcept {
+#if defined(_MSC_VER) || (defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && defined(_WIN64))
+  // The asm entry point returns its caller's rsp: leaq 8(%rsp) at function
+  // entry. With __forceinline / always_inline that is this inline site.
+  return detail::meta_execution_context_stack_pointer();
+#elif defined(__x86_64__)
   void* sp = nullptr;
-#if defined(__x86_64__)
   __asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
+  return sp;
 #else
 #error "stack_pointer: only x86-64 is implemented"
 #endif
-  return sp;
 }
 
 namespace detail {
 
-__attribute__((always_inline)) inline std::uintptr_t sample_stack_pointer(
+META_EXECUTION_ALWAYS_INLINE std::uintptr_t sample_stack_pointer(
     const fiber_control* fiber) noexcept {
   if (fiber == nullptr) return 0;
   const auto sp = reinterpret_cast<std::uintptr_t>(stack_pointer());
@@ -622,7 +937,7 @@ __attribute__((always_inline)) inline std::uintptr_t sample_stack_pointer(
 
 }  // namespace detail
 
-[[nodiscard]] __attribute__((always_inline)) inline std::optional<std::size_t>
+[[nodiscard]] META_EXECUTION_ALWAYS_INLINE std::optional<std::size_t>
 current_stack_depth() noexcept {
   const auto* fiber = running_fiber;
   const auto sp = detail::sample_stack_pointer(fiber);
@@ -630,7 +945,7 @@ current_stack_depth() noexcept {
   return reinterpret_cast<std::uintptr_t>(fiber->stack_high()) - sp;
 }
 
-[[nodiscard]] __attribute__((always_inline)) inline bool is_at_safe_depth(
+[[nodiscard]] META_EXECUTION_ALWAYS_INLINE bool is_at_safe_depth(
     std::size_t required_bytes) noexcept {
   const auto* fiber = running_fiber;
   const auto sp = detail::sample_stack_pointer(fiber);
@@ -643,3 +958,5 @@ current_stack_depth() noexcept {
 }
 
 }  // namespace meta_execution
+
+#undef META_EXECUTION_ALWAYS_INLINE

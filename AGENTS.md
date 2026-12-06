@@ -230,5 +230,11 @@
   `examples/type_name_smoke.cpp`、`examples/pipe_liveness_smoke.cpp`。
   `examples/abi_switch_smoke.cpp` 只在 Windows x64 上能编，且要一起链接
   `assemble/abi_switch_win64.s`（换栈器）与 `assemble/abi_switch_probe_win64.s`（测试探针）。
+  `examples/execution_context_smoke.cpp` 在 GCC/Clang 上零依赖；MSVC ABI 构建要把
+  `assemble/meta_execution_context_win64.asm` 按 MASM 项一起编译（GNU as 版是同目录的
+  `.s`，可用 `-DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM` 在 MinGW 上验证同一条路径）。
+  VS 2026 的 cl 14.52 / 14.53 已实测能编本库（`/std:c++latest` + `/utf-8`，Debug 与
+  Release 都跑通；clang-cl 需 clang ≥ 22）；若换成旧修订再撞 `C7752` 深实例化，先查
+  框架里是否又出现会被提前求值的 `static constexpr` 成员，不要靠加大 `/templateDepth`。
 - 性能：`bench/function_binder_bench.cpp`（`-O2 -falign-functions=64
   -falign-loops=32`）；不要用微基准的偶然常数折叠当结论。
