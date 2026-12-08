@@ -86,7 +86,7 @@ struct condition {
     } else if constexpr (Window == 2) {  // pre_rec
       u64 w = meta_stream64::ops::yield(U);
       if (ready && hold) {
-        // Deliver: OBS | CONSUME on, delivered set (ready kept), REC suppressed
+        // Deliver: CONSUME on, delivered set (ready kept), REC suppressed
         // one round via GATES_ARM (sets the gates AND arms the timer). Keeping
         // ready makes this branch idempotent under communicate().
         w = uw::with_user(w, user | delivered_bit);
@@ -97,16 +97,15 @@ struct condition {
         // Reset: G_INITIALIZE force-invokes the receiver's initialize. Not
         // observed, not consuming. delivered stays set (post_rec clears it), so
         // this branch is idempotent under communicate().
-        return meta_stream64::ops::set_gates(w, gates::init,
-                                             gates::obs | gates::consume);
+        return meta_stream64::ops::set_gates(w, gates::init, gates::consume);
       }
       // Accumulating round: receive, do not observe, do not consume.
-      return meta_stream64::ops::set_gates(w, u8{0},
-                                           gates::obs | gates::consume);
+      return meta_stream64::ops::set_gates(w, u8{0}, gates::consume);
     }
     // Window 3 (post_rec): clear delivered only once the reset round is over
     // (!ready && delivered); a deliver round keeps it for the reset round.
-    u64 w = meta_stream64::ops::yield(U);
+    u64 w = meta_stream64::ops::with_obs(meta_stream64::ops::yield(U),
+                                        ready && delivered);
     u64 u = user;
     if (!ready && delivered) u = u & ~delivered_bit;
     return uw::with_user(w, u);

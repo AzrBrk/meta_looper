@@ -118,6 +118,37 @@ consteval bool override_in_handshake() {
 }
 static_assert(override_in_handshake());
 
+struct arm_during_kept_delay {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 0) return stage_word(U, 2, staged, true, true);
+    if constexpr (W == 2) return ops::timer(U, 2, 3);
+    if constexpr (W == 3) return ops::gates(U, gates::defaults);
+    return U;
+  }();
+};
+
+using kept_timer = step<state<base_word, 0, rec4, gen4, arm_during_kept_delay>>;
+static_assert(kept_timer::g2 == (staged & ~gates::obs));
+static_assert(!kept_timer::observed && kept_timer::consume && kept_timer::cont);
+static_assert((kept_timer::g3 & gates::rec) != 0,
+              "keep + communicate must still negotiate in later windows");
+
+struct stage_during_active_delay {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 0) return stage_word(U, 2, staged, false, true);
+    if constexpr (W == 2) return stage_word(U, 3, gates::cont, false, false);
+    if constexpr (W == 3) static_assert(W != 3, "the new delay must skip post_rec");
+    return U;
+  }();
+};
+
+using restaged = step<state<base_word, 0, rec4, gen4, stage_during_active_delay>>;
+static_assert(restaged::g2 == staged && restaged::g3 == gates::cont);
+static_assert(!restaged::observed && restaged::consume,
+              "post_rec owns OBS, while pre_rec still owns CONSUME");
+
 // ---- a stage that already passed applies where it is staged, once ----
 consteval bool past_stage_is_immediate() {
   using Fn = stage_at<1, 0, staged, false, true, 0xFF, 0xFF>;
@@ -171,23 +202,22 @@ consteval bool round_local() {
 }
 static_assert(round_local());
 
-// ---- the staged byte is the whole decision: no OBS, no callback ----
-// 只有用户自己的门位字节能关掉回调/消耗；引擎的延迟短路不改它们。
+// A one-shot pre_rec pulse does not decide OBS for a later post_rec.
 inline constexpr u8 staged_quiet =
-    static_cast<u8>(staged & ~gates::obs);   // 用户手动清 OBS
+    static_cast<u8>(staged & ~gates::obs);
 
-consteval bool staged_byte_decides_observation() {
+consteval bool ending_window_decides_observation() {
   using Fn = stage_at<0, 2, staged_quiet, false, false, 2, 0xFF>;
   using S = state<base_word, 0, rec4, gen4, Fn>;
   using st = step<S>;
 
   static_assert(st::g2 == staged_quiet);
-  static_assert(!st::observed);   // OBS 被用户关掉 → 不回调
-  static_assert(st::consume);     // CONSUME 仍由门位字节决定
+  static_assert(st::observed);    // post_rec uses default gates
+  static_assert(st::consume);
   static_assert(st::cont);
   return true;
 }
-static_assert(staged_byte_decides_observation());
+static_assert(ending_window_decides_observation());
 
 // ---- keep = 1 + communicate = 0: the frozen byte owns the round ----
 // keep 让这条字节成为本轮剩余窗口的"固化门位"，短路的只是握手，不是语义：

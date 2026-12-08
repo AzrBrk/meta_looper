@@ -1,9 +1,11 @@
 #include"meta_execution_context.hpp"
+#include "type_safe_aligned_iterator.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include<cstdio>
 #include <cstring>
+#include <exception>
 #include<memory>
 #include <optional>
 #include<cassert>
@@ -222,8 +224,31 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
     }
     std::printf("f additional stack depth %zu bytes\n",
                 depth_with_buffer - depth_before_loop);
-    fiber_type f2(memory_arena, string_series, std::string("hello#world#"));
+    fiber_type f2(memory_arena, string_series, std::move(std::string("hello#world#")));
     while(f2.resume()){
         printf("%s\n", *f2.yielded_value<const char*>());
+    }
+    alignas(8) std::byte f_data[10]{};
+    alignas(8) std::byte f_big_data[100]{};
+    
+    fiber_type f3{memory_arena, [](fiber_type& fi, std::byte* ptr, int a, double b, char c){
+        volatile bool asked = false;
+        try {
+            type_safe_aligned::type_safe_aligned_range<0, int, double, char> range{ptr};
+            type_safe_aligned::initialize(range, a, b, c);
+            fi.yield<bool>(asked);
+        } catch (std::exception&) {
+            asked = true;
+            fi.yield<bool>(asked);
+            auto* fit_ptr = fi.yield_for<std::byte*>();
+            type_safe_aligned::type_safe_aligned_range<0, int, double, char> range{fit_ptr};
+            type_safe_aligned::initialize(range, a, b, c);
+        }
+    }, reinterpret_cast<std::byte*>(f_data), 10, 2.4, 'k'};
+
+    f3.resume();
+
+    if(*f3.yielded_value<bool>()){
+        f3.resume_with<std::byte*>(reinterpret_cast<std::byte*>(f_big_data));
     }
 }

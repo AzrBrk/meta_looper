@@ -1,5 +1,6 @@
 #include "meta_stream.hpp"
 
+#include <bit>
 #include <cstdio>
 #include <type_traits>
 
@@ -92,6 +93,139 @@ static_assert(pc::done(pc::done_value(pc::make(pc::phase_run, 0, 1))));
 // The round index the view reports is the register's POS field: three values
 // plus the round that ends the stream.
 static_assert(pipe3::type::index_v == 4, "final view index = rounds run");
+
+namespace c64 = meta_core64;
+namespace ops = meta_stream64::ops;
+
+struct forward_the_flush {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    constexpr auto pos = c64::lw::pos_v(L);
+    if constexpr (W == 3)
+      static_assert(pos != 3, "the flush round must not negotiate post_rec");
+    if constexpr (W == 1 && pos == 3)
+      return ops::delay_gates(U, 3, c64::gates::defaults, false, false);
+    if constexpr (W == 0 && pos == 4)
+      return ops::stop(U);
+    return ops::yield(U);
+  }();
+};
+
+using forwarded_flush = meta_pipe<idx3>
+    ::all_to<meta_iterator, wait_for_end_advance_con<>>
+    ::all_to<meta_iterator, node_con<forward_the_flush>>
+    ::run<meta_iterator>;
+static_assert(std::is_same_v<forwarded_flush::type::to_t, ic2>);
+static_assert(forwarded_flush::type::index_v == 5);
+
+struct swallow_first {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    constexpr auto user = c64::uw::user_v(U);
+    if constexpr (c64::lw::pos_v(L) == 0)
+      return c64::uw::with_user(ops::yield(U), user & ~meta_ios::pipe_emit_bit);
+    return c64::uw::with_user(ops::yield(U), user | meta_ios::pipe_emit_bit);
+  }();
+};
+
+template <bool WithGates>
+struct arm_on_idle {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    if constexpr (W == 2 && c64::lw::pos_v(L) == 0) {
+      constexpr auto obs_target = std::countr_zero(c64::gates::obs);
+      if constexpr (WithGates)
+        return ops::gates_arm(U, c64::gates::defaults, 2, obs_target);
+      else
+        return ops::timer(U, 2, obs_target);
+    }
+    return ops::yield(U);
+  }();
+};
+
+template <bool WithGates>
+using timed_pipe = meta_pipe<idx3>
+    ::all_to<meta_iterator, node_con<swallow_first, true>>
+    ::template run<meta_iterator, node_con<arm_on_idle<WithGates>>>;
+
+template <class Pipe>
+consteval unsigned observed_rounds() {
+  unsigned mask = 0;
+  Pipe::for_each([&](auto s) { mask |= 1u << s.index(); });
+  return mask;
+}
+
+static_assert(observed_rounds<timed_pipe<false>>() == (1u << 2));
+static_assert(observed_rounds<timed_pipe<true>>() == (1u << 2));
+
+struct stop_on_flush {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value =
+      W == 3 && c64::lw::pos_v(L) == 3 ? ops::stop(U) : ops::yield(U);
+};
+
+using flush_source = meta_pipe<idx3>::all_to<meta_iterator, wait_for_end_advance_con<>>;
+using observed_flush = flush_source::run<meta_iterator>;
+using stopped_flush = flush_source::run<meta_iterator, node_con<stop_on_flush>>;
+static_assert(observed_rounds<observed_flush>() == (1u << 3));
+static_assert(observed_rounds<stopped_flush>() == 0);
+static_assert(std::is_same_v<stopped_flush::type::to_t, ic2>);
+
+struct tick_on_receive {
+  template <class Count, class...>
+  using apply = std::integral_constant<std::size_t, Count::value + 1>;
+};
+
+template <c64::u8 Family, c64::u8 DelayStage = 2>
+struct request_idle_receive {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    constexpr auto defaults = c64::gates::defaults;
+    constexpr auto obs_target = std::countr_zero(c64::gates::obs);
+    if constexpr (c64::lw::pos_v(L) == 0) {
+      if constexpr (Family == c64::isa::f_timer && W == 1)
+        return ops::delay_gates(U, 2, defaults, false, true);
+      if constexpr (W == 2) {
+        if constexpr (Family == c64::isa::f_gates)
+          return ops::gates(U, defaults);
+        if constexpr (Family == c64::isa::f_gates_arm)
+          return ops::gates_arm(U, defaults, 1, obs_target);
+        if constexpr (Family == c64::isa::f_delay_gates)
+          return ops::delay_gates(U, DelayStage, defaults, false, false);
+        if constexpr (Family == c64::isa::f_timer)
+          return ops::timer(U, 1, obs_target);
+      }
+    }
+    return ops::yield(U);
+  }();
+};
+
+template <c64::u8 Family, c64::u8 DelayStage = 2>
+using idle_builder = meta_pipe<idx3>
+    ::all_to<meta_iterator, node_con<swallow_first, true>>
+    ::template all_to<meta_object<ic0, tick_on_receive>,
+                      node_con<request_idle_receive<Family, DelayStage>>>;
+
+template <c64::u8 Family, c64::u8 DelayStage = 2>
+using idle_pipe = typename idle_builder<Family, DelayStage>::template run<meta_iterator>;
+
+template <c64::u8 Family, c64::u8 DelayStage = 2>
+using idle_observer = typename idle_builder<Family, DelayStage>::template run<>;
+
+static_assert(idle_pipe<c64::isa::f_nop>::type::to_t::value == 2);
+static_assert(idle_pipe<c64::isa::f_gates>::type::to_t::value == 3);
+static_assert(idle_pipe<c64::isa::f_gates_arm>::type::to_t::value == 3);
+static_assert(idle_pipe<c64::isa::f_delay_gates>::type::to_t::value == 3);
+static_assert(idle_pipe<c64::isa::f_delay_gates, 3>::type::to_t::value == 2);
+static_assert(idle_pipe<c64::isa::f_timer>::type::to_t::value == 3);
+static_assert(observed_rounds<idle_observer<c64::isa::f_nop>>() ==
+              ((1u << 1) | (1u << 2)));
+static_assert(observed_rounds<idle_observer<c64::isa::f_delay_gates>>() ==
+              ((1u << 1) | (1u << 2)));
+static_assert(observed_rounds<idle_observer<c64::isa::f_delay_gates, 3>>() ==
+              ((1u << 0) | (1u << 1) | (1u << 2)));
+static_assert(observed_rounds<idle_pipe<c64::isa::f_gates>>() ==
+              ((1u << 1) | (1u << 2)), "an idle receive must not emit");
 
 int main() {
   int calls = 0;

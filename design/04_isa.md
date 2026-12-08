@@ -222,6 +222,7 @@ LSB    A0      A1      A2      A3      A4      A5      A6      A7   MSB
 ```
 
 `OBS` 与 `REC` **正交**：`REC` 置位、`OBS` 清零 = 静默接收（接收但不回调）。
+`REC` 在 `pre_rec` 读取，`OBS` 在结束窗口读取（通常是 `post_rec`；`FINISH` 提前结束时用截断窗口）。
 `skip()` = 清 `REC|OBS`；`yield()` = 置 `REC|OBS`，与旧 `SkipMask` 语义一致。
 
 `OBS` / `CONT` / `CONSUME` 是**回调语义位**：`for_each` / `for_each_forward` 是否调用
@@ -320,7 +321,7 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
 语义由 `meta_loop64::step` 执行（说明见 `meta_states_looper.md` §12.5）：
 
 - 在窗口 `w` 发出：`stage <= w` 时这条脉冲在**发出窗口**当场生效；否则发出窗口
-  自己按默认脉冲结算（等同 `NOP`），指令进入 step 的待用槽（一个 `u16` + 一个 `bool`）。
+  保留已有种子脉冲（没有预置则是 `NOP`），新指令进入 step 的待用槽（一个 `u16` + 一个 `bool`）。
 - 从 `stage` 窗口起，该窗口的种子指令换成这条 `DELAY_GATES`，门位就是 `gates`
   字节；`keep = 1` 一直覆盖到本轮最后一个窗口，`keep = 0` 只覆盖它首次生效的那一个窗口。
 - `keep = 1` 时这条字节是**本轮剩余窗口的固化门位**：`OBS` / `CONT` / `CONSUME`
@@ -328,7 +329,9 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
   `communicate = 0` 短路的只是握手，不是语义。
 - `communicate = 1`：该窗口照常握手，`DELAY_GATES` 先 `apply`、用户指令叠加在它上面
   （用户 Fn 看到 `L` 里已经是这套门位，`ACK` 的 `mirror` 也回显这套门位；返回原字即
-  "接受"）。`communicate = 0`：该窗口**完全不实例化** `communicate`，直接按这条指令结算。
+  "接受"）。最终 `TIMER` 保留未被压制的预置门位，最终 `GATES` 按自身语义重建门位。
+  `communicate = 0`：被覆盖的窗口**完全不实例化** `communicate`，直接按这条指令结算；
+  `keep = 1` 时一直短路到本轮结束，下一轮恢复。
   两种情况下 `OBS` / `CONT` / `CONSUME` 都按这条指令的字节参与 `for_each` 判定：
   短路只省实例化，不改回调语义（AGENTS.md 规则 10）。
 - 一轮只保留一条待用指令：后发的覆盖先发的；指令**不跨轮**。

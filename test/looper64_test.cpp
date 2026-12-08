@@ -87,7 +87,7 @@ struct skip_one {
   template <u8 W, u64 L, u64 U, class Obj>
   static constexpr u64 value = [] {
     u64 w = meta_stream64::ops::yield(U);
-    if constexpr (W == 2) {                       // pre_rec 看 receiver
+    if constexpr (W == 3) {                       // post_rec 决定是否观察
       if (meta_core64::lw::pos_v(L) == 1) w = meta_stream64::ops::with_obs(w, false);
     }
     return w;

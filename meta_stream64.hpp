@@ -117,7 +117,7 @@ constexpr u64 skip(u64 word) noexcept {
                          meta_core64::gates::consume);
 }
 constexpr u64 yield(u64 word) noexcept {
-  return gates(word, meta_core64::gates::defaults);
+  return nop(word);
 }
 }  // namespace ops
 
@@ -265,7 +265,7 @@ constexpr u64 override_gates(u64 word, u8 g) noexcept {
 template <window_fn_t Fn = unchanged>
 struct stream_cond64 {
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
-  static constexpr u64 value = [] {
+  static constexpr u64 request = [] {
     using namespace meta_core64;
     u64 word = Fn::template value<Window, L, U, Obj>;
     // Self-owned 8-bit state block: the user Fn cannot write it. We re-read the
@@ -283,6 +283,12 @@ struct stream_cond64 {
                              uw::user_v(word) | details::no_generator_bit);
       }
     }
+    return word;
+  }();
+
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    constexpr u64 word = request<Window, L, U, Obj>;
     const u8 base = ops::gates_of(word);
     const u8 m = details::drop_mask<Window, Obj>(L, word);
     const u8 g = static_cast<u8>(base & ~m);
@@ -339,8 +345,9 @@ struct exactly_at {
 //
 // Where the gates are read:
 //   gen / init / cont           -> pre_gen (window 0)
-//   rec / init / obs / consume  -> pre_rec (window 2)
-//   obs only gates the observe callback; window 2's rec still stores the value;
+//   rec / init / consume        -> pre_rec (window 2)
+//   obs                         -> ending window (normally post_rec)
+//   obs only gates the callback; window 2's rec still stores the value;
 //   clearing cont ends the round on the spot and halts the loop.
 template <meta_core64::u32 First, meta_core64::u32 Last,
           u8 Mask = meta_core64::gates::rec>

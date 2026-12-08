@@ -65,6 +65,10 @@
    **禁止把整个对象拆开**（手取 `::type` / `::ret` / `::flags` / `::function` 再调用，
    或对元对象本身做 `exp_size` / 遍历 / 拼接）。MSO 作观察者收到整个对象，需 flags 时
    显式读 `Object::flags`。
+   **禁止为 `meta_pipe` 提出或实现“先收集成列表，再传给下游”的方案**，也不得把它当作
+   排查或解决调度问题的绕行办法。只有元对象自身明确负责收集并产出列表时，才可以通过正常
+   的元对象协议把该产物传给下游。`meta_pipe` 和 looper 永远不得假设元对象内部持有列表，
+   也不得根据列表形状、长度或元素决定如何调度元对象。
    元对象可当元函数用，但必须 `meta_invoke` 整个对象，流也是（如
    `meta_invoke<meta_jostream<listA>, listB>::type`）；**严格禁止**使用
    `xxx_stream_details::xxx_f` 等流底层算法。
@@ -148,14 +152,14 @@
      `no_arguments`、`this_ref` 等现成 concept 就不要自造 `is_xxx_v` + `static_assert` 组合。
 
 10. **`for_each` / `for_each_forward` 的可见性只由门位决定，引擎短路不得改语义。**
-    回调是否执行只看本轮门位字节的 `OBS` + `CONT`；`for_each_forward` 是否消耗一个
-    实参只看本轮的 `CONSUME`。`G_FINISH` 截断、`f_delay_gates` 的 `communicate = 0`
+    回调是否执行由结束窗口的 `OBS` + `CONT` 决定；`for_each_forward` 是否消耗一个
+    实参由负责接收的窗口的 `CONSUME` 决定。`G_FINISH` 截断、`f_delay_gates` 的 `communicate = 0`
     不握手短路、chunk 边界、`G_INITIALIZE` 等引擎行为**只允许省实例化**，不得顺带关掉
     回调或改掉实参消耗；`NOP` 默认全集、`GATES` / `GATES_ARM` / `DELAY_GATES` 的
     rebuild 也只是照抄用户字节，不得私自清掉这三位。
-    - "本轮门位字节"：窗口③（`pre_rec`）跑过就用它；被 `G_FINISH` 截断、或窗口③被
-      不握手的 `f_delay_gates` 覆盖时，用**结束本轮的那个窗口**的门位
-      （实现：`meta_loop64::step::decide_g` → `obs` / `consume`）。
+    - `OBS` 取**结束本轮的窗口**（通常是窗口④ `post_rec`）的有效门位，提前截断时取
+      截断窗口。`CONSUME` 仍取窗口③（`pre_rec`），没执行到窗口③才取结束窗口。
+      不握手的窗口在两种判定里都使用预置指令结算出的有效门位。
     - 允许改变这三位的只有：用户自己的指令字节；用户装的压制计时器
       （`set_suppression_timer<Bit>` 的 `Bit` 正是这三位之一，`apply` 清掉目标位）；
       用户更早窗口清 `CONT` 后被 latch 的 halt（`stop_mask`）。

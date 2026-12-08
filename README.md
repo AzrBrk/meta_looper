@@ -49,7 +49,7 @@ struct select_second {
             meta_objects::meta_object_t Obj>
   static constexpr meta_states::u64 value = [] {
     using namespace meta_stream64::ops;
-    if constexpr (Window == meta_states::pre_rec_exec)
+    if constexpr (Window == meta_states::post_rec_exec)
       return with_obs(yield(U), meta_core64::lw::pos_v(L) == 1);
     return yield(U);
   }();
@@ -81,9 +81,10 @@ static_assert(observed() == 1);
 - 一轮按 `pre_gen` →（推进）→ `post_gen` → `pre_rec` →（接收）→ `post_rec` 执行。
   `G_FINISH` 截断本轮后续窗口：在 `pre_gen` 截断也不推进，在 `pre_rec` 截断仍可接收。
   停止由 `G_CONTINUE` 控制；清总闸和截断握手是两回事。
-- 普通 looper 从 `pre_rec` 的有效门位采样 `G_NOT_SKIP` 和 `G_CONSUME`；提前截断时使用
-  结束本轮的门位。回调还要求本轮最终允许继续，所以 `post_rec` 清 `G_CONTINUE` 可保留
-  已接收的结果而不触发回调。`for_each_forward` 只按 `G_CONSUME` 消耗实参，即使该轮不回调。
+- 普通 looper 从结束窗口的有效门位采样 `OBS` 和 `CONT`；通常是 `post_rec`，提前截断
+  则取截断窗口。在 `post_rec` 清掉其中任一位可保留接收结果而不触发回调。
+  `for_each_forward` 仍按 `pre_rec` 的 `G_CONSUME` 消耗实参，即使该轮不回调；
+  未执行到 `pre_rec` 时才用结束窗口的 `G_CONSUME`。
 - 轮尾递增位置一次、递减两个 `u8` 压制计时器，并清除 `G_FINISH` 和 `G_FORWARD`。
   `set_suppression_timer<Bit>(U, count)` 生成指令，自动使用第一个空槽；
   压制立即作用于门位，`G_FINISH` 不受压制。
@@ -224,7 +225,9 @@ bench/wire_decode_bench.cpp`。
   已经建完链则用 `run<>`。`con<C>` 和 `main_con<M>` 是可选包装，也可直接传相应类型。
   默认只有主线第一个节点推进源；自定义 `node_con<Fn, Advance>` 的 `Advance` 默认是 `false`。
 - 节点各持有自己的 `L`、`U` 和接收器。每轮从源向输出 fold，`HAS_VALUE` / `DIED`
-  传递发射与死亡事件。上游本轮没发值时，下游仍执行窗口，但在 `pre_rec` 禁止普通接收与观察。
+  传递发射与死亡事件。上游本轮没发值时，下游仍执行窗口，默认不接收、不观察。
+  `pre_rec` 显式设置 `REC` 仍调用接收器，但不会因该次调用而发射；
+  结束窗口显式设置 `OBS` 也不会因缺少新输入而被清掉。
   上游死亡在 `post_rec` 使下游停机，因而同轮冲刷出的值仍有机会在 `pre_rec` 接收。
   `G_FINISH` 仍是节点四窗口单步的截断位，不是上游死亡通知。
 - `PIPE_EMIT`（`USER` 相对 bit 46）允许有产物的存活节点正常发射，`filter` 可关闭它。
@@ -232,7 +235,8 @@ bench/wire_decode_bench.cpp`。
   `wait_for_end_con<>` 用它延迟到结束，若该节点还要推进源则用 `wait_for_end_advance_con<>`。
   发射控制下游的输入，与回调不是同一判定。
 - `for_each` / `for_each_forward` 观察主线末节点：无输入时通常不观察，但收到上游的
-  flush 时可在上游死亡当轮回调。`::type` 和回调均提供 `pipe_view`，包括
+  flush 时可在上游死亡当轮回调，除非末节点自身已经清掉 `CONT`。
+  `::type` 和回调均提供 `pipe_view`，包括
   `to` / `to_t` / `from` / `from_t` / `index()`。
 - main 实现 `template <u64 Bitmap, class Out> static constexpr bool cont`。
   启动前 `Out` 为 `void`，每轮后传入当前输出对象；默认主线节点位图为零时停机。

@@ -62,7 +62,7 @@
 ## 5. 如何写一个 Executor
 
 值面窗口函数不是带 `apply` 的元函数。它读取 `Window`、`L`、`U` 和完整元对象 `Obj`，
-返回新的 `U`。`ops::yield(U)` 请求默认门位并保留 `USER`。
+返回新的 `U`。`ops::yield(U)` 发出 `NOP`，请求默认门位并保留 `USER`。
 
 ```cpp
 #include "meta_states.hpp"
@@ -88,7 +88,7 @@ template <u8 Window>
 struct exec : ret_origin<Window> {};
 
 template <>
-struct exec<pre_rec_exec> {
+struct exec<post_rec_exec> {
   template <u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = meta_stream64::ops::with_obs(
       meta_stream64::ops::yield(U), meta_core64::lw::pos_v(L) == 1);
@@ -129,12 +129,11 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 `for_each_forward(f, first, rest...)` 把视图和**当前一个**实参传给本轮。
 循环在编译期展开；被跳过的轮次不实例化回调，也不执行运行期动作。
 
-- `OBS`、`CONSUME` 通常取窗口③的有效门位；在窗口①或②由 `G_FINISH` 截断时，
-  改用结束本轮的窗口门位。窗口③跳过握手时仍使用预置指令结算出的门位。
-- 只有 `OBS` 置位且本轮 `CONT` 最终有效时才回调；窗口④可用 `CONT` 停止，
-  但在窗口④改 `OBS` 不会改变窗口③的采样。
-- `CONSUME` 独立于回调：打开时即使该轮不回调也消耗实参；关闭时下一轮继续使用
-  同一实参。`G_FINISH`、跳过握手和跨 chunk 都不会额外改变这三个语义位。
+- `OBS` 和 `CONT` 取结束本轮的窗口门位；通常是窗口④（`post_rec`），因此可以根据
+  接收后的对象决定是否回调。`G_FINISH` 提前结束时用截断窗口的门位。
+- `CONSUME` 仍取窗口③（`pre_rec`）；未执行到窗口③时才用结束窗口。它独立于回调：
+  打开时即使该轮不回调也消耗实参；关闭时下一轮继续使用同一实参。
+  不握手的窗口仍使用预置指令结算出的有效门位，跨 chunk 不会额外改变这些位。
   实参耗尽会截断转发回调，不是无限生成器的终止条件。
 
 两种入口均用 `decltype(auto)` 返回最后一次实际回调的结果；没有回调时返回 `void`。
@@ -223,7 +222,7 @@ A12                    保留，必须 0
 | 情形 | 结果 |
 |---|---|
 | `stage <= 发出窗口` | 当场在发出窗口生效（发出窗口就是它的目标窗口） |
-| `stage > 发出窗口` | 发出窗口按默认脉冲结算（等同 `NOP`），指令进待用槽 |
+| `stage > 发出窗口` | 发出窗口保留本窗口的种子脉冲（没有预置则是 `NOP`），新指令进待用槽 |
 | 待用指令覆盖的窗口 | 该窗口的种子 mail 换成这条指令，门位就是 `gates` 字节 |
 | 之后又发一条 | 覆盖待用槽里那条（一轮只保留一条） |
 
@@ -246,11 +245,12 @@ A12                    保留，必须 0
 
 ### communicate 位的两种用法
 
-- `communicate = 1`：先 `apply` 这条指令、再跑握手。条件 Fn 看到的 `L` 里已经是这套
-  门位（可能受计时器压制），`ACK` 的 `mirror` 回显请求字节；返回收到的原字表示接受，
-  也可返回自己的指令，由握手确定最终请求。
-- `communicate = 0`：不实例化 `communicate`，直接按这条指令结算。这是这一族的主要
-  价值——省掉一次握手，以及该窗口条件 Fn 的实例化。
+- `communicate = 1`：每个被覆盖的窗口先应用预置门位，再握手。条件 Fn 从 `L` 和
+  `ACK` 看到预置请求；最终接受的指令叠加在这套门位上。例如 `TIMER` 装表并压制目标位，
+  其余预置门位保留；`GATES` 按自身语义重建门位。若改为预置一个未来窗口，本窗口仍按
+  当前种子结算。
+- `communicate = 0`：从生效窗口起不实例化握手，直接按预置门位结算。`keep = 1` 时
+  本轮所有后续窗口也不握手；下一轮恢复正常。
 
 ### 代价与坑
 
@@ -392,10 +392,19 @@ static_assert(exp_utilities::exp_size<pipeline::type::to_t> == 3);
 
 pipe 对节点做 fold，每个节点用 `meta_loop64::step` 跑自己的两个控制字。
 `node_con<Fn, Advance>` 包装值面窗口函数，首节点的显式条件需要 `Advance = true`
-才推进源。`HAS_VALUE` / `DIED` 是独立的上下游信号：上游没发射则下游禁止普通接收
-和观察，上游死亡则默认在 `post_rec` 停止节点，让该轮仍可接收冲刷值。
+才推进源。`HAS_VALUE` / `DIED` 是独立的上下游信号：上游没发射则下游默认禁止接收
+和观察；上游死亡则默认在 `post_rec` 停止节点，让该轮仍可接收冲刷值。
+上游没发射时，当前窗口生效的 `GATES` / `GATES_ARM` / `DELAY_GATES` 若明确设置 `REC`，
+仍按 `meta_object_invoke` 用上游对象调用接收器；调用不代表上游交付了新值，也不会因此发射。
+结束窗口显式设置的 `OBS` 同样保留；末节点可观察本地推进，即使没有新的上游发射。
+需要等首个输入才初始化的接收器，应在初始化前保留默认 `REC`，而不是显式打开它。
+这些门控在握手、指令结算之后作用于当前窗口的有效门位，不改写指令或延迟槽。
+`DELAY_GATES` 若指定目标窗口不握手，该窗口直接按预置门位执行，不运行这些门控；
+保留 `CONT` 不会让中间节点在没有新输入时自行推进。
 节点的 `USER` 相对 bits 46/47 是 `EMIT` / `FLUSH`。
-`for_each` 观察主线末节点，`for_each_forward` 按管道轮次推进实参，不读取节点的
+`for_each` 观察主线末节点：上游死亡造成的停机不会掩盖冲刷轮的观察，但若末节点的条件
+或流规则本身清掉了 `CONT`，即使同轮收到了冲刷值也不回调。
+`for_each_forward` 按管道轮次推进实参，不读取节点的
 `G_CONSUME`。`main_con<M>` 的 `M::cont<Bitmap, Out>` 只决定全局续跑。
 `fork`、组合适配器与 `pipe_view` 见 [README 的 Pipe 章节](README.md#pipemeta_pipe)。
 
@@ -412,7 +421,8 @@ pipe 有独立的 `META_PIPE_BUDGET`（默认 64，范围 1..255）、调度寄�
 
 ## 20. skip / yield / stop 决定
 
-窗口函数必须返回 `u64`，可以用 `meta_stream64::ops::skip(U)`（不接收、不观察，仍推进并消费）、
+窗口函数必须返回 `u64`，可以用 `meta_stream64::ops::skip(U)`（清当前窗口的 `REC` / `OBS`，
+保留推进和消费门位；要跳过接收与回调，分别在 `pre_rec` 和结束窗口清相应的位）、
 `ops::yield(U)`（默认门位）或 `ops::stop(U)`（清 `CONT`、`REC`、`GEN`）构造指令。
 普通 looper 的回调返回 `meta_states::stop_t`（如返回 `meta_states::stop()`）会结束本次回调展开并返回该结果；
 `skip_t` 和 `yield_t` 不会改写窗口门位。pipe 回调使用 `meta_ios` 中对应的标签。

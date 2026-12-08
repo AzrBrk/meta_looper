@@ -54,13 +54,11 @@ struct ignore_reference{
     if constexpr (W == 1) // after generator execution
     {
       if constexpr(std::is_reference_v<meta_loop::meta_produce_t<obj>>){//at W1 obj = executed generator, if generator is to output a reference type
-        constexpr auto gates = (L >> meta_core64::lw::gates_shift) & 0xff;
-        constexpr auto turn_off_obs_rec = gates & ~(meta_core64::gates::obs | meta_core64::gates::rec);
-        //at W2 turn off receiver, do not communicate, by turning off the receiver, it will not calculate the offset of reference type, which is ill-legel in cpp
-        //delay instruction gates triggered in W1, works at W2.,obs off, the lambda is not invoked where there is reference type.
-        constexpr meta_core64::u16 delay_instruction_at_w2 = 0b10101 | (turn_off_obs_rec << 5);
-
-        return (U | (u64{1} << reference_mark_shft)) & ~0xffff | delay_instruction_at_w2;
+        constexpr auto gates = static_cast<u8>(meta_core64::lw::gates_v(L) &
+                                               ~meta_core64::gates::rec);
+        // Skip the receive so the layout never computes an offset for a reference.
+        return meta_stream64::ops::delay_gates(U | reference_mark_mask, 2, gates,
+                                               false, false);
       }
     }
     if constexpr (W == 3){//after receiver executed(/or not executed)
@@ -68,10 +66,13 @@ struct ignore_reference{
                                                                                     //and calculate the offset in alignment, offered by its::value
       constexpr u8 read_bits = static_cast<u8>((U >> reject_bits_shift) & 0xff);
       static_assert(meta_core64::lw::pos_v(L) < 8);
-      constexpr bool has_reference_mark = (U & reference_mark_mask) == 0;
-      constexpr u8 reject_judge = has_reference_mark << meta_core64::lw::pos_v(L);
+      constexpr bool observe = (U & reference_mark_mask) == 0;
+      constexpr u8 reject_judge = observe << meta_core64::lw::pos_v(L);
       constexpr u8 reject_bits = static_cast<u8>(read_bits | reject_judge);
-      return meta_stream64::ops::yield(( U & clear_reject_mask) | (u64{ offset} << offset_shift) | (u64{ reject_bits} << reject_bits_shift));
+      return meta_stream64::ops::with_obs(
+          (U & clear_reject_mask) | (u64{offset} << offset_shift) |
+              (u64{reject_bits} << reject_bits_shift),
+          observe);
     }
     return U;
   }();

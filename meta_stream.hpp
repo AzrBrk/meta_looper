@@ -80,9 +80,11 @@ constexpr u64 node_seed_U(bool flush) noexcept {
 template <window_fn_t Fn, bool Advance, bool Flush>
 struct node_con_t {
   static constexpr bool flush = Flush;
+  using stream = meta_stream64::stream_cond64<Fn>;
+
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
-    u64 w = meta_stream64::stream_cond64<Fn>::template value<Window, L, U, Obj>;
+    u64 w = stream::template value<Window, L, U, Obj>;
     if constexpr (!Advance) {
       w = meta_stream64::ops::with_gen(w, false);
     }
@@ -92,6 +94,14 @@ struct node_con_t {
     // no undo is needed here anymore.
     return w;
   }();
+
+  template <u8 Window, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u64 pipe_request = stream::template request<Window, L, U, Obj>;
+
+  template <u8 Window, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u8 pipe_drop_gates = static_cast<u8>(
+      meta_stream64::details::drop_mask<Window, Obj>(L, U) |
+      (Advance ? u8{0} : gates::gen));
 };
 
 template <window_fn_t Con>
@@ -300,30 +310,46 @@ inline constexpr u64 fold_seed = fold_has_value_bit;
 // Both signals are bits of the fold word (pipe_control::fold_bits):
 //   DIED      upstream is gone -> the node stops (cont/rec/gen cleared, OBS kept
 //             so a flush round is still visible to the callback).
-//   !HAS_VALUE upstream is alive but produced nothing this round (a filter
-//             swallowed) -> skip receiving AND observing while staying alive, so
-//             the swallowed value neither reaches the receiver nor fires a
-//             callback.
+//   !HAS_VALUE upstream produced nothing -> skip default receive and observation.
+//             Explicit gates still apply.
 template <meta_loop64::window_condition_t Con, u64 Fold>
 struct node_step_cond {
   static constexpr bool has_value = pipe_control::fold_has_value(Fold);
   static constexpr bool upstream_died = pipe_control::fold_died(Fold);
+  using fn = typename Con::function;
 
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
-    u64 w = Con::function::template value<Window, L, U, Obj>;
-    // A swallowed value (filter, or upstream died without a flush) never
-    // reaches the receiver nor fires a callback.
-    if constexpr (!has_value && Window == 2) {
-      w = meta_stream64::ops::with_rec(w, false);
-      w = meta_stream64::ops::with_obs(w, false);
+    if constexpr (requires { fn::template pipe_request<Window, L, U, Obj>; })
+      return fn::template pipe_request<Window, L, U, Obj>;
+    else
+      return fn::template value<Window, L, U, Obj>;
+  }();
+
+  template <u8 Window, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u8 stream_drop_gates = [] {
+    if constexpr (requires { fn::template pipe_drop_gates<Window, L, U, Obj>; })
+      return fn::template pipe_drop_gates<Window, L, U, Obj>;
+    else
+      return u8{0};
+  }();
+
+  template <u8 Window, u16 Seed, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u8 post_drop_gates = [] {
+    u8 drop = stream_drop_gates<Window, L, U, Obj>;
+    if constexpr (!has_value && (Window == 2 || Window == 3)) {
+      constexpr u16 mail = uw::mail_v(U);
+      // A non-rebuilding instruction (e.g. TIMER) keeps the seed's gate request.
+      constexpr u16 gate_mail = select16(isa::d_rebuild_v(isa::decode(mail)),
+                                         mail, Seed);
+      constexpr u8 explicit_gates = select8(isa::is_nop(gate_mail), u8{0},
+                                           isa::d_gates_v(isa::decode(gate_mail)));
+      constexpr u8 defaults = Window == 2 ? gates::rec | gates::obs : gates::obs;
+      drop |= static_cast<u8>(defaults & ~explicit_gates);
     }
-    // Upstream died: die at the round tail, AFTER the window-2 receive, so a
-    // flushed value is still received before this node stops.
-    if constexpr (upstream_died && Window == 3) {
-      w = meta_stream64::ops::stop(w);
-    }
-    return w;
+    if constexpr (upstream_died && Window == 3)
+      drop |= gates::stop_mask;
+    return drop;
   }();
 };
 
@@ -334,8 +360,8 @@ struct pipe_node_step {
   static constexpr bool fold_has_value_ = pipe_control::fold_has_value(Fold);
   static constexpr bool upstream_died_ = pipe_control::fold_died(Fold);
 
-  using st = meta_loop64::step<
-      meta_loop64::state<L, U, Rec, Gen, node_step_cond<Con, Fold>>>;
+  using cond = node_step_cond<Con, Fold>;
+  using st = meta_loop64::step<meta_loop64::state<L, U, Rec, Gen, cond>>;
 
   // Death depends solely on the con clearing CONT.
   static constexpr bool just_died = !st::cont;
@@ -347,10 +373,8 @@ struct pipe_node_step {
 
   static constexpr bool has_produce = exp_utilities::has_type<typename st::next::rec>;
 
-  // Emit downstream this round: a live round that received (and left EMIT armed),
-  // or a dying round that left FLUSH armed (wait-for-end). `HAS_VALUE && cont` is
-  // the "received" signal: for the standard cons REC is dropped only together
-  // with CONT (stream stop_mask) or by the !HAS_VALUE branch above.
+  // A live node can emit when upstream produced this round; an explicit
+  // receive without new input only updates local state. A dying node may flush.
   static constexpr bool emitted =
       has_produce &&
       ((fold_has_value_ && st::cont && emit_flag) || (just_died && flush_flag));
@@ -358,9 +382,16 @@ struct pipe_node_step {
   using node = pipe_node<Con, st::next::L, st::next::U, typename st::next::rec>;
   using rec_out = typename st::next::rec;
   using gen_out = typename st::next::gen;
-  // The con's own OBS (pre_rec) AND its own CONT (post_rec, before the engine's
-  // upstream-death -> stop). A dying flush round observes; a user stop does not.
-  static constexpr bool observed = st::obs && (st::cont || upstream_died_);
+  static constexpr bool observed = [] {
+    if constexpr (upstream_died_ && !st::halt2 && st::w3::staged) {
+      // Only bypass the pipe's own stop, not a stop already requested in W3.
+      constexpr u8 stream_drop =
+          cond::template stream_drop_gates<3, st::L3, st::R3, typename st::rec1>;
+      return st::obs && (lw::gates_v(st::w3::applied) & ~stream_drop & gates::cont) != 0;
+    } else {
+      return st::observed;
+    }
+  }();
 
   // What the next node (closer to the output) sees from this one.
   static constexpr u64 fold_out = pipe_control::fold_bits(emitted, just_died);

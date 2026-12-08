@@ -119,11 +119,11 @@ struct last_round_condition {
             meta_objects::meta_object_t Obj>
   static constexpr meta_core64::u64 value = [] {
     meta_core64::u64 w = meta_stream64::ops::yield(U);
+    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
     if constexpr (Window == meta_states::pre_rec_exec) {
-      const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
-      // Observe the Nth round (pos == N-1); stop once pos reaches N.
-      w = meta_stream64::ops::with_obs(w, pos + 1 == N);
       if (pos >= N) w = meta_stream64::ops::stop(w);
+    } else if constexpr (Window == meta_states::post_rec_exec) {
+      w = meta_stream64::ops::with_obs(w, pos + 1 == N);
     }
     return w;
   }();

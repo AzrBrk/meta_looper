@@ -113,11 +113,10 @@ constexpr u64 settle(u64 looper, u64 user_word) noexcept {
 // ===== f_delay_gates: a gate pulse staged for a window of this round =====
 inline constexpr u16 mail_nop = isa::encode(isa::f_nop, 0);
 
-// A delay instruction reaching its stage window IS that window's pulse; one
-// staged for a later window must leave its staging window alone (NOP pulse).
-constexpr u16 settled_mail(u16 mail, u8 window) noexcept {
+// A request to stage a future pulse leaves the current window's seed in force.
+constexpr u16 settled_mail(u16 mail, u8 window, u16 seed = mail_nop) noexcept {
   const bool future = isa::is_delay(mail) && (isa::delay_stage(mail) > window);
-  return meta_core64::select16(future, mail_nop, mail);
+  return meta_core64::select16(future, seed, mail);
 }
 
 // The pending delay covers `window` once its stage window is reached (a stage
@@ -180,9 +179,28 @@ struct window_exchange<true, Negotiate, Window, Seed, Looper, PrevRequest, Obj,
   static constexpr u64 seed_word = uw::with_mail(PrevRequest, Seed);
   static constexpr u64 request =
       meta_core64::communicate<Looper, seed_word, Obj, Fn>();
-  static constexpr u16 settled = settled_mail(uw::mail_v(request), Window);
+  static constexpr u16 settled = settled_mail(uw::mail_v(request), Window, Seed);
   static constexpr u64 word    = uw::with_mail(request, settled);
-  static constexpr u64 looper  = settle(Looper, settled);
+  static constexpr u64 applied = [] {
+    // A negotiated request composes with the delay's gate pulse, not with the
+    // gates inherited from the previous window. An accepted seed is applied once.
+    constexpr u64 base = isa::is_delay(Seed) && Seed != settled
+                             ? settle(Looper, Seed)
+                             : Looper;
+    return settle(base, settled);
+  }();
+  static constexpr u64 looper = [] {
+    // A condition may constrain effective gates without replacing the request.
+    if constexpr (requires {
+                    Fn::template post_drop_gates<Window, Seed, Looper, word, Obj>;
+                  }) {
+      constexpr u8 drop =
+          Fn::template post_drop_gates<Window, Seed, Looper, word, Obj>;
+      return lw::with_gates(applied, static_cast<u8>(lw::gates_v(applied) & ~drop));
+    } else {
+      return applied;
+    }
+  }();
   static constexpr bool staged = true;
 };
 
@@ -315,22 +333,11 @@ struct step {
   // whose pre_rec window never ran stays forward.
   static constexpr bool fwd_ = !enter2 || (g2 & gates::fwd) != 0;
   static constexpr bool swap_ = !fwd_ && cont;
-  // Gates that carry this round's callback decision. They are pre_rec's when it
-  // ran; a round truncated by G_FINISH (or one whose pre_rec window is covered
-  // by a non-communicating f_delay_gates instruction) has no pre_rec handshake,
-  // so the window that ended the round supplies them instead.
-  //
-  // Truncation is an instantiation-saving device: it must never change what the
-  // round asks the callback to do. OBS + CONT decide whether for_each /
-  // for_each_forward runs the callback, CONSUME decides whether for_each_forward
-  // takes an argument, and only the round's own gate byte can clear them
-  // (AGENTS.md rule 10).
-  static constexpr u8 decide_g = enter2 ? g2 : final_g;
-  // Raw OBS, before the post_rec CONT gate. The pipe uses this so a dying flush
-  // round (UpstreamDied clears CONT in post_rec) is still observed.
-  static constexpr bool obs = (decide_g & gates::obs) != 0;
+  // The ending window decides observation, including when FINISH cuts the
+  // round short or the window settles preloaded gates without a handshake.
+  static constexpr bool obs = (final_g & gates::obs) != 0;
   static constexpr bool observed = obs && cont;
-  static constexpr bool consume = (decide_g & gates::consume) != 0;
+  static constexpr bool consume = ((enter2 ? g2 : final_g) & gates::consume) != 0;
 
   // Accounting happens once per round, from the window that actually ended it.
   // G_FINISH and G_FORWARD are one-shot: both are consumed at the round tail.

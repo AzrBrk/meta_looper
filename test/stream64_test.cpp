@@ -22,7 +22,7 @@ consteval bool pre_gen_delay() {
   static_assert((uw::mail_v(w0) >> 3 & 0xFF) == (gates::defaults & ~gates::gen));
   // 第二轮：GEN 恢复
   constexpr u64 w1 = stream_cond64<>::value<0, L(1), U, gen1>;
-  static_assert((uw::mail_v(w1) >> 3 & 0xFF) == gates::defaults);
+  static_assert(lw::gates_v(apply(L(1), uw::mail_v(w1))) == gates::defaults);
   return true;
 }
 static_assert(pre_gen_delay());

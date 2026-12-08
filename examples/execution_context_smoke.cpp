@@ -376,6 +376,43 @@ void check_yield_to() {
     throw std::runtime_error("nested yieid_to did not return to main()");
   }
 }
+void check_yield_for() {
+  using namespace meta_execution;
+
+  auto memory = std::make_unique<aligned_buffer<64 * 1024>>();
+  stack_arena arena{memory->bytes.data(), memory->bytes.size()};
+  int received = 0;
+  std::unique_ptr<int> payload;
+
+  plain_fiber worker{arena, [&](plain_fiber& self) {
+    received = self.yield_for<int>();
+    payload = self.yield_for<std::unique_ptr<int>>();
+  }};
+
+  if (!worker.resume() || received != 0) {
+    throw std::runtime_error("fiber did not suspend waiting for int");
+  }
+
+  const auto expect_rejected = [&](auto attempt) {
+    try {
+      attempt();
+    } catch (const std::logic_error&) {
+      if (!worker.finished() && received == 0) return;
+    }
+    throw std::runtime_error("invalid resume did not preserve the wait");
+  };
+
+  expect_rejected([&] { worker.resume(); });
+  expect_rejected([&] { worker.resume_with(42L); });
+
+  if (!worker.resume_with(42) || received != 42 || payload) {
+    throw std::runtime_error("int was not delivered before the second wait");
+  }
+  if (worker.resume_with(std::make_unique<int>(7)) ||
+      !worker.finished() || !payload || *payload != 7) {
+    throw std::runtime_error("move-only value was not delivered");
+  }
+}
 
 }  // namespace
 
@@ -526,5 +563,6 @@ int main() {
 
   check_bound_entries();
   check_yield_to();
+  check_yield_for();
   std::puts("execution_context_smoke: ok");
 }
