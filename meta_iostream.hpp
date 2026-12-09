@@ -534,6 +534,32 @@ using index_sequence_istream =
                     index_sequence_istream_detail::dec_index_f<Len>,
                     end_of_ret<index_sequence_istream_detail::ret_index<Len>>>;
 
+namespace finite_istream_detail {
+// Match built-in generator states, not arbitrary objects that expose length.
+template <meta_objects::meta_object_t Obj>
+inline constexpr bool next_is_non_eol = false;
+
+template <std::size_t I, bool Forward, class Payload, class TL, bool Direction>
+inline constexpr bool next_is_non_eol<meta_ret_object<
+    basic_istream_detail::is_list_iter<I, Forward, Payload>,
+    basic_istream_detail::list_iter_advance_f<TL, Direction>,
+    end_of_ret<basic_istream_detail::list_ret_f>>> = [] {
+  using cursor = basic_istream_detail::is_list_iter<I, Forward, Payload>;
+  if constexpr (cursor::length > 1) {
+    // An explicit end_of_list element stops the stream before the cursor ends.
+    return !exp_utilities::eol<get_type<typename cursor::next>>;
+  } else {
+    return false;
+  }
+}();
+
+template <std::size_t Remaining, std::size_t Len>
+inline constexpr bool next_is_non_eol<meta_ret_object<
+    index_sequence_istream_detail::index_counter<Remaining>,
+    index_sequence_istream_detail::dec_index_f<Len>,
+    end_of_ret<index_sequence_istream_detail::ret_index<Len>>>> = Remaining > 1;
+}  // namespace finite_istream_detail
+
 namespace repeat_istream_detail {
 template <class this_obj>
 using ret_self = typename this_obj::template at<0>;

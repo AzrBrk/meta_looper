@@ -95,6 +95,12 @@ static_assert(pc::done(pc::done_value(pc::make(pc::phase_run, 0, 1))));
 static_assert(pipe3::type::index_v == 4, "final view index = rounds run");
 
 namespace c64 = meta_core64;
+using default_source_node = meta_stream_details::pipe_node_step<
+    node_con<meta_stream64::unchanged, true>,
+    c64::lw::make(0, 0, 0, 0, 1), 0, meta_iterator, idx3, pc::fold_seed>;
+static_assert(!default_source_node::st::w1::staged);
+static_assert(default_source_node::st::w2::staged &&
+              default_source_node::st::w3::staged);
 namespace ops = meta_stream64::ops;
 
 struct forward_the_flush {

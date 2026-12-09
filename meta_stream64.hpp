@@ -16,7 +16,7 @@
 // ============================================================================
 
 #include "meta_core64.hpp"
-#include "meta_objects.hpp"
+#include "meta_iostream.hpp"
 
 namespace meta_stream64 {
 
@@ -262,11 +262,18 @@ constexpr u64 override_gates(u64 word, u8 g) noexcept {
 }  // namespace details
 
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
-template <window_fn_t Fn = unchanged>
+template <window_fn_t Fn = unchanged, bool Advance = true>
 struct stream_cond64 {
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 request = [] {
     using namespace meta_core64;
+    if constexpr (Advance && Window == 0 && std::same_as<Fn, unchanged>) {
+      if constexpr (lw::pos_v(L) != 0 && lw::t0_v(L) == 0 &&
+                    lw::t1_v(L) == 0 &&
+                    meta_iostream::finite_istream_detail::next_is_non_eol<Obj>) {
+        return ops::delay_gates(U, 1, gates::defaults, false, false);
+      }
+    }
     u64 word = Fn::template value<Window, L, U, Obj>;
     // Self-owned 8-bit state block: the user Fn cannot write it. We re-read the
     // block from U (the entry seed carried it in; the wrapper is the only writer

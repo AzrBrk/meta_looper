@@ -32,6 +32,13 @@ static_assert(std::is_same_v<typename R<meta_istream_list<A>>::type::to_t,
 static_assert(std::is_same_v<typename R<meta_istream_list<>>::type::to_t,
                              exp_list<>>);
 
+// An explicit sentinel still stops before the cursor runs out in either direction.
+using stop_at_eol = exp_list<A, exp_utilities::literal_types::end_of_list, B>;
+static_assert(std::is_same_v<R<meta_istream<stop_at_eol>>::type::to_t,
+                             exp_list<A>>);
+static_assert(std::is_same_v<R<meta_istream<stop_at_eol, false>>::type::to_t,
+                             exp_list<B>>);
+
 // ---- direction = false walks from the last element ----
 static_assert(std::is_same_v<
     typename R<meta_istream<exp_list<A, B, C, D>, false>>::type::to_t,
