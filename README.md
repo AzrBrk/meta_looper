@@ -265,8 +265,9 @@ static_assert(exp_utilities::exp_size<p::type::branch_t> == 3);
 
 ### 对齐范围接口
 
-以下说明的是布局 API。当前提交在 GCC 13 上有类型列表流的产出回归，
+以下说明的是布局 API。GCC 13/14 上 `meta_istream` 的产出不符合预期；
 依赖该流生成布局的示例可能在 `field_size` 或 `aligned_offset_stream` 处编译失败。
+版本说明见[编译示例](#编译示例)。
 
 布局的对齐边界是第一个模板参数（与 `meta_aligned_iterator<Alignment>` 一致）：
 `0`（默认）每格按 `alignof(Ty)` 对齐、末尾按最大类型对齐收尾；给 2 的幂则所有
@@ -644,7 +645,7 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 
 这一形态取代了旧的 `meta_istream`（每轮 `pop_front`，把尾巴重拼成一个更短的 `exp_list`），
 也顺带吃掉了原来那个未被使用的 `meta_bistream`（它的游标思路就是新实现）。同一条
-`run<stream_states_co<>, meta_iterator, ...>` 负载的实测（GCC 16.2，`-std=c++23
+`run<stream_states_co<>, meta_iterator, ...>` 负载的历史实测（GCC 16.2，`-std=c++23
 -fsyntax-only`，取 2-3 次最好值）：
 
 | 列表长度 | 旧 `pop_front` | 新游标（`exp_select_from`） | 新游标（`__type_pack_element`） |
@@ -655,6 +656,48 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 
 差距随列表长度放大；短列表（个位数元素，如 `pipe_smoke` / `composition_smoke` 里的用例）
 基本持平（±5% 以内，落在噪声范围）。
+
+#### 当前编译成本与 `f_delay_gates`
+
+2026-12-09 在 Linux x86-64（AMD EPYC 9V74、GCC 16.2.0）重测
+[`bench/istream_compile_bench.cpp`](bench/istream_compile_bench.cpp)：向 `meta_iterator`
+送入预先生成的 N 个不同类型，保留默认 chunk 长度 64，不生成目标代码。每种配置串行
+交错跑三次，表中为墙钟时间 / GNU `time` 峰值 RSS（各取中位数），不是上表的模板实例化内存。
+
+| 列表长度 | 全握手（显式空 Fn） | 默认条件（自动跳过 `post_gen`） | 手动跳过 `post_gen` 至 `post_rec` |
+|---:|---:|---:|---:|
+| 256 | 2.11 s / 370.7 MiB | 2.01 s / 355.8 MiB | 1.29 s / 289.6 MiB |
+| 1024 | 7.67 s / 1219.4 MiB | 7.18 s / 1159.6 MiB | 4.82 s / 882.7 MiB |
+| 2048 | 16.21 s / 2622.7 MiB | 15.36 s / 2498.7 MiB | 10.58 s / 1947.9 MiB |
+
+自动路径节省 **4.7–6.4% 时间、4.0–4.9% RSS**；手动用 `keep=1` 跳过本轮剩余握手，
+节省 **34.7–38.9% 时间、21.9–27.6% RSS**。`stream_states_co<>` 和推进源的默认 `node_con`
+只在内建 `meta_istream` / `index_sequence_istream` 能证明下一产物非 EOL 时自动跳过
+`post_gen`；首轮初始化与终止轮的 EOL 检查照常执行。手动 `keep=1` 是本基准特有的对照，
+不是默认行为：两个接收窗口的规则（例如接收器计时器、pipe 空轮和上游停止）仍需保留。
+计时不含回调展开；另用 `N=70` 和 `-DBENCH_VERIFY` 验证了跨 chunk 的 `for_each` 回调顺序。
+详见 [looper 说明 §12.5](meta_states_looper.md#125-f_delay_gates把门位脉冲预置到本轮某个窗口)。
+
+在仓库根目录复测（`CXX` 指向 GCC 16.2，修改 `n` 切换长度；`BENCH_DELAY=0/1/2` 对应表中三列）：
+
+```sh
+tmp=$(mktemp -d)
+n=1024
+awk -v n="$n" 'BEGIN {
+  for (i=0; i<n; ++i) printf "%selement<%d>", i ? ",\n" : "", i
+  print ""
+}' > "$tmp/istream_compile_input.inc"
+for rep in 0 1 2; do
+  for offset in 0 1 2; do
+    mode=$(( (rep + offset) % 3 ))
+    /usr/bin/time -f "mode=$mode %e s %M KiB" "${CXX:-g++}" \
+      -std=c++23 -Wall -Wextra -pedantic-errors -fsyntax-only -I. -I"$tmp" \
+      -DBENCH_DELAY="$mode" bench/istream_compile_bench.cpp
+  done
+done
+rm -f "$tmp/istream_compile_input.inc"
+rmdir "$tmp"
+```
 
 ## 函数绑定与函数链：`function_binder` / `function_series`
 
@@ -1129,6 +1172,10 @@ MSVC 写 `class std::basic_string<...>`。**跨编译器比对字符串的地方
 
 ## 编译示例
 
+**GCC 请使用 16.2**（下方 `g++` 需指向该版本）。同一份
+[`meta_istream` 回归用例](test/istream64_test.cpp)在 GCC 13.3、14.2 上出现产出类型断言失败，
+在 GCC 16.2.0 和 Clang 18.1.3 上通过。这只验证了该用例，不代表 Clang 的最低支持版本。
+
 ```sh
 g++ -std=c++23 -O0 -I. -o smoke test/looper64_test.cpp && ./smoke
 g++ -std=c++23 -O0 -I. -o pipe test/pipe64_test.cpp && ./pipe
@@ -1137,7 +1184,7 @@ g++ -std=c++23 -O2 -I. -o type_name examples/type_name_smoke.cpp && ./type_name
 ```
 
 `examples/` 中还有对齐范围、binder / series、WinAPI 和执行上下文用例。
-在 GCC 13 上，`type_safe_aligned_smoke`、`function_binder_smoke`、
+在受上述问题影响的 GCC 版本上，`type_safe_aligned_smoke`、`function_binder_smoke`、
 `function_series_smoke`、`meta_abi_range_smoke` 和 `execution_context_smoke`
 目前受上述对齐布局实例化失败影响。
 `abi_switch_smoke` 仅用于 Windows x64，需和 `assemble/abi_switch_win64.s`、

@@ -9,6 +9,7 @@ using namespace meta_iostream;
 // 初始化过的 generator，advance 后 produce 为 eol
 using gen1     = index_sequence_istream<1>;
 using gen1_adv = meta_invoke<gen1>;
+using gen3 = index_sequence_istream<3>;
 // 计时器：1 次机会，用掉后 timer 为 false
 using timer1     = to_timer<meta_empty_o, 1>;
 using timer1_used = meta_invoke<timer1>;
@@ -26,6 +27,17 @@ consteval bool pre_gen_delay() {
   return true;
 }
 static_assert(pre_gen_delay());
+
+using finite_list = meta_invoke<meta_istream_list<int, char, double>>;
+constexpr u16 skip_post_gen = isa::delay(1, gates::defaults, false, false);
+static_assert(uw::mail_v(stream_cond64<>::value<0, L(1), U, gen3>) ==
+              skip_post_gen);
+static_assert(uw::mail_v(stream_cond64<>::value<0, L(1), U, finite_list>) ==
+              skip_post_gen);
+static_assert(isa::is_nop(uw::mail_v(
+    stream_cond64<>::value<0, L(1), U, meta_repeat_istream<int>>)));
+static_assert(isa::is_nop(uw::mail_v(
+    stream_cond64<>::value<0, lw::with_t0(L(1), 1), U, gen3>)));
 
 consteval bool empty_generator() {
   constexpr u64 w = stream_cond64<>::value<0, L(5), U, meta_empty_o>;
@@ -61,7 +73,7 @@ struct stopper {
 };
 
 consteval bool user_stop_kept() {
-  constexpr u64 w = stream_cond64<stopper>::value<0, L(3), U, gen1>;
+  constexpr u64 w = stream_cond64<stopper>::value<0, L(3), U, gen3>;
   static_assert((uw::mail_v(w) >> 3 & 0xFF) == gates::obs);
   return true;
 }

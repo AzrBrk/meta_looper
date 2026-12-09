@@ -285,6 +285,16 @@ struct no_receive_this_round {
 这样 `pre_rec` 的 `communicate` 不会实例化，接收器这一轮不执行，`CONSUME` / `OBS`
 仍按预置的门位记账。
 
+### 内建有限流的默认快速路径
+
+`stream_states_co<>` 和 pipe 中负责推进生成器的默认 `node_con` 在 `pre_gen` 确认下一
+个产物不是 EOL 后，会仅对 `post_gen` 预置默认门位（`keep=0`、`communicate=0`）。
+目前只识别 `meta_istream`（含反向）和 `index_sequence_istream` 的内建游标；列表中
+显式出现的 `end_of_list` 仍会提前停流。不根据任意元对象的 `length` 推断 EOL。
+
+首轮、可能结束的轮次、有活跃门位计时器的轮次，以及带用户条件 Fn 的流保持正常握手。
+两个接收窗口始终保留原有握手，接收器计时器、pipe 空轮和上游停止仍按原规则处理。
+
 ## 13. 可运行的有限流示例
 
 ```cpp

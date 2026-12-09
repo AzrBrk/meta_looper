@@ -80,7 +80,7 @@ constexpr u64 node_seed_U(bool flush) noexcept {
 template <window_fn_t Fn, bool Advance, bool Flush>
 struct node_con_t {
   static constexpr bool flush = Flush;
-  using stream = meta_stream64::stream_cond64<Fn>;
+  using stream = meta_stream64::stream_cond64<Fn, Advance>;
 
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
