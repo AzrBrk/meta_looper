@@ -174,12 +174,8 @@ template <class State>
 struct meta_states_looper_state {};
 
 // ============================================================================
-// One round: the four-window step, built on meta_loop64::step (each entered
-// window runs meta_core64::communicate; a G_FINISH truncates the remaining
-// windows at instantiation time, so their handshakes never happen). An
-// f_delay_gates instruction staged in one window can cover a later window of
-// the same round and skip its handshake; that pending slot (one u16 + one bool)
-// lives in meta_loop64::step, so it is round-local by construction.
+// One round uses meta_loop64::step. G_FINISH truncates the remaining windows;
+// f_delay_gates can skip negotiations in this round or the next.
 // Both are instantiation savings only: observe_ / consume_ still come from the
 // round's own gate byte (AGENTS.md rule 10).
 // It exposes the same names the chunked driver depends on: continue_ /

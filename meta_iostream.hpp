@@ -539,6 +539,28 @@ namespace finite_istream_detail {
 template <meta_objects::meta_object_t Obj>
 inline constexpr bool next_is_non_eol = false;
 
+template <class T>
+using sentinel = std::bool_constant<exp_utilities::eol<T>>;
+template <class>
+using not_sentinel = std::false_type;
+
+template <class Payload>
+inline constexpr bool has_no_sentinel = [] {
+  using list = exp_utilities::to_exp_list_t<Payload>;
+  return std::is_same_v<typename list::template for_each<sentinel>,
+                        typename list::template for_each<not_sentinel>>;
+}();
+
+// Zero also denotes an input for which no full-round plan can be proven.
+template <meta_objects::meta_object_t Obj>
+inline constexpr std::size_t planned_rounds = 0;
+
+template <class TL, bool Direction>
+inline constexpr std::size_t planned_rounds<meta_istream<TL, Direction>> = [] {
+  using payload = typename basic_istream_detail::list_iter_advance_f<TL, Direction>::payload_t;
+  return has_no_sentinel<payload> ? exp_utilities::exp_size<payload> : 0;
+}();
+
 template <std::size_t I, bool Forward, class Payload, class TL, bool Direction>
 inline constexpr bool next_is_non_eol<meta_ret_object<
     basic_istream_detail::is_list_iter<I, Forward, Payload>,
@@ -553,11 +575,25 @@ inline constexpr bool next_is_non_eol<meta_ret_object<
   }
 }();
 
+template <std::size_t I, bool Forward, class Payload, class TL, bool Direction>
+inline constexpr std::size_t planned_rounds<meta_ret_object<
+    basic_istream_detail::is_list_iter<I, Forward, Payload>,
+    basic_istream_detail::list_iter_advance_f<TL, Direction>,
+    end_of_ret<basic_istream_detail::list_ret_f>>> =
+    has_no_sentinel<Payload>
+        ? basic_istream_detail::is_list_iter<I, Forward, Payload>::length : 0;
+
 template <std::size_t Remaining, std::size_t Len>
 inline constexpr bool next_is_non_eol<meta_ret_object<
     index_sequence_istream_detail::index_counter<Remaining>,
     index_sequence_istream_detail::dec_index_f<Len>,
     end_of_ret<index_sequence_istream_detail::ret_index<Len>>>> = Remaining > 1;
+
+template <std::size_t Remaining, std::size_t Len>
+inline constexpr std::size_t planned_rounds<meta_ret_object<
+    index_sequence_istream_detail::index_counter<Remaining>,
+    index_sequence_istream_detail::dec_index_f<Len>,
+    end_of_ret<index_sequence_istream_detail::ret_index<Len>>>> = Remaining;
 }  // namespace finite_istream_detail
 
 namespace repeat_istream_detail {

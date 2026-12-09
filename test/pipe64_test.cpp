@@ -167,7 +167,7 @@ static_assert(observed_rounds<timed_pipe<true>>() == (1u << 2));
 struct stop_on_flush {
   template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
   static constexpr c64::u64 value =
-      W == 3 && c64::lw::pos_v(L) == 3 ? ops::stop(U) : ops::yield(U);
+      W == 3 && pipe_upstream_died(U) ? ops::stop(U) : ops::yield(U);
 };
 
 using flush_source = meta_pipe<idx3>::all_to<meta_iterator, wait_for_end_advance_con<>>;
@@ -176,6 +176,37 @@ using stopped_flush = flush_source::run<meta_iterator, node_con<stop_on_flush>>;
 static_assert(observed_rounds<observed_flush>() == (1u << 3));
 static_assert(observed_rounds<stopped_flush>() == 0);
 static_assert(std::is_same_v<stopped_flush::type::to_t, ic2>);
+
+struct count_from_flush {
+  template <class Input> requires (!no_arguments<Input>)
+  using initialize = Input;
+
+  template <class Count, class Input>
+  using apply = std::integral_constant<std::size_t, Count::value + 1>;
+};
+
+struct drain_after_flush {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    if constexpr (W == 3) {
+      return ops::with_obs(ops::yield(U),
+                           pipe_upstream_died(U) && initialized_meta_object_t<Obj>);
+    } else if constexpr (W == 2 && pipe_upstream_died(U) &&
+                         initialized_meta_object_t<Obj>) {
+      if constexpr (meta_produce_t<Obj>::value == 3)
+        return ops::stop(U);
+      else
+        return ops::gates(U, c64::gates::defaults);
+    } else {
+      return ops::yield(U);
+    }
+  }();
+};
+
+using drained_flush = flush_source::run<meta_object<count_from_flush>,
+                                        node_con<drain_after_flush, false, false>>;
+static_assert(observed_rounds<drained_flush>() == ((1u << 3) | (1u << 4)));
+static_assert(drained_flush::type::to_t::value == 3);
 
 struct tick_on_receive {
   template <class Count, class...>

@@ -110,12 +110,13 @@ constexpr u64 settle(u64 looper, u64 user_word) noexcept {
   return meta_core64::apply(looper, uw::mail_v(user_word));
 }
 
-// ===== f_delay_gates: a gate pulse staged for a window of this round =====
+// ===== f_delay_gates: a gate pulse staged for a window =====
 inline constexpr u16 mail_nop = isa::encode(isa::f_nop, 0);
 
 // A request to stage a future pulse leaves the current window's seed in force.
 constexpr u16 settled_mail(u16 mail, u8 window, u16 seed = mail_nop) noexcept {
-  const bool future = isa::is_delay(mail) && (isa::delay_stage(mail) > window);
+  const bool future = isa::is_delay(mail) &&
+                      (isa::delay_next_round(mail) || isa::delay_stage(mail) > window);
   return meta_core64::select16(future, seed, mail);
 }
 
@@ -151,6 +152,46 @@ constexpr u16 next_delay_mail(u16 staged_mail, bool staged,
 constexpr bool next_delay_has(u16 mail, bool staged, bool has_pending,
                               u8 window) noexcept {
   return (staged || has_pending) && delay_survives(mail, true, window);
+}
+
+template <class S>
+inline constexpr u64 round_entry_word = [] {
+  using fn = typename S::fn;
+  if constexpr (requires {
+                  fn::template round_entry<S::L, S::U, typename S::rec,
+                                           typename S::gen>;
+                })
+    return fn::template round_entry<S::L, S::U, typename S::rec, typename S::gen>;
+  else
+    return S::U;
+}();
+
+template <class S>
+inline constexpr u16 round_delay = [] {
+  constexpr u16 mail = uw::mail_v(round_entry_word<S>);
+  if constexpr (isa::delay_next_round(mail)) {
+    static_assert(isa::valid(mail), "meta_loop64: invalid round-entry delay");
+    return isa::delay_local(mail);
+  } else {
+    return mail_nop;
+  }
+}();
+
+constexpr u64 stage_next_round(u64 word, u64 request, bool negotiated) noexcept {
+  const u16 mail = uw::mail_v(request);
+  return uw::with_mail(word, meta_core64::select16(
+      negotiated && isa::delay_next_round(mail), mail, uw::mail_v(word)));
+}
+
+constexpr bool staged_local_delay(u64 request, bool negotiated) noexcept {
+  const u16 mail = uw::mail_v(request);
+  return negotiated && isa::is_delay(mail) && !isa::delay_next_round(mail);
+}
+
+constexpr u64 finish_round(u64 looper, u8 final_g) noexcept {
+  const auto settled_gates = static_cast<u8>(final_g & ~(gates::finish | gates::fwd));
+  const u64 settled = lw::with_window(lw::with_gates(looper, settled_gates), 0);
+  return lw::with_pos(tick(settled), lw::pos_v(settled) + 1);
 }
 
 // One window of the round.
@@ -223,12 +264,14 @@ struct step {
   // a pending f_delay_gates instruction covers seeds with that instruction
   // instead of NOP. The pending slot is one u16 + one bool per round.
 
-  // window 0: pre_gen sees the generator. No delay can be pending on entry, so
-  // this window always negotiates.
+  // A carried delay becomes round-local at entry and can also seed window 0.
+  static constexpr u16 delay0 = round_delay<S>;
+  static constexpr bool has_delay0 = isa::is_delay(delay0);
+  static constexpr u16 seed0 = delay_seed(delay0, has_delay0, 0);
   static constexpr u64 L0 = lw::with_window(S::L, 0);
-  static constexpr u64 U0 = uw::with_mail(S::U, mail_nop);
-  using w0 =
-      window_exchange<true, true, 0, mail_nop, L0, U0, typename S::gen, cond>;
+  static constexpr u64 U0 = uw::with_mail(round_entry_word<S>, seed0);
+  using w0 = window_exchange<true, delay_negotiates(delay0, has_delay0, 0),
+                             0, seed0, L0, U0, typename S::gen, cond>;
   static constexpr u64 R0 = w0::word;
   static constexpr u64 L0a = w0::looper;
   static constexpr u8 g0 = lw::gates_v(L0a);
@@ -236,11 +279,11 @@ struct step {
   // Pending delay entering the next window: a freshly staged instruction
   // replaces the pending one; otherwise it survives only while it still waits
   // for its stage window, or when `keep` extends it to the rest of the round.
-  static constexpr bool staged0 =
-      w0::staged && isa::is_delay(uw::mail_v(w0::request));
+  static constexpr bool staged0 = staged_local_delay(w0::request, w0::staged);
   static constexpr u16 delay1 = next_delay_mail(uw::mail_v(w0::request), staged0,
-                                                u16{0});
-  static constexpr bool has_delay1 = next_delay_has(delay1, staged0, false, 0);
+                                                delay0);
+  static constexpr bool has_delay1 =
+      next_delay_has(delay1, staged0, has_delay0, 0);
 
   // G_CONTINUE is the master gate; G_FINISH ends the round at the window that
   // sets it (later windows are never entered, the bit is consumed at the round
@@ -271,8 +314,7 @@ struct step {
       static_cast<u8>(~meta_core64::select8(halt1, gates::stop_mask, u8{0}));
   static constexpr u8 g1 = static_cast<u8>(g1_raw & mask1);
 
-  static constexpr bool staged1 =
-      w1::staged && isa::is_delay(uw::mail_v(w1::request));
+  static constexpr bool staged1 = staged_local_delay(w1::request, w1::staged);
   static constexpr u16 delay2 =
       next_delay_mail(uw::mail_v(w1::request), staged1, delay1);
   static constexpr bool has_delay2 =
@@ -299,8 +341,7 @@ struct step {
   static constexpr bool fin2 = enter2 && (g2 & gates::finish) != 0;
   static constexpr bool enter3 = enter2 && !fin2;
 
-  static constexpr bool staged2 =
-      w2::staged && isa::is_delay(uw::mail_v(w2::request));
+  static constexpr bool staged2 = staged_local_delay(w2::request, w2::staged);
   static constexpr u16 delay3 =
       next_delay_mail(uw::mail_v(w2::request), staged2, delay2);
   static constexpr bool has_delay3 =
@@ -341,18 +382,50 @@ struct step {
 
   // Accounting happens once per round, from the window that actually ended it.
   // G_FINISH and G_FORWARD are one-shot: both are consumed at the round tail.
-  static constexpr u8 settled_gates =
-      static_cast<u8>(final_g & ~(gates::finish | gates::fwd));
   static constexpr u64 settled_base =
       enter3 ? L3a : (enter2 ? L2a : (enter1 ? L1a : L0a));
-  static constexpr u64 L3h = lw::with_gates(settled_base, settled_gates);
-  static constexpr u64 L4 =
-      lw::with_pos(lw::with_window(tick(L3h), 0), lw::pos_v(L3h) + 1);
+  static constexpr u64 L4 = finish_round(settled_base, final_g);
+  static constexpr u64 U4 = [] {
+    if constexpr (cont) {
+      u64 word = stage_next_round(R3, w0::request, w0::staged);
+      word = stage_next_round(word, w1::request, w1::staged);
+      word = stage_next_round(word, w2::request, w2::staged);
+      return stage_next_round(word, w3::request, w3::staged);
+    } else {
+      return R3;
+    }
+  }();
 
   // G_FORWARD off swaps the direction for the next round: Rec -> Gen.
   using next_rec = select_if_t<swap_, always_fn<gen1>, always_fn<rec1>>;
   using next_gen = select_if_t<swap_, always_fn<rec1>, always_fn<gen1>>;
-  using next = state<L4, R3, next_rec, next_gen, Fn>;
+  using next = state<L4, U4, next_rec, next_gen, Fn>;
+};
+
+// With identical default gates and no timers, the four settlements reduce to
+// one advance, one receive, and the same round tail.
+template <class S>
+  requires (round_delay<S> == isa::delay(0, gates::defaults, true, false) &&
+            lw::t0_v(S::L) == 0 && lw::t1_v(S::L) == 0)
+struct step<S> {
+  struct preset_window {
+    static constexpr bool staged = false;
+  };
+  using w0 = preset_window;
+  using w1 = preset_window;
+  using w2 = preset_window;
+  using w3 = preset_window;
+  static constexpr u64 R3 = uw::with_mail(round_entry_word<S>, round_delay<S>);
+  static constexpr u8 final_g = gates::defaults;
+  static constexpr bool halt2 = false;
+  static constexpr bool cont = (final_g & gates::cont) != 0;
+  static constexpr bool obs = (final_g & gates::obs) != 0;
+  static constexpr bool observed = obs && cont;
+  static constexpr bool consume = (final_g & gates::consume) != 0;
+
+  using gen1 = typename gen_action<false, true, typename S::gen>::type;
+  using rec1 = typename rec_action<false, true, typename S::rec, gen1>::type;
+  using next = state<finish_round(S::L, final_g), R3, rec1, gen1, typename S::fn>;
 };
 
 // Bounded driver: stop when the loop ends or the round budget is spent.

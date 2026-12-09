@@ -14,7 +14,7 @@
 //
 // decode() returns ONE packed u64 instead of a struct:
 //   bits 0..7   gates
-//   bits 8..15  count     (f_delay_gates: keep|communicate)
+//   bits 8..15  count     (f_delay_gates: keep|communicate|next_round)
 //   bits 16..23 target    (f_delay_gates: stage window)
 //   bits 24..31 family
 //   bit  32     rebuild
@@ -206,8 +206,8 @@ constexpr bool is_ga(u16 m)    noexcept { return family_of(m) == f_gates_arm; }
 constexpr bool is_ack(u16 m)   noexcept { return family_of(m) == f_ack; }
 constexpr bool is_delay(u16 m) noexcept { return family_of(m) == f_delay_gates; }
 
-// f_delay_gates: stage a gate pulse for a window of the CURRENT round.
-//   ARG = stage(2) gates(8) keep(1) communicate(1) spare(1)
+// f_delay_gates: stage a gate pulse for the current or next round.
+//   ARG = stage(2) gates(8) keep(1) communicate(1) next_round(1)
 // `stage` is the target window (0..3). `keep` extends the pulse to the rest of
 // the round; `communicate` says whether that window still runs the handshake.
 // The instruction is decoded structurally (rebuild with the staged gates), so
@@ -216,13 +216,18 @@ inline constexpr std::size_t dg_stage_shift = 0;
 inline constexpr std::size_t dg_gates_shift = 2;
 inline constexpr std::size_t dg_keep_shift  = 10;
 inline constexpr std::size_t dg_com_shift   = 11;
+inline constexpr std::size_t dg_round_shift = 12;
 
-constexpr u16 delay(u8 stage, u8 gate_byte, bool keep, bool communicate) noexcept {
+enum class delay_scope : u8 { this_round, next_round };
+
+constexpr u16 delay(u8 stage, u8 gate_byte, bool keep, bool communicate,
+                    delay_scope scope = delay_scope::this_round) noexcept {
   return encode(f_delay_gates,
                 static_cast<u16>((u16{stage} & 0x3) |
                                  (u16{gate_byte} << dg_gates_shift) |
                                  (u16{keep} << dg_keep_shift) |
-                                 (u16{communicate} << dg_com_shift)));
+                                 (u16{communicate} << dg_com_shift) |
+                                 (u16{scope == delay_scope::next_round} << dg_round_shift)));
 }
 constexpr u8 delay_stage(u16 m) noexcept {
   return static_cast<u8>((arg_of(m) >> dg_stage_shift) & 0x3);
@@ -235,6 +240,12 @@ constexpr bool delay_keep(u16 m) noexcept {
 }
 constexpr bool delay_communicate(u16 m) noexcept {
   return ((arg_of(m) >> dg_com_shift) & 1) != 0;
+}
+constexpr bool delay_next_round(u16 m) noexcept {
+  return is_delay(m) && ((arg_of(m) >> dg_round_shift) & 1) != 0;
+}
+constexpr u16 delay_local(u16 m) noexcept {
+  return static_cast<u16>(m & ~(u16{1} << (3 + dg_round_shift)));
 }
 
 // Pure boolean arithmetic over the whole mail word.
@@ -251,22 +262,21 @@ constexpr bool valid(u16 mail) noexcept {
          ((!is_gates(mail)) | (hi_zero & gates::consistent(g))) &
          ((!is_timer(mail)) | (cnt8 >= 1)) &
          ((!is_ga(mail)) | ((cnt2 >= 1) & gates::consistent(g))) &
-         ((!is_delay(mail)) |
-          (((arg >> 12) == 0) & gates::consistent(delay_gates(mail)))) &
+         ((!is_delay(mail)) | gates::consistent(delay_gates(mail))) &
          known;
 }
 
 // One u64, bit-hacked: no struct, no per-instruction type.
 // For f_delay_gates the packed word is structural: `count` carries keep(1)|
-// communicate(1) and `target` the stage window, so two delays that differ only
+// communicate(1)|next_round(1) and `target` the stage window, so delays that differ
 // in those flags get different request identities. `apply` never reads either
-// (arm is 0), it only rebuilds the gates byte.
+// (arm is 0); a next-round delay rebuilds only after it is localized.
 constexpr u64 decode(u16 mail) noexcept {
   const u8 family = family_of(mail);
   const u16 arg   = arg_of(mail);
   const u8 g      = static_cast<u8>(arg & 0xFF);
   const u8 dl_g   = delay_gates(mail);
-  const u8 dl_flags = static_cast<u8>((arg >> dg_keep_shift) & 0x3);
+  const u8 dl_flags = static_cast<u8>((arg >> dg_keep_shift) & 0x7);
 
   const u8 out_gates = select8(is_nop(mail), gates::defaults,
                                select8(is_delay(mail), dl_g,
@@ -279,7 +289,8 @@ constexpr u64 decode(u16 mail) noexcept {
                                 static_cast<u8>((arg >> 8) & 0x7));
   const u8 out_reason = gates::reason_for(out_gates);
   const u64 out_rebuild =
-      static_cast<u64>(is_nop(mail) | is_gates(mail) | is_ga(mail) | is_delay(mail));
+      static_cast<u64>(is_nop(mail) | is_gates(mail) | is_ga(mail) |
+                       (is_delay(mail) & !delay_next_round(mail)));
   const u64 out_arm = static_cast<u64>(is_timer(mail) | is_ga(mail));
 
   return u64{out_gates} | (u64{out_count} << d_count_shift) |

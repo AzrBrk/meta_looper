@@ -6,6 +6,8 @@ using namespace meta_core64;
 using namespace meta_loop64;
 using namespace meta_stream64;
 using namespace meta_iostream;
+using meta_objects::meta_object_t;
+using meta_objects::meta_produce_t;
 
 // The staged pulse: continue, advance, observe, forward, consume - no receive.
 // It is a full gates byte, so FWD (read at pre_rec, one-shot) must be re-issued
@@ -69,6 +71,41 @@ consteval bool keep_rest_of_round() {
   return true;
 }
 static_assert(keep_rest_of_round());
+
+struct preset_next_round {
+  template <u8 W, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    static_assert(lw::pos_v(L) != 1, "the preloaded round must not negotiate");
+    if constexpr (W == 3 && lw::pos_v(L) == 0)
+      return ops::delay_gates(U, 0, gates::defaults, true, false,
+                              isa::delay_scope::next_round);
+    else
+      return U;
+  }();
+};
+
+using cross_first = step<state<base_word, 0, rec4, gen4, preset_next_round>>;
+using cross_middle = step<cross_first::next>;
+using cross_resumed = step<cross_middle::next>;
+static_assert(cross_first::w3::staged && cross_middle::observed && cross_middle::consume);
+static_assert(meta_produce_t<cross_middle::next::rec>::value == 2);
+static_assert(cross_resumed::w0::staged && cross_resumed::w3::staged);
+
+struct stage_quiet_receive {
+  template <u8 W, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (lw::pos_v(L) == 0 && W == 1)
+      return ops::delay_gates(U, 2, staged, false, false, isa::delay_scope::next_round);
+    else
+      return U;
+  }();
+};
+
+using quiet_first = step<state<base_word, 0, rec4, gen4, stage_quiet_receive>>;
+using quiet_next = step<quiet_first::next>;
+static_assert(meta_produce_t<quiet_first::next::rec>::value == 1);
+static_assert(quiet_next::w1::staged && !quiet_next::w2::staged && quiet_next::w3::staged);
+static_assert(std::same_as<quiet_first::next::rec, quiet_next::next::rec>);
 
 // ---- communicate = 1: the delay is applied first, then the handshake ----
 struct inspect_and_accept {

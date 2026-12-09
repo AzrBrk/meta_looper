@@ -11,6 +11,7 @@
 // produce becomes the next node's generator.
 //
 // Pipe-reserved USER bits (in the user word):
+//   USER[45] = PIPE_UPSTREAM_DIED   read-only projection of the upstream liveness
 //   USER[46] = PIPE_EMIT   whether a value received this round is passed downstream
 //   USER[47] = PIPE_FLUSH  flush the final product on the round the node dies
 //
@@ -55,8 +56,18 @@ using namespace meta_core64;
 // ============================================================================
 // 1) Pipe USER bits + seed words
 // ============================================================================
-inline constexpr u64 pipe_emit_bit  = u64{1} << 46;
-inline constexpr u64 pipe_flush_bit = u64{1} << 47;
+inline constexpr u64 pipe_upstream_died_bit = u64{1} << 45;
+inline constexpr u64 pipe_emit_bit          = u64{1} << 46;
+inline constexpr u64 pipe_flush_bit         = u64{1} << 47;
+
+constexpr bool pipe_upstream_died(u64 word) noexcept {
+  return (uw::user_v(word) & pipe_upstream_died_bit) != 0;
+}
+
+constexpr u64 with_pipe_upstream_died(u64 word, bool died) noexcept {
+  return uw::with_user(word, (uw::user_v(word) & ~pipe_upstream_died_bit) |
+                                (mask64(died) & pipe_upstream_died_bit));
+}
 
 // A freshly built node starts at POS 0 with a NOP mail; the gates are rebuilt by
 // the con every window, so the seed gates byte is irrelevant.
@@ -77,7 +88,7 @@ constexpr u64 node_seed_U(bool flush) noexcept {
 // value-plane condition carrier (seed zero here: the stream rules latch their
 // own bits) plus this Fn. The carrier is not a meta object, so the type-plane
 // protocol never sees a half-usable object (AGENTS.md rule 9).
-template <window_fn_t Fn, bool Advance, bool Flush>
+template <window_fn_t Fn, bool Advance, bool Flush, bool StopOnUpstreamEnd = true>
 struct node_con_t {
   static constexpr bool flush = Flush;
   using stream = meta_stream64::stream_cond64<Fn, Advance>;
@@ -102,6 +113,14 @@ struct node_con_t {
   static constexpr u8 pipe_drop_gates = static_cast<u8>(
       meta_stream64::details::drop_mask<Window, Obj>(L, U) |
       (Advance ? u8{0} : gates::gen));
+
+  template <u8 Window>
+  static constexpr u8 pipe_stop_gates(u64 word) noexcept {
+    if constexpr (StopOnUpstreamEnd && Window == 3)
+      return static_cast<u8>(mask8(pipe_upstream_died(word)) & gates::stop_mask);
+    else
+      return u8{0};
+  }
 };
 
 template <window_fn_t Con>
@@ -110,13 +129,15 @@ using node_con_mso = meta_loop64::window_condition<u64{0}, Con>;
 template <bool Advance>
 using default_node_con =
     node_con_mso<node_con_t<meta_stream64::unchanged, Advance, false>>;
-template <window_fn_t Fn = meta_stream64::unchanged, bool Advance = false>
-using node_con = node_con_mso<node_con_t<Fn, Advance, false>>;
-template <window_fn_t Fn = meta_stream64::unchanged, bool Advance = false>
-using wait_for_end_con = node_con_mso<node_con_t<Fn, Advance, true>>;
+template <window_fn_t Fn = meta_stream64::unchanged, bool Advance = false,
+          bool StopOnUpstreamEnd = true>
+using node_con = node_con_mso<node_con_t<Fn, Advance, false, StopOnUpstreamEnd>>;
+template <window_fn_t Fn = meta_stream64::unchanged, bool Advance = false,
+          bool StopOnUpstreamEnd = true>
+using wait_for_end_con = node_con_mso<node_con_t<Fn, Advance, true, StopOnUpstreamEnd>>;
 // Node 0: wait-for-end while also advancing the source generator.
-template <window_fn_t Fn = meta_stream64::unchanged>
-using wait_for_end_advance_con = node_con_mso<node_con_t<Fn, true, true>>;
+template <window_fn_t Fn = meta_stream64::unchanged, bool StopOnUpstreamEnd = true>
+using wait_for_end_advance_con = wait_for_end_con<Fn, true, StopOnUpstreamEnd>;
 
 // ============================================================================
 // 3) Nodes and node lists (output -> input; head is the output node)
@@ -308,8 +329,7 @@ inline constexpr u64 fold_seed = fold_has_value_bit;
 
 // The con actually run for one round: the node's con, plus the upstream signals.
 // Both signals are bits of the fold word (pipe_control::fold_bits):
-//   DIED      upstream is gone -> the node stops (cont/rec/gen cleared, OBS kept
-//             so a flush round is still visible to the callback).
+//   DIED      projected into USER for the condition's termination policy.
 //   !HAS_VALUE upstream produced nothing -> skip default receive and observation.
 //             Explicit gates still apply.
 template <meta_loop64::window_condition_t Con, u64 Fold>
@@ -321,10 +341,20 @@ struct node_step_cond {
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     if constexpr (requires { fn::template pipe_request<Window, L, U, Obj>; })
-      return fn::template pipe_request<Window, L, U, Obj>;
+      return with_pipe_upstream_died(fn::template pipe_request<Window, L, U, Obj>,
+                                     upstream_died);
     else
-      return fn::template value<Window, L, U, Obj>;
+      return with_pipe_upstream_died(fn::template value<Window, L, U, Obj>,
+                                     upstream_died);
   }();
+
+  template <u8 Window>
+  static constexpr u8 stop_gates(u64 word) noexcept {
+    if constexpr (requires { fn::template pipe_stop_gates<Window>(word); })
+      return fn::template pipe_stop_gates<Window>(word);
+    else
+      return u8{0};
+  }
 
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u8 stream_drop_gates = [] {
@@ -347,9 +377,7 @@ struct node_step_cond {
       constexpr u8 defaults = Window == 2 ? gates::rec | gates::obs : gates::obs;
       drop |= static_cast<u8>(defaults & ~explicit_gates);
     }
-    if constexpr (upstream_died && Window == 3)
-      drop |= gates::stop_mask;
-    return drop;
+    return static_cast<u8>(drop | stop_gates<Window>(U));
   }();
 };
 
@@ -358,10 +386,10 @@ struct node_step_cond {
 template <class Con, u64 L, u64 U, class Rec, class Gen, u64 Fold>
 struct pipe_node_step {
   static constexpr bool fold_has_value_ = pipe_control::fold_has_value(Fold);
-  static constexpr bool upstream_died_ = pipe_control::fold_died(Fold);
 
   using cond = node_step_cond<Con, Fold>;
-  using st = meta_loop64::step<meta_loop64::state<L, U, Rec, Gen, cond>>;
+  using st = meta_loop64::step<meta_loop64::state<
+      L, with_pipe_upstream_died(U, cond::upstream_died), Rec, Gen, cond>>;
 
   // Death depends solely on the con clearing CONT.
   static constexpr bool just_died = !st::cont;
@@ -379,12 +407,14 @@ struct pipe_node_step {
       has_produce &&
       ((fold_has_value_ && st::cont && emit_flag) || (just_died && flush_flag));
 
-  using node = pipe_node<Con, st::next::L, st::next::U, typename st::next::rec>;
+  using node = pipe_node<Con, st::next::L, with_pipe_upstream_died(out_U, false),
+                         typename st::next::rec>;
   using rec_out = typename st::next::rec;
   using gen_out = typename st::next::gen;
   static constexpr bool observed = [] {
-    if constexpr (upstream_died_ && !st::halt2 && st::w3::staged) {
-      // Only bypass the pipe's own stop, not a stop already requested in W3.
+    if constexpr (!st::halt2 && st::w3::staged &&
+                  (cond::template stop_gates<3>(st::R3) & gates::cont) != 0) {
+      // A stop-after-receive policy does not hide a callback requested in W3.
       constexpr u8 stream_drop =
           cond::template stream_drop_gates<3, st::L3, st::R3, typename st::rec1>;
       return st::obs && (lw::gates_v(st::w3::applied) & ~stream_drop & gates::cont) != 0;
@@ -618,8 +648,8 @@ struct pipe_round {
   // alive by itself.
   static constexpr bool main_cont = main::template cont<folded::mask, out>;
 
-  // Observe once per round, gated by the output node's own OBS/CONT (the con's
-  // result, not the engine's UpstreamDied translation). main_cont is the loop
+  // Observe once per round, gated by the output node's own OBS/CONT, before
+  // any stop-after-receive policy. main_cont is the loop
   // continuation, a separate decision, not a callback gate.
   static constexpr bool observe_ = folded::observed;
 
@@ -1043,6 +1073,7 @@ using meta_stream_details::wait_for_end_advance_con;
 using meta_stream_details::default_node_con;
 using meta_stream_details::pipe_main_fn;
 using meta_stream_details::pipe_view;
+using meta_stream_details::pipe_upstream_died;
 using meta_stream_details::pipe_emit_bit;
 using meta_stream_details::pipe_flush_bit;
 

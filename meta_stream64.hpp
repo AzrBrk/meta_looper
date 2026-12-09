@@ -57,13 +57,15 @@ constexpr u64 user(u64 word, u64 bits) noexcept {
   return meta_core64::uw::with_user(word, bits);
 }
 
-// Stage a gate pulse for a window of the current round (f_delay_gates).
+// Stage a gate pulse for a window of the current or next round (f_delay_gates).
 // `stage` is the target window 0..3, `keep` extends it to the rest of the
 // round, `communicate` says whether that window still runs the handshake.
 constexpr u64 delay_gates(u64 word, u8 stage, u8 g, bool keep,
-                          bool communicate) noexcept {
+                          bool communicate,
+                          meta_core64::isa::delay_scope scope =
+                              meta_core64::isa::delay_scope::this_round) noexcept {
   return meta_core64::uw::with_mail(
-      word, meta_core64::isa::delay(stage, g, keep, communicate));
+      word, meta_core64::isa::delay(stage, g, keep, communicate, scope));
 }
 
 // Gates a word is asking for, whatever instruction it carries.
@@ -146,7 +148,8 @@ inline constexpr u8 stop_mask =
 //   bit 34  rec_uninit     receiver is an uninitialized meta object
 //   bit 35  gen_no_arg     generator's initialize cannot run with no args
 //   bit 36  rec_no_arg     receiver's initialize cannot run with no args
-//   bits 37..39            reserved
+//   bit 37         full-round plan active; bits 0..31 then hold its end POS
+//   bits 38..39    reserved
 inline constexpr std::size_t stream_state_shift = 32;
 inline constexpr meta_core64::u64 stream_state_mask = meta_core64::u64{0xFF}
                                                       << stream_state_shift;
@@ -155,6 +158,14 @@ inline constexpr meta_core64::u64 gen_uninit_bit   = meta_core64::u64{1} << 33;
 inline constexpr meta_core64::u64 rec_uninit_bit   = meta_core64::u64{1} << 34;
 inline constexpr meta_core64::u64 gen_no_arg_bit   = meta_core64::u64{1} << 35;
 inline constexpr meta_core64::u64 rec_no_arg_bit   = meta_core64::u64{1} << 36;
+inline constexpr meta_core64::u64 round_plan_bit   = meta_core64::u64{1} << 37;
+inline constexpr meta_core64::u64 round_plan_mask  = 0xFFFF'FFFF;
+
+template <meta_object_t Rec>
+inline constexpr bool steady_receiver = false;
+
+template <class Payload, meta_function_t Fn>
+inline constexpr bool steady_receiver<meta_object<Payload, Fn>> = true;
 
 // The entry seed: one-shot, from the generator/receiver *types*. It turns the
 // type traits the drop mask used to re-evaluate per window into plain bits:
@@ -264,6 +275,34 @@ constexpr u64 override_gates(u64 word, u8 g) noexcept {
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
 template <window_fn_t Fn = unchanged, bool Advance = true>
 struct stream_cond64 {
+  template <u64 L, u64 U, meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
+    requires (Advance && std::same_as<Fn, unchanged>)
+  static constexpr u64 round_entry = [] {
+    using namespace meta_core64;
+    constexpr u64 flags = uw::user_v(U);
+    constexpr auto pos = lw::pos_v(L);
+    constexpr bool no_timers = lw::t0_v(L) == 0 && lw::t1_v(L) == 0;
+    if constexpr (pos == 0) {
+      if constexpr (no_timers && details::steady_receiver<Rec> &&
+                    isa::is_nop(uw::mail_v(U)) &&
+                    (flags & (details::round_plan_mask | details::no_generator_bit |
+                              details::gen_no_arg_bit)) == 0) {
+        constexpr auto end = meta_iostream::finite_istream_detail::planned_rounds<Gen>;
+        if constexpr (end > 1 && end <= details::round_plan_mask)
+          return ops::user(U, flags | details::round_plan_bit | end);
+      }
+      return ops::user(U, flags & ~details::round_plan_bit);
+    } else if constexpr ((flags & details::round_plan_bit) != 0) {
+      if constexpr (no_timers && pos < (flags & details::round_plan_mask)) {
+        return ops::delay_gates(U, 0, gates::defaults, true, false,
+                                isa::delay_scope::next_round);
+      } else {
+        return ops::user(U, flags & ~(details::round_plan_mask | details::round_plan_bit));
+      }
+    }
+    return U;
+  }();
+
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 request = [] {
     using namespace meta_core64;

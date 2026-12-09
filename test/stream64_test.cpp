@@ -1,4 +1,5 @@
 #include "meta_stream64.hpp"
+#include "meta_stream_control.hpp"
 #include "meta_iostream.hpp"
 
 using namespace meta_core64;
@@ -38,6 +39,41 @@ static_assert(isa::is_nop(uw::mail_v(
     stream_cond64<>::value<0, L(1), U, meta_repeat_istream<int>>)));
 static_assert(isa::is_nop(uw::mail_v(
     stream_cond64<>::value<0, lw::with_t0(L(1), 1), U, gen3>)));
+
+using planned = meta_loop64::step<meta_loop64::state<
+    L(0), 0, meta_iterator, meta_istream_list<int, char, double>, stream_cond64<>>>;
+using planned_second = meta_loop64::step<planned::next>;
+using planned_third = meta_loop64::step<planned_second::next>;
+using planned_end = meta_loop64::step<planned_third::next>;
+static_assert(planned::w0::staged && planned::w3::staged);
+static_assert(!planned_second::w0::staged && !planned_second::w1::staged &&
+              !planned_second::w2::staged && !planned_second::w3::staged);
+static_assert(planned_third::observed && !planned_third::w0::staged);
+static_assert(planned_end::w0::staged && planned_end::w1::staged && !planned_end::cont);
+
+constexpr auto size = META_STATES_LOOPER_BUDGET + 3;
+using cross_chunk = meta_states::run<meta_ios::stream_states_co<>,
+                                    meta_iterator, index_sequence_istream<size>>;
+static_assert([] {
+  std::size_t next = 0;
+  bool ordered = true;
+  cross_chunk::for_each_forward_void(
+      [&](auto stream, auto arg) {
+        using view = decltype(stream);
+        ordered &= stream.index() == next++ && view::to_t::value == arg;
+      },
+      0u, 1u, 2u, 3u);
+  return ordered && next == 4;
+}());
+static_assert([] {
+  std::size_t next = 0;
+  bool ordered = true;
+  cross_chunk::for_each_void([&](auto stream) {
+    using view = decltype(stream);
+    ordered &= stream.index() == next++ && view::to_t::value == stream.index();
+  });
+  return ordered && next == size;
+}());
 
 consteval bool empty_generator() {
   constexpr u64 w = stream_cond64<>::value<0, L(5), U, meta_empty_o>;

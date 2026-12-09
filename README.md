@@ -36,7 +36,7 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 `meta_ios.hpp` 聚合执行入口、元对象流、流控制、管道和组合算法。
 `meta_iostream.hpp` 可单独包含；`meta_stream.hpp` 可直接使用，不依赖 `meta_ios.hpp`。
 looper 与 pipe 共用四窗口单步、值面指令和计时器，但各自独立调度。
-上游死亡和 emit/flush 由管道层处理。`type_safe_aligned_iterator.hpp` 使用管道生成
+管道传递上游死亡事件并处理 emit/flush，节点条件决定何时停机。`type_safe_aligned_iterator.hpp` 使用管道生成
 偏移表；binder / series 在对齐布局之上实现参数和返回值缓冲。
 
 ## 用法
@@ -223,19 +223,22 @@ bench/wire_decode_bench.cpp`。
 
 - `all_to<Rec[, Con]>` 追加一段；`run<Rec[, Con[, Main]]>` 可追加最后一段，
   已经建完链则用 `run<>`。`con<C>` 和 `main_con<M>` 是可选包装，也可直接传相应类型。
-  默认只有主线第一个节点推进源；自定义 `node_con<Fn, Advance>` 的 `Advance` 默认是 `false`。
+  默认只有主线第一个节点推进源；自定义 `node_con<Fn, Advance, StopOnUpstreamEnd>`
+  的 `Advance` 默认是 `false`，`StopOnUpstreamEnd` 默认是 `true`。
 - 节点各持有自己的 `L`、`U` 和接收器。每轮从源向输出 fold，`HAS_VALUE` / `DIED`
   传递发射与死亡事件。上游本轮没发值时，下游仍执行窗口，默认不接收、不观察。
   `pre_rec` 显式设置 `REC` 仍调用接收器，但不会因该次调用而发射；
   结束窗口显式设置 `OBS` 也不会因缺少新输入而被清掉。
-  上游死亡在 `post_rec` 使下游停机，因而同轮冲刷出的值仍有机会在 `pre_rec` 接收。
+  条件可通过 `meta_ios::pipe_upstream_died(U)` 读取只读的 `DIED`（`USER` 相对 bit 45）。
+  默认条件在 `post_rec` 响应该位并停机，因而同轮冲刷出的值仍有机会在 `pre_rec` 接收。
+  设 `StopOnUpstreamEnd = false` 后，由 `Fn` 自己决定是否继续。
   `G_FINISH` 仍是节点四窗口单步的截断位，不是上游死亡通知。
 - `PIPE_EMIT`（`USER` 相对 bit 46）允许有产物的存活节点正常发射，`filter` 可关闭它。
   `PIPE_FLUSH`（相对 bit 47）允许节点死亡当轮发射已有产物；
   `wait_for_end_con<>` 用它延迟到结束，若该节点还要推进源则用 `wait_for_end_advance_con<>`。
   发射控制下游的输入，与回调不是同一判定。
 - `for_each` / `for_each_forward` 观察主线末节点：无输入时通常不观察，但收到上游的
-  flush 时可在上游死亡当轮回调，除非末节点自身已经清掉 `CONT`。
+  flush 时可在上游死亡当轮回调，除非用户 Fn 或流规则本身已经清掉 `CONT`。
   `::type` 和回调均提供 `pipe_view`，包括
   `to` / `to_t` / `from` / `from_t` / `index()`。
 - main 实现 `template <u64 Bitmap, class Out> static constexpr bool cont`。
@@ -657,7 +660,7 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 差距随列表长度放大；短列表（个位数元素，如 `pipe_smoke` / `composition_smoke` 里的用例）
 基本持平（±5% 以内，落在噪声范围）。
 
-#### 当前编译成本与 `f_delay_gates`
+#### W1 快路径的历史基准与 `f_delay_gates`
 
 2026-12-09 在 Linux x86-64（AMD EPYC 9V74、GCC 16.2.0）重测
 [`bench/istream_compile_bench.cpp`](bench/istream_compile_bench.cpp)：向 `meta_iterator`
@@ -670,15 +673,18 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 | 1024 | 7.67 s / 1219.4 MiB | 7.18 s / 1159.6 MiB | 4.82 s / 882.7 MiB |
 | 2048 | 16.21 s / 2622.7 MiB | 15.36 s / 2498.7 MiB | 10.58 s / 1947.9 MiB |
 
-自动路径节省 **4.7–6.4% 时间、4.0–4.9% RSS**；手动用 `keep=1` 跳过本轮剩余握手，
-节省 **34.7–38.9% 时间、21.9–27.6% RSS**。`stream_states_co<>` 和推进源的默认 `node_con`
-只在内建 `meta_istream` / `index_sequence_istream` 能证明下一产物非 EOL 时自动跳过
-`post_gen`；首轮初始化与终止轮的 EOL 检查照常执行。手动 `keep=1` 是本基准特有的对照，
-不是默认行为：两个接收窗口的规则（例如接收器计时器、pipe 空轮和上游停止）仍需保留。
+旧的 W1 自动路径节省 **4.7–6.4% 时间、4.0–4.9% RSS**；手动用 `keep=1` 跳过本轮剩余握手，
+节省 **34.7–38.9% 时间、21.9–27.6% RSS**。现在独立的默认流条件可在首轮为可证明安全的
+内建有限流制定整轮计划，跳过中间轮的 W0–W3。首轮和 EOL 轮仍握手；pipe 默认条件
+只使用旧的 W1 路径，接收窗口的空轮、计时器和上游停止规则不变。
 计时不含回调展开；另用 `N=70` 和 `-DBENCH_VERIFY` 验证了跨 chunk 的 `for_each` 回调顺序。
-详见 [looper 说明 §12.5](meta_states_looper.md#125-f_delay_gates把门位脉冲预置到本轮某个窗口)。
+详见 [looper 说明 §12.5](meta_states_looper.md#125-f_delay_gates把门位脉冲预置到指定窗口)。
 
-在仓库根目录复测（`CXX` 指向 GCC 16.2，修改 `n` 切换长度；`BENCH_DELAY=0/1/2` 对应表中三列）：
+在 Windows x64、GCC 16.2 上用相同基准的 1024 元素配置比较 `a7b2051` 与整轮计划，
+串行交错三次，编译墙钟时间中位数从 11.15 s 降到 3.95 s（约 65%）；本次未测 RSS。
+
+在仓库根目录复测（`CXX` 指向 GCC 16.2，修改 `n` 切换长度；
+`BENCH_DELAY=0/1/2` 分别启用全握手、当前默认条件、手动跳握手）：
 
 ```sh
 tmp=$(mktemp -d)
