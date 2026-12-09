@@ -25,7 +25,7 @@
 //     ...
 //     self.yield<int>(42);         // value survives until the next resume
 //   }};
-//   while (f.resume()) { ... }     // false once the fiber has finished
+//   while (f.resume()) { ... }     // true for each suspension or final value
 //
 // Design notes: meta_execution_context.md.
 // ============================================================================
@@ -668,6 +668,7 @@ class fiber_control {
       entry_(entry_object_);
     } catch (...) {
       failure_ = std::current_exception();
+      final_yield_.reset();
     }
     finished_ = true;
     suspend();
@@ -724,6 +725,25 @@ class fiber_control {
   template<class T>
   static inline constexpr std::byte yield_type_token{};
 
+  template<class T>
+  void stage_final_yield(T&& value) {
+    if (running_fiber != this) {
+      throw std::logic_error("yield_final requires the currently running fiber");
+    }
+    if (final_yield_) {
+      throw std::logic_error("a final yield is already pending");
+    }
+    final_yield_ = std::make_unique<stored_final_yield<T>>(std::move(value));
+  }
+
+  template<class T>
+  T const* final_yielded_value() const noexcept {
+    if (final_yield_ && final_yield_->token == &yield_type_token<T>) {
+      return std::addressof(static_cast<stored_final_yield<T> const&>(*final_yield_).value);
+    }
+    return nullptr;
+  }
+
   void* suspend_for(const void* expected_type) {
     if (running_fiber != this) {
       throw std::logic_error("yield_for requires the currently running fiber");
@@ -737,6 +757,19 @@ class fiber_control {
   }
 
  private:
+  struct final_yield_storage {
+    explicit final_yield_storage(const void* type_token) noexcept : token(type_token) {}
+    virtual ~final_yield_storage() = default;
+    const void* const token;
+  };
+
+  template<class T>
+  struct stored_final_yield final : final_yield_storage {
+    explicit stored_final_yield(T&& item)
+        : final_yield_storage(&yield_type_token<T>), value(std::move(item)) {}
+    T value;
+  };
+
   template <std::size_t StackBytes>
   void prepare_stack(
       meta_abi::meta_abi_range<StackBytes, detail::native_abi> const& layout) {
@@ -772,6 +805,7 @@ class fiber_control {
       throw std::logic_error("fiber is not waiting for a value");
     }
     if (finished_) {
+      final_yield_.reset();
       if (failure_ != nullptr) {
         std::exception_ptr failure = std::exchange(failure_, nullptr);
         std::rethrow_exception(failure);
@@ -797,7 +831,7 @@ class fiber_control {
       std::exception_ptr failure = std::exchange(failure_, nullptr);
       std::rethrow_exception(failure);
     }
-    return !finished_;
+    return !finished_ || final_yield_ != nullptr;
   }
 
   detail::context caller_{};
@@ -810,6 +844,7 @@ class fiber_control {
   std::byte* yield_slot_ = nullptr;
   bool finished_ = false;
   std::exception_ptr failure_{};
+  std::unique_ptr<final_yield_storage> final_yield_;
   fiber_control* active_caller_ = nullptr;
   yield_request* pending_yield_ = nullptr;
 };
@@ -861,9 +896,19 @@ class fiber : public fiber_control {
   }
 
   template <class T>
+    requires(HasYieldValue && std::same_as<T, std::remove_cvref_t<T>> &&
+             !std::is_array_v<T> && std::constructible_from<T, T&&>)
+  void yield_final(std::type_identity_t<T> value) {
+    stage_final_yield<T>(std::move(value));
+  }
+
+  template <class T>
     requires(HasYieldValue && std::is_object_v<T> &&
              !std::is_array_v<T> && std::is_same_v<T, std::remove_cv_t<T>>)
   T const* yielded_value() const noexcept {
+    if (finished()) {
+      return final_yielded_value<T>();
+    }
     return static_cast<T const*>(yielded_address());
   }
 

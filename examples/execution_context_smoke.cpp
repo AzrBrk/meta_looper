@@ -559,6 +559,45 @@ int main() {
   assert(g_after_value_yield == 1);
   std::puts("value yield: address stayed live while suspended");
 
+  {
+    alignas(16) std::byte final_stack[128 * 1024];
+    meta_execution::stack_arena final_arena{final_stack, sizeof(final_stack)};
+    bool local_destroyed = false;
+    value_fiber final_worker{final_arena, [&](value_fiber& self) {
+      yielded_payload local{0, &local_destroyed};
+      self.yield<int>(1);
+      return self.yield_final<std::unique_ptr<int>>(std::make_unique<int>(42));
+    }};
+    META_EXECUTION_CHECK(final_worker.resume() && !final_worker.finished());
+    auto const* intermediate = final_worker.yielded_value<int>();
+    META_EXECUTION_CHECK(intermediate && *intermediate == 1 && !local_destroyed);
+    META_EXECUTION_CHECK(final_worker.resume() && final_worker.finished());
+    auto const* final_value = final_worker.yielded_value<std::unique_ptr<int>>();
+    META_EXECUTION_CHECK(local_destroyed && final_value && **final_value == 42);
+    META_EXECUTION_CHECK(final_worker.yielded_value<int>() == nullptr);
+    META_EXECUTION_CHECK(!final_worker.resume());
+    META_EXECUTION_CHECK(final_worker.yielded_value<std::unique_ptr<int>>() == nullptr);
+  }
+
+  {
+    alignas(16) std::byte final_stack[128 * 1024];
+    meta_execution::stack_arena final_arena{final_stack, sizeof(final_stack)};
+    value_fiber failed_final{final_arena, [](value_fiber& self) {
+      struct fail_on_exit {
+        ~fail_on_exit() noexcept(false) { throw std::runtime_error("final cleanup failed"); }
+      } local;
+      return self.yield_final<int>(42);
+    }};
+    bool cleanup_failed = false;
+    try {
+      failed_final.resume();
+    } catch (std::runtime_error const& error) {
+      cleanup_failed = std::strcmp(error.what(), "final cleanup failed") == 0;
+    }
+    META_EXECUTION_CHECK(cleanup_failed && failed_final.finished());
+    META_EXECUTION_CHECK(failed_final.yielded_value<int>() == nullptr && !failed_final.resume());
+  }
+
   std::printf("arena used total: %zu of %zu\n", arena.used(), arena.size());
 
   check_bound_entries();

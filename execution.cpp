@@ -1,4 +1,5 @@
 #include"meta_execution_context.hpp"
+#include "meta_stream_control.hpp"
 #include "type_safe_aligned_iterator.hpp"
 #include <array>
 #include <cstddef>
@@ -9,9 +10,13 @@
 #include<memory>
 #include <optional>
 #include<cassert>
+#include <stdexcept>
 #include <string>
 
 using namespace meta_execution;
+using namespace meta_states;
+using namespace meta_ios;
+using namespace meta_iostream;
 
 using fiber_type = fiber<16 * 1024, true>;
 
@@ -46,9 +51,9 @@ void int_series(fiber_type& f)
     if(is_at_safe_depth(4096))
         depth = depth_with_local_buffer();
     if(depth){
-        f.yield<std::size_t>(depth.value());
+        return f.yield_final<std::size_t>(depth.value());
     }else{
-        f.yield<std::size_t>(zero_mark);
+        return f.yield_final<std::size_t>(zero_mark);
     }
 }
 
@@ -215,7 +220,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         f.resume();
         std::printf("%d\n", *f.yielded_value<int>());
     }
-    f.resume();
+    if (!f.resume() || !f.finished()) {
+        std::fprintf(stderr, "expected a final stack depth from the fiber\n");
+        return 1;
+    }
     std::size_t depth_with_buffer = *f.yielded_value<std::size_t>();
 
     if (depth_with_buffer < depth_before_loop) {
@@ -230,25 +238,43 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
     }
     alignas(8) std::byte f_data[10]{};
     alignas(8) std::byte f_big_data[100]{};
+    std::byte* ptr_pool[2]{reinterpret_cast<std::byte*>(f_data),
+        reinterpret_cast<std::byte*>(f_big_data)};
+    using range_type = type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
+    static_assert(range_type::bytes == 24);
     
-    fiber_type f3{memory_arena, [](fiber_type& fi, std::byte* ptr, int a, double b, char c){
+    fiber_type f3{memory_arena, [](fiber_type& fi, std::byte* ptr, std::size_t size, int a, double b, char c){
         volatile bool asked = false;
-        try {
-            type_safe_aligned::type_safe_aligned_range<0, int, double, char> range{ptr};
-            type_safe_aligned::initialize(range, a, b, c);
-            fi.yield<bool>(asked);
-        } catch (std::exception&) {
+        std::byte* fit_ptr = ptr;
+        if (size < 24) {
             asked = true;
             fi.yield<bool>(asked);
-            auto* fit_ptr = fi.yield_for<std::byte*>();
-            type_safe_aligned::type_safe_aligned_range<0, int, double, char> range{fit_ptr};
-            type_safe_aligned::initialize(range, a, b, c);
+            fit_ptr = fi.yield_for<std::byte*>();
         }
-    }, reinterpret_cast<std::byte*>(f_data), 10, 2.4, 'k'};
+        else {
+            fi.yield<bool>(asked);
+        }
+        std::size_t before_ = current_stack_depth().value();
+        std::printf("currently before for_each_forward:%zu\n", before_);
+        run<stream_states_co<>, meta_aligned_iterator<>, meta_istream_list<int, double, char>>
+        ::for_each_forward_void([&fit_ptr](auto stream, auto&& value){
+            stream.object().emplace(fit_ptr, value);
+            std::printf("currently in for_each_forward: %zu\n", current_stack_depth().value());
+        }, a, b, c);
+    }, reinterpret_cast<std::byte*>(f_data), sizeof(f_data),  10, 2.4, 'k'};
 
     f3.resume();
 
-    if(*f3.yielded_value<bool>()){
+    bool asked = *f3.yielded_value<bool>();
+    f3.resume();
+
+    if(asked){
+        std::printf("no enough space, providing larger space\n");
         f3.resume_with<std::byte*>(reinterpret_cast<std::byte*>(f_big_data));
     }
+    range_type r{ptr_pool[asked?1:0]};
+    std::printf("%d, %.2lf, %c\n",
+        r.at<int>(0),
+        r.at<double>(1),
+        r.at<char>(2));
 }
