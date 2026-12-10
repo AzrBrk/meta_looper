@@ -42,11 +42,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <functional>
 #include <istream>
 #include <limits>
 #include <new>
 #include <ostream>
+#include <span>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -667,6 +669,27 @@ struct aligned_layout {
   static constexpr std::size_t offset_at(std::size_t index) {
     return index == size ? total_size : offsets[index];
   }
+
+  static bool is_aligned(std::byte* base) noexcept {
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if constexpr ((meta_iostream::layout_is_aligned<stored_type_t<Ty>, Alignment> && ...)) {
+      constexpr auto boundary =
+          Alignment == 0 ? max_alignof_v<stored_type_t<Ty>...> : Alignment;
+      return address % boundary == 0;
+    } else {
+      // A packed layout can still be naturally aligned at a particular address.
+      if (address % Alignment != 0) return false;
+      bool aligned = true;
+      using source = meta_istream<aligned_offset_stream<Alignment, Ty...>>;
+      meta_states::run<stream_states_co<>, meta_iterator, source>::for_each_void(
+          [address, &aligned](auto stream) noexcept {
+            using cursor = decltype(stream.object());
+            aligned = aligned &&
+                (address + cursor::value) % alignof(typename cursor::type) == 0;
+          });
+      return aligned;
+    }
+  }
 };
 
 // Every entry in the coordinate table remembers its cell type (seek_to<absolute offset, T>::type).
@@ -850,6 +873,10 @@ class type_safe_aligned_reverse_iterator {
 // ============================================================================
 // 5) Range adapters
 // ============================================================================
+enum class range_error {
+  null_pointer, insufficient_storage, misaligned_storage, index_exceed, type_not_safe
+};
+
 // Alignment is the same parameter as for the iterators and field_size: 0 aligns every cell by
 // alignof (memory layout), a power of two uses that boundary (1 = packed). initialize / begin /
 // rbegin all follow it.
@@ -867,6 +894,36 @@ class type_safe_aligned_range {
   // References may be written directly in Ty... (int&, say): layout and storage use
   // std::reference_wrapper, but values still require std::ref / std::cref.
   explicit type_safe_aligned_range(std::byte* base_ptr) : base_ptr_(base_ptr) {}
+
+  // Validates storage, not the lifetime of the objects it may hold.
+  [[nodiscard]] static std::expected<type_safe_aligned_range, range_error>
+  try_view(std::span<std::byte> buffer) noexcept {
+    if (buffer.data() == nullptr) return std::unexpected(range_error::null_pointer);
+    if (buffer.size() < bytes) return std::unexpected(range_error::insufficient_storage);
+    if (!layout_detail::aligned_layout<Alignment, Ty...>::is_aligned(buffer.data())) {
+      return std::unexpected(range_error::misaligned_storage);
+    }
+    return type_safe_aligned_range{buffer.data()};
+  }
+
+  template <class... Args>
+    requires (sizeof...(Args) == sizeof...(Ty)) &&
+             (std::is_nothrow_constructible_v<stored_type_t<Ty>, Args&&> && ...)
+  [[nodiscard]] static std::expected<type_safe_aligned_range, range_error>
+  try_initialize(std::span<std::byte> buffer, Args&&... args) noexcept {
+    auto range = try_view(buffer);
+    if (!range) return range;
+
+    meta_states::run<stream_states_co<>, meta_aligned_iterator<Alignment>,
+                     meta_istream_list<stored_type_t<Ty>...>>::for_each_forward_void(
+        [data = range->data()](auto stream, auto&& arg) noexcept {
+          auto cursor = stream.object();
+          using slot_type = typename decltype(cursor)::type;
+          ::new (static_cast<void*>(cursor.address_of(data)))
+              slot_type(std::forward<decltype(arg)>(arg));
+        }, std::forward<Args>(args)...);
+    return range;
+  }
 
   type_safe_aligned_iterator<Alignment, Ty...> begin() const {
     return type_safe_aligned_iterator<Alignment, Ty...>(base_ptr_, 0);
@@ -946,6 +1003,31 @@ class type_safe_aligned_range {
         return static_cast<T&>((*this)[index]);
       }
     }
+  }
+
+  template <class T>
+    requires is_slot_convertible<T, stored_type_t<Ty>...>
+  [[nodiscard]] std::expected<std::remove_reference_t<T>*, range_error>
+  try_at(std::size_t index) const noexcept {
+    if (index >= size()) return std::unexpected(range_error::index_exceed);
+    if (base_ptr_ == nullptr) return std::unexpected(range_error::null_pointer);
+
+    using slot_type = std::remove_reference_t<T>;
+    constexpr auto mask = type_mask_series<slot_type, stored_type_t<Ty>...>;
+    const auto word = index < 64 ? mask.low : mask.high;
+    if (((word >> (index & 63)) & 1) == 0) {
+      return std::unexpected(range_error::type_not_safe);
+    }
+    if constexpr (!std::is_volatile_v<slot_type> &&
+                  (std::is_volatile_v<stored_type_t<Ty>> || ...)) {
+      constexpr bool volatile_slots[] = {std::is_volatile_v<stored_type_t<Ty>>...};
+      if (volatile_slots[index]) return std::unexpected(range_error::type_not_safe);
+    }
+    auto* address = base_ptr_ + layout_detail::aligned_layout<Alignment, Ty...>::offsets[index];
+    if (reinterpret_cast<std::uintptr_t>(address) % alignof(slot_type) != 0) {
+      return std::unexpected(range_error::misaligned_storage);
+    }
+    return std::launder(reinterpret_cast<slot_type*>(address));
   }
 
 // ---- Compile-time index: r.get<I>() / get<I>(r) / structured bindings ----
@@ -1051,6 +1133,18 @@ void destroy_range(type_safe_aligned_range<Alignment, Ty...>const& range){
     ::for_each([&](auto ptr_stream){
       ptr_stream.object().destroy(range.data());
     });
+}
+
+template <std::size_t Alignment, class... Ty>
+  requires (std::is_nothrow_destructible_v<stored_type_t<Ty>> && ...)
+[[nodiscard]] std::expected<void, range_error>
+try_destroy_range(type_safe_aligned_range<Alignment, Ty...> const& range) noexcept {
+  if (range.data() == nullptr) return std::unexpected(range_error::null_pointer);
+  if (!layout_detail::aligned_layout<Alignment, Ty...>::is_aligned(range.data())) {
+    return std::unexpected(range_error::misaligned_storage);
+  }
+  destroy_range(range);
+  return {};
 }
 
 // ============================================================================
