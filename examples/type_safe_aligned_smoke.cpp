@@ -111,6 +111,80 @@ bool test_expected_range() {
       aligned_packed.has_value();
 }
 
+void test_nested_range() {
+  using inner = type_safe_aligned_range<8, int, double>;
+  using middle = type_safe_aligned_range<2, char, inner, short>;
+  using outer = type_safe_aligned_range<4, int, middle, char, inner, int>;
+  static_assert(outer::alignment == 8 && outer::bytes == 72);
+  static_assert(slot_cursor_t<1, outer>::value == 8);
+  static_assert(slot_cursor_t<1, middle>::value == 8);
+  static_assert(slot_cursor_t<3, outer>::value == 48);
+  static_assert(std::same_as<decltype(std::declval<outer>().get<1>()), middle>);
+  static_assert(std::same_as<decltype(std::declval<outer>().get<0>()), int&>);
+
+  alignas(outer::alignment) std::byte storage[outer::bytes + 4]{};
+  outer range{storage};
+  type_safe_aligned::initialize(range, 1, 'a', 10, 2.33, short{4}, 'b', 20, 5.5, 2);
+  auto [first, mid, letter, other, last] = range;
+  assert(first == 1 && mid.get<0>() == 'a' && mid.get<2>() == 4);
+  assert(mid.get<1>().get<0>() == 10 && mid.get<1>().get<1>() == 2.33);
+  assert(letter == 'b' && other.get<0>() == 20 && other.get<1>() == 5.5 && last == 2);
+  auto forward = range.begin();
+  ++forward;
+  auto child = (*forward).as<middle>().get<1>();
+  assert(child.data() == storage + 16);
+  child.get<0>() = 11;
+  assert(range.get<1>().get<1>().get<0>() == 11);
+  auto reverse = range.rbegin();
+  ++reverse;
+  assert((*reverse).as<inner>().data() == storage + 48);
+  assert(range.at<inner>(3).data() == range[3].as<inner>().data());
+  assert(!range[1].safe<inner>());
+  auto checked_child = range.try_at<inner>(3);
+  assert(checked_child && checked_child->data() == storage + 48);
+  auto wrong_child = range.try_at<inner>(1);
+  assert(!wrong_child && wrong_child.error() == range_error::type_not_safe);
+  destroy_range(range);
+
+  auto misaligned = outer::try_initialize(std::span{storage}.subspan(4),
+      1, 'a', 10, 2.33, short{4}, 'b', 20, 5.5, 2);
+  assert(!misaligned && misaligned.error() == range_error::misaligned_storage);
+  auto checked = outer::try_initialize(storage,
+      1, 'a', 10, 2.33, short{4}, 'b', 20, 5.5, 2);
+  assert(checked && checked->get<3>().get<0>() == 20);
+  const auto destroyed = try_destroy_range(*checked);
+  assert(destroyed);
+}
+
+void test_nested_lifetime() {
+  using child = type_safe_aligned_range<8, no_throw_slot, no_throw_slot>;
+  using failing_child = type_safe_aligned_range<8, no_throw_slot, boom>;
+  using outer = type_safe_aligned_range<0, no_throw_slot, child, failing_child, no_throw_slot>;
+  alignas(outer::alignment) std::byte storage[outer::bytes]{};
+  no_throw_slot::constructed = 0;
+  no_throw_slot::destroyed = 0;
+  bool threw = false;
+  try {
+    type_safe_aligned::initialize(outer{storage}, 1, 2, 3, 4, 0, 5);
+  } catch (std::runtime_error const&) {
+    threw = true;
+  }
+  assert(threw && no_throw_slot::constructed == 4 && no_throw_slot::destroyed == 4321);
+
+  using complete = type_safe_aligned_range<0, no_throw_slot, child>;
+  alignas(complete::alignment) std::byte complete_storage[complete::bytes]{};
+  no_throw_slot::constructed = 0;
+  no_throw_slot::destroyed = 0;
+  auto checked = complete::try_initialize(complete_storage, 1, 2, 3);
+  assert(checked && no_throw_slot::constructed == 3);
+  auto it = checked->rbegin();
+  it.destroy();
+  assert(no_throw_slot::destroyed == 32);
+  ++it;
+  it.destroy();
+  assert(no_throw_slot::destroyed == 321);
+}
+
 // 布局：int@0, double@8, char@16，总大小按最大对齐（double=8）收尾 -> 24。
 static_assert(field_size<0, int, double, char>() == 24);
 static_assert(field_size<0, char>() == 1);
@@ -361,6 +435,8 @@ bool run() {
 int main() {
   const bool legacy_ok = type_safe_tests::run();
   const bool expected_ok = type_safe_tests::test_expected_range();
+  type_safe_tests::test_nested_range();
+  type_safe_tests::test_nested_lifetime();
   const bool ok = legacy_ok && expected_ok;
   std::cout << (ok ? "PASS" : "FAIL") << '\n';
   return ok ? 0 : 1;
