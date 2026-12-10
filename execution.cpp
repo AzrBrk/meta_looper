@@ -1,22 +1,18 @@
 #include"meta_execution_context.hpp"
-#include "meta_stream_control.hpp"
 #include "type_safe_aligned_iterator.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include<cstdio>
 #include <cstring>
-#include <exception>
+#include <expected>
 #include<memory>
 #include <optional>
+#include <span>
 #include<cassert>
-#include <stdexcept>
 #include <string>
 
 using namespace meta_execution;
-using namespace meta_states;
-using namespace meta_ios;
-using namespace meta_iostream;
 
 using fiber_type = fiber<16 * 1024, true>;
 
@@ -236,45 +232,41 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
     while(f2.resume()){
         printf("%s\n", *f2.yielded_value<const char*>());
     }
-    alignas(8) std::byte f_data[10]{};
-    alignas(8) std::byte f_big_data[100]{};
-    std::byte* ptr_pool[2]{reinterpret_cast<std::byte*>(f_data),
-        reinterpret_cast<std::byte*>(f_big_data)};
     using range_type = type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
-    static_assert(range_type::bytes == 24);
-    
-    fiber_type f3{memory_arena, [](fiber_type& fi, std::byte* ptr, std::size_t size, int a, double b, char c){
-        volatile bool asked = false;
-        std::byte* fit_ptr = ptr;
-        if (size < 24) {
-            asked = true;
-            fi.yield<bool>(asked);
-            fit_ptr = fi.yield_for<std::byte*>();
+    using type_safe_aligned::range_error;
+    alignas(double) std::byte small[range_type::bytes - 1]{};
+    alignas(double) std::byte full[range_type::bytes]{};
+    using buffer_view = std::span<std::byte>;
+    std::optional<std::expected<range_type, range_error>> result;
+    fiber_type f3{memory_arena, [&](fiber_type& fi) {
+        result.emplace(range_type::try_initialize(small, 10, 2.4, 'k'));
+        if (!*result && result->error() == range_error::insufficient_storage) {
+            auto replacement = fi.yield_for<buffer_view>();
+            result.emplace(range_type::try_initialize(replacement, 10, 2.4, 'k'));
         }
-        else {
-            fi.yield<bool>(asked);
-        }
-        std::size_t before_ = current_stack_depth().value();
-        std::printf("currently before for_each_forward:%zu\n", before_);
-        run<stream_states_co<>, meta_aligned_iterator<>, meta_istream_list<int, double, char>>
-        ::for_each_forward_void([&fit_ptr](auto stream, auto&& value){
-            stream.object().emplace(fit_ptr, value);
-            std::printf("currently in for_each_forward: %zu\n", current_stack_depth().value());
-        }, a, b, c);
-    }, reinterpret_cast<std::byte*>(f_data), sizeof(f_data),  10, 2.4, 'k'};
+    }};
 
-    f3.resume();
-
-    bool asked = *f3.yielded_value<bool>();
-    f3.resume();
-
-    if(asked){
-        std::printf("no enough space, providing larger space\n");
-        f3.resume_with<std::byte*>(reinterpret_cast<std::byte*>(f_big_data));
+    if (!f3.resume() || !result || *result ||
+        result->error() != range_error::insufficient_storage) {
+        std::fprintf(stderr, "expected the fiber to request a larger TSAR buffer\n");
+        return 1;
     }
-    range_type r{ptr_pool[asked?1:0]};
-    std::printf("%d, %.2lf, %c\n",
-        r.at<int>(0),
-        r.at<double>(1),
-        r.at<char>(2));
+    std::puts("TSAR buffer too small; providing larger storage");
+    if (f3.resume_with<buffer_view>(full) || !f3.finished() || !*result) {
+        std::fprintf(stderr, "TSAR initialization failed after retry\n");
+        return 1;
+    }
+    auto& range = **result;
+    auto a = range.try_at<int>(0);
+    auto b = range.try_at<double>(1);
+    auto c = range.try_at<char>(2);
+    if (!a || !b || !c) {
+        std::fprintf(stderr, "TSAR slot access failed\n");
+        return 1;
+    }
+    std::printf("%d, %.2lf, %c\n", **a, **b, **c);
+    if (!type_safe_aligned::try_destroy_range(range)) {
+        std::fprintf(stderr, "TSAR destruction failed\n");
+        return 1;
+    }
 }

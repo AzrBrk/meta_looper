@@ -297,6 +297,24 @@ Alignment 走，不需要另外传参。
 （`initialize` 要和 `meta_objects::initialize` 消歧，调用时请写
 `type_safe_aligned::initialize(...)`。）
 
+#### Fiber 中的无异常接口
+
+以下入口均为 `[[nodiscard]] noexcept`，用 `std::expected` 返回错误，不用异常展开：
+
+| 入口 | 成功结果与检查 |
+| --- | --- |
+| `Range::try_view(buffer)` | 返回不拥有缓冲区的 `Range` 视图；检查 `std::span<std::byte>` 的指针、容量（至少 `Range::bytes`）和对齐，不构造对象。 |
+| `Range::try_initialize(buffer, args...)` | 做同样的检查，通过后才原地直接构造每个槽位；每槽一个参数，可能抛异常的构造在编译期拒绝。 |
+| `range.try_at<T>(i)` | 返回指向活对象的 `T*`（若 `T` 写成引用则去掉引用），检查下标、类型和实际地址对齐，不拷贝槽值。 |
+| `type_safe_aligned::try_destroy_range(range)` | 返回 `std::expected<void, range_error>`，检查指针和对齐后逆序析构；可能抛异常的析构在编译期拒绝。 |
+
+所有错误的类型都是 `type_safe_aligned::range_error`。检查结果后用 `*result` /
+`result->`，不要在 fiber 中用失败时会抛异常的 `.value()`。即使旧接口允许 packed
+访问，无异常路径仍要求每个槽位实际地址满足其自然对齐；未对齐的 wire 数据应走
+`meta_wire_iterator`。视图不拥有缓冲区，也不记录对象是否存活：从原始指针构造视图时，
+容量仍由调用方保证；访问或析构前必须已完成构造。旧接口及其异常行为不变。
+`execution.cpp` 演示如何在收到 `insufficient_storage` 后将更大的 span 交给 fiber 重试。
+
 #### 运行期 `r[i]` / `at<T>(i)` 与编译期 `get<I>`
 
 `type_safe_aligned_range` 同时是 range 和 tuple-like，三个入口分工明确：
@@ -437,9 +455,21 @@ GCC 14.2 的 G2 反汇编中，range 的类型位图检查已经消失，留下�
 已定位代理不再查偏移表；在双方指向同一批对象的对照中，它可以达到 variant 的读取水平。
 
 **G7 类型已知、下标在运行期的受检访问**：对照 `static_cast<T&>(r[k])` 和
-`r.at<T>(k)`，并保留 variant 的受检读取作为参考。索引来自运行期数组，数据在计时前
-生成；每轮通过编译器屏障防止重复扫描被外提，交替测量并报告中位数和校验结果。
+`r.at<T>(k)`，并对比 `r.try_at<T>(k)` 与每记录 8 个 `std::variant` 槽位的
+`std::get<T>`、`std::get_if<T>`。`get_if` 路径显式检查下标，和 `try_at` 一样检查
+结果后才解引用。索引来自运行期数组，数据在计时前生成，因此不含构造时间；
+每轮通过编译器屏障防止重复扫描被外提，交替测量并报告中位数和校验结果。
 同时测量唯一匹配的 u64 和在三个槽位间变化的 u32，后者用于监测回退路径退化。
+
+Clang 20.1.2 / libstdc++、AMD EPYC 9V74 上固定 CPU 0，使用上述优化和对齐选项
+运行 `--typed-only` 的一次结果（ns/访问，越小越好）：
+
+| 记录数 | 类型 | `try_at` | variant `get` | variant `get_if` + 下标检查 |
+| ---: | --- | ---: | ---: | ---: |
+| 4,096 | 唯一 u64 | 0.572 | 0.817 | 0.969 |
+| 4,096 | 重复 u32 | 0.792 | 0.940 | 1.104 |
+| 65,536 | 唯一 u64 | 0.609 | 1.402 | 1.722 |
+| 65,536 | 重复 u32 | 0.808 | 1.188 | 1.341 |
 
 唯一匹配优化针对的实际调用链也包括 `function_binder::at<T>(index)`：
 原来先通过 `operator[]` 加载偏移，再转换并检查 T；现在由 range 融合检查与定位。

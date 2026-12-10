@@ -34,7 +34,7 @@
 //                  any / variant / range<1|0> 的构造开销与读取开销
 //                  → any 的唯一一次堆分配在这里显形
 //
-//   G7 受检类型访问 运行期索引数组；对比代理转换 / at<T> / variant。
+//   G7 受检类型访问 运行期索引数组；对比代理转换 / at<T> / try_at<T> / variant。
 //                  唯一匹配与多匹配分开，交替测量，报告中位数并校验结果。
 //                  ./bench_hetero --typed-only 只运行这一组。
 //
@@ -63,6 +63,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -921,7 +922,9 @@ void group6(std::size_t n, int reps) {
 // G7：T 已知、index 仍来自运行期数组；不把受检访问换成 get<I>。
 // ---------------------------------------------------------------------------
 
-template <class T, bool Fused>
+enum class typed_access { proxy, fused, expected };
+
+template <class T, typed_access Access>
 __attribute__((noinline)) std::uint64_t g7_range_typed(
     std::byte* buf, std::uint8_t const* indices, std::size_t n, unsigned passes) {
   std::uint64_t sums[4]{};
@@ -929,24 +932,38 @@ __attribute__((noinline)) std::uint64_t g7_range_typed(
     keep(buf);  // memory clobber：每轮重新读取对象和索引，不外提重复扫描。
     for (std::size_t i = 0; i < n; ++i) {
       range_at<0> const range(buf + i * frame_bytes_at<0>);
-      if constexpr (Fused)
+      if constexpr (Access == typed_access::expected) {
+        auto value = range.template try_at<T const>(indices[i]);
+        if (!value) std::abort();
+        sums[i & 3] += **value;
+      } else if constexpr (Access == typed_access::fused) {
         sums[i & 3] += range.template at<T const>(indices[i]);
-      else
+      } else {
         sums[i & 3] += static_cast<T const&>(range[indices[i]]);
+      }
     }
   }
   return sums[0] + sums[1] + sums[2] + sums[3];
 }
 
-template <class T>
+template <class T, bool NoThrow>
 __attribute__((noinline)) std::uint64_t g7_variant_typed(
     var_rec const* records, std::uint8_t const* indices,
     std::size_t n, unsigned passes) {
   std::uint64_t sums[4]{};
   for (unsigned pass = 0; pass < passes; ++pass) {
     keep(records);
-    for (std::size_t i = 0; i < n; ++i)
-      sums[i & 3] += std::get<T>(records[i].f[indices[i]]);
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto index = indices[i];
+      if constexpr (NoThrow) {
+        if (index >= field_count) std::abort();
+        auto* value = std::get_if<T>(&records[i].f[index]);
+        if (value == nullptr) std::abort();
+        sums[i & 3] += *value;
+      } else {
+        sums[i & 3] += std::get<T>(records[i].f[index]);
+      }
+    }
   }
   return sums[0] + sums[1] + sums[2] + sums[3];
 }
@@ -958,18 +975,28 @@ void g7_measure(char const* name, dataset& data,
   constexpr std::size_t samples = 15;
   auto const n = indices.size();
   auto proxy = [&] {
-    return g7_range_typed<T, false>(data.aligned.data(), indices.data(), n, passes);
+    return g7_range_typed<T, typed_access::proxy>(
+        data.aligned.data(), indices.data(), n, passes);
   };
   auto fused = [&] {
-    return g7_range_typed<T, true>(data.aligned.data(), indices.data(), n, passes);
+    return g7_range_typed<T, typed_access::fused>(
+        data.aligned.data(), indices.data(), n, passes);
+  };
+  auto checked = [&] {
+    return g7_range_typed<T, typed_access::expected>(
+        data.aligned.data(), indices.data(), n, passes);
   };
   auto variant = [&] {
-    return g7_variant_typed<T>(data.vars.data(), indices.data(), n, passes);
+    return g7_variant_typed<T, false>(data.vars.data(), indices.data(), n, passes);
+  };
+  auto get_if = [&] {
+    return g7_variant_typed<T, true>(data.vars.data(), indices.data(), n, passes);
   };
   auto const expected = proxy();
-  if (fused() != expected || variant() != expected)
+  if (fused() != expected || variant() != expected ||
+      checked() != expected || get_if() != expected)
     throw std::runtime_error("G7 warmup checksum mismatch");
-  std::array<std::array<double, samples>, 3> times{};
+  std::array<std::array<double, samples>, 5> times{};
   auto measure = [&](auto&& operation) {
     auto const start = clock_type::now();
     auto const result = operation();
@@ -986,16 +1013,22 @@ void g7_measure(char const* name, dataset& data,
         case 0: times[0][rep] = measure(proxy); break;
         case 1: times[1][rep] = measure(fused); break;
         case 2: times[2][rep] = measure(variant); break;
+        case 3: times[3][rep] = measure(checked); break;
+        case 4: times[4][rep] = measure(get_if); break;
       }
     }
   }
   for (auto& sample : times) std::sort(sample.begin(), sample.end());
   auto const before = times[0][samples / 2];
   auto const after = times[1][samples / 2];
-  std::printf("%-15s proxy=%7.3f at<T>=%7.3f variant=%7.3f ns/access"
-              "  reduction=%6.1f%%  checksum=%llu OK\n",
+  const auto expected_ns = times[3][samples / 2];
+  const auto get_if_ns = times[4][samples / 2];
+  std::printf("%-15s proxy=%7.3f at<T>=%7.3f variant get=%7.3f"
+              " try_at=%7.3f variant get_if=%7.3f ns/access"
+              "  reduction=%6.1f%%  try_at/get_if=%.3fx  checksum=%llu OK\n",
               name, before, after, times[2][samples / 2],
-              100.0 * (1.0 - after / before),
+              expected_ns, get_if_ns, 100.0 * (1.0 - after / before),
+              expected_ns / get_if_ns,
               static_cast<unsigned long long>(expected));
 }
 

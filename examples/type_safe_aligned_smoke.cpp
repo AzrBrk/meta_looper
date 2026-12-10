@@ -6,6 +6,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,75 @@ struct boom {
   // 不用 explicit：seek_to::emplace 按目标类型取参，initialize 传的是用户给的实参。
   boom(int) { throw std::runtime_error("boom"); }
 };
+
+struct no_throw_slot {
+  static inline int constructed = 0;
+  static inline int destroyed = 0;
+  int value;
+
+  explicit no_throw_slot(int n) noexcept : value(n) { ++constructed; }
+  no_throw_slot(no_throw_slot const&) = delete;
+  ~no_throw_slot() noexcept { destroyed = destroyed * 10 + value; }
+};
+
+struct throwing_destructor {
+  ~throwing_destructor() noexcept(false) {}
+};
+
+template <class Range>
+concept accepts_int_in_expected = requires(std::span<std::byte> buffer) {
+  { Range::try_initialize(buffer, 1) } noexcept;
+};
+
+template <class Range>
+concept destroys_in_expected = requires(Range const& range) {
+  { try_destroy_range(range) } noexcept;
+};
+
+static_assert(accepts_int_in_expected<type_safe_aligned_range<0, no_throw_slot>>);
+static_assert(!accepts_int_in_expected<type_safe_aligned_range<0, boom>>);
+static_assert(!destroys_in_expected<type_safe_aligned_range<0, throwing_destructor>>);
+
+bool test_expected_range() {
+  using range_t = type_safe_aligned_range<0, no_throw_slot, double, no_throw_slot>;
+  alignas(double) alignas(no_throw_slot) std::byte storage[range_t::bytes + 1]{};
+  no_throw_slot::constructed = 0;
+  no_throw_slot::destroyed = 0;
+
+  auto short_buffer = range_t::try_initialize(
+      std::span{storage}.first(range_t::bytes - 1), 1, 2.0, 3);
+  auto misaligned = range_t::try_initialize(std::span{storage}.subspan(1), 1, 2.0, 3);
+  auto empty = range_t::try_view({});
+  if (short_buffer || short_buffer.error() != range_error::insufficient_storage ||
+      misaligned || misaligned.error() != range_error::misaligned_storage ||
+      empty || empty.error() != range_error::null_pointer ||
+      no_throw_slot::constructed != 0) return false;
+
+  range_t null_view{nullptr};
+  auto null_slot = null_view.try_at<double>(1);
+  auto null_destroy = try_destroy_range(null_view);
+  if (null_slot || null_slot.error() != range_error::null_pointer ||
+      null_destroy || null_destroy.error() != range_error::null_pointer) return false;
+
+  auto range = range_t::try_initialize(std::span{storage}.first(range_t::bytes), 1, 2.0, 3);
+  if (!range) return false;
+  auto first = range->try_at<no_throw_slot>(0);
+  auto last = range->try_at<no_throw_slot const>(2);
+  auto wrong_type = range->try_at<double>(0);
+  auto out_of_bounds = range->try_at<double>(range_t::size());
+  const bool access_ok = first && (*first)->value == 1 && last && (*last)->value == 3 &&
+      !wrong_type && wrong_type.error() == range_error::type_not_safe &&
+      !out_of_bounds && out_of_bounds.error() == range_error::index_exceed;
+  const auto destroyed = try_destroy_range(*range);
+  if (!access_ok || !destroyed || no_throw_slot::destroyed != 31) return false;
+
+  using packed_t = type_safe_aligned_range<1, char, int>;
+  alignas(int) std::byte packed[packed_t::bytes + alignof(int) - 1]{};
+  auto unaligned_packed = packed_t::try_view(packed);
+  auto aligned_packed = packed_t::try_view(std::span{packed}.subspan(alignof(int) - 1));
+  return !unaligned_packed && unaligned_packed.error() == range_error::misaligned_storage &&
+      aligned_packed.has_value();
+}
 
 // 布局：int@0, double@8, char@16，总大小按最大对齐（double=8）收尾 -> 24。
 static_assert(field_size<0, int, double, char>() == 24);
@@ -289,7 +359,9 @@ bool run() {
 }  // namespace type_safe_tests
 
 int main() {
-  const bool ok = type_safe_tests::run();
+  const bool legacy_ok = type_safe_tests::run();
+  const bool expected_ok = type_safe_tests::test_expected_range();
+  const bool ok = legacy_ok && expected_ok;
   std::cout << (ok ? "PASS" : "FAIL") << '\n';
   return ok ? 0 : 1;
 }
