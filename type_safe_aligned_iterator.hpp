@@ -46,6 +46,7 @@
 #include <functional>
 #include <istream>
 #include <limits>
+#include <memory>
 #include <new>
 #include <ostream>
 #include <span>
@@ -80,6 +81,12 @@ using stored_type_t =
     std::conditional_t<std::is_reference_v<T>,
                        std::reference_wrapper<std::remove_reference_t<T>>, T>;
 
+template <std::size_t Alignment, class... Ty>
+class type_safe_aligned_range;
+
+template <std::size_t Alignment, class... Ty>
+void destroy_range(type_safe_aligned_range<Alignment, Ty...> const&);
+
 // ============================================================================
 // 1) Layout computation
 // ============================================================================
@@ -96,30 +103,171 @@ constexpr std::size_t max_alignof_v = [] {
 
 namespace layout_details {
 
+template <class T>
+inline constexpr bool is_range = false;
+
+template <std::size_t Alignment, class... Ty>
+inline constexpr bool is_range<type_safe_aligned_range<Alignment, Ty...>> = true;
+
+template <class T>
+concept range_slot = is_range<std::remove_cv_t<T>>;
+
+// Layout-only type: no instance (and no view pointer) is stored in the buffer.
+template <class T, std::size_t Align, std::size_t Bytes>
+struct alignas(Align) layout_slot {
+  std::byte storage[Bytes];
+};
+
+template <std::size_t Alignment, class... Ty>
+struct layout_spec {
+  static constexpr bool nested = (range_slot<stored_type_t<Ty>> || ...);
+  static constexpr std::size_t iterator_alignment = nested ? 0 : Alignment;
+
+  template <class T>
+  struct cell {
+    static auto select() {
+      if constexpr (range_slot<T>) {
+        return std::type_identity<layout_slot<T,
+            (Alignment > T::alignment ? Alignment : T::alignment), T::bytes>>{};
+      } else if constexpr (nested && Alignment != 0) {
+        return std::type_identity<layout_slot<T, Alignment, sizeof(T)>>{};
+      } else {
+        return std::type_identity<T>{};
+      }
+    }
+    using type = typename decltype(select())::type;
+  };
+
+  using source = meta_istream_list<typename cell<stored_type_t<Ty>>::type...>;
+  using receiver = meta_aligned_iterator<iterator_alignment>;
+  static constexpr std::size_t alignment = iterator_alignment == 0
+      ? max_alignof_v<typename cell<stored_type_t<Ty>>::type...> : Alignment;
+};
+
+template <class Seek, class Cell = typename Seek::type>
+struct logical_cursor {
+  using type = Seek;
+};
+
+template <class Seek, class T, std::size_t Align, std::size_t Bytes>
+struct logical_cursor<Seek, layout_slot<T, Align, Bytes>> {
+  struct cursor : Seek {
+    using type = T;
+
+    template <class Byte>
+      requires std::same_as<std::remove_cv_t<Byte>, std::byte> &&
+               (!range_slot<T> || !std::is_const_v<Byte>)
+    decltype(auto) get(Byte* base) const noexcept {
+      if constexpr (range_slot<T>) {
+        return T{this->address_of(base)};
+      } else if constexpr (std::is_const_v<Byte>) {
+        return *std::launder(reinterpret_cast<T const*>(base + Seek::value));
+      } else {
+        return *std::launder(reinterpret_cast<T*>(base + Seek::value));
+      }
+    }
+
+    template <class Arg>
+      requires (!range_slot<T> && std::is_constructible_v<T, Arg>)
+    void emplace(std::byte* base, Arg&& arg) const {
+      ::new (static_cast<void*>(this->address_of(base))) T(std::forward<Arg>(arg));
+    }
+
+    void destroy(std::byte* base) const {
+      if constexpr (range_slot<T>) {
+        destroy_range(get(base));
+      } else {
+        std::destroy_at(reinterpret_cast<T*>(this->address_of(base)));
+      }
+    }
+  };
+  using type = cursor;
+};
+
+template <class Seek>
+using logical_cursor_t = typename logical_cursor<Seek>::type;
+
 // The aligned iterator after consuming every type: its ::type is the last
 // seek_to, whose advance_t is the end offset (before the tail rounding). The
 // old looper spelling is gone; the pipe is the receive-to-init walker now.
-template <std::size_t Alignment, class... Ty>
+template <class Spec>
 using aligned_receiver_after_all =
-    typename meta_pipe<meta_istream_list<Ty...>>
-        ::template run<meta_aligned_iterator<Alignment>>::type::to;
+    typename meta_pipe<typename Spec::source>
+        ::template run<typename Spec::receiver>::type::to;
+
+template <class Spec, pure_meta_object_t Output>
+struct offset_stream_result {
+  using offsets = typename meta_pipe<typename Spec::source>
+      ::template all_to<typename Spec::receiver>::template run<Output>::type::to_t;
+  static auto select() {
+    if constexpr (Spec::nested) {
+      return std::type_identity<typename offsets::template for_each<logical_cursor_t>>{};
+    } else {
+      return std::type_identity<offsets>{};
+    }
+  }
+  using type = typename decltype(select())::type;
+};
+
+template <class Spec, pure_meta_object_t Output>
+using offset_stream = typename offset_stream_result<Spec, Output>::type;
+
+template <class T, class Key = std::remove_cv_t<T>>
+struct leaf_types {
+  using type = exp_list<T>;
+};
+
+template <class T>
+struct append_leaves {
+  template <pure_meta_object_t Output>
+  using apply = meta_invoke<Output, typename leaf_types<T>::type>;
+};
+
+template <class T, std::size_t Alignment, class... Ty>
+struct leaf_types<T, type_safe_aligned_range<Alignment, Ty...>> {
+  using type = typename decltype([] {
+    if constexpr ((range_slot<stored_type_t<Ty>> || ...)) {
+      return std::type_identity<meta_produce_t<meta_fold<meta_jostream<exp_list<>>,
+          append_leaves<stored_type_t<Ty>>::template apply...>>>{};
+    } else {
+      return std::type_identity<exp_list<stored_type_t<Ty>...>>{};
+    }
+  }())::type;
+};
+
+template <class T>
+using leaf_types_t = typename leaf_types<T>::type;
+
+template <class T, class... Args>
+inline constexpr bool nothrow_initialize = false;
+
+template <class... Ty, class... Args>
+  requires (sizeof...(Ty) == sizeof...(Args))
+inline constexpr bool nothrow_initialize<exp_list<Ty...>, Args...> =
+    (std::is_nothrow_constructible_v<Ty, Args> && ...);
+
+template <class List>
+inline constexpr bool nothrow_destroy = false;
+
+template <class... Ty>
+inline constexpr bool nothrow_destroy<exp_list<Ty...>> =
+    (std::is_nothrow_destructible_v<Ty> && ...);
 
 }  // namespace layout_details
 
 // Byte size of the whole layout: advance past the last slot, then round by the layout boundary.
-// Alignment == 0 rounds by the strictest type alignment (memory layout, tail padding included);
-// Alignment != 0 rounds by that boundary (1 = packed, no tail padding).
+// For flat layouts, Alignment == 0 rounds by the strictest type alignment
+// and Alignment != 0 rounds by that boundary. Nested slots can raise it.
 // References are normalized to std::reference_wrapper first (pointer size and alignment).
 template <std::size_t Alignment = 0, class... Ty>
 consteval std::size_t field_size() {
   static_assert(sizeof...(Ty) > 0, "field_size requires at least one type");
   static_assert(Alignment == 0 || std::has_single_bit(Alignment),
                 "field_size alignment must be 0 or a power of two");
-  using end_seek = layout_details::aligned_receiver_after_all<
-      Alignment, stored_type_t<Ty>...>;
-  constexpr std::size_t raw_end = end_seek::type::advance_t::value;
-  constexpr std::size_t align =
-      Alignment == 0 ? max_alignof_v<stored_type_t<Ty>...> : Alignment;
+  using spec = layout_details::layout_spec<Alignment, Ty...>;
+  using end_seek = meta_produce_t<layout_details::aligned_receiver_after_all<spec>>;
+  constexpr std::size_t raw_end = end_seek::advance_t::value;
+  constexpr std::size_t align = spec::alignment;
   return raw_end + ((0 - raw_end) & (align - 1));
 }
 
@@ -309,6 +457,7 @@ struct aligned_iterator_storage {
 
 // Starts the lifetime of T on the current slot with placement new.
   template <class T>
+  requires (!layout_details::range_slot<std::remove_cvref_t<T>>)
   bool emplace(T&& val) {
     using value_type = std::remove_cvref_t<T>;
     if constexpr (!slot_type_allowed<value_type>()) {
@@ -331,6 +480,7 @@ struct aligned_iterator_storage {
 
 // Checked T& on the current slot (adding const is allowed: an int slot reads as const int&).
   template <class T>
+    requires (!layout_details::range_slot<std::remove_cvref_t<T>>)
   operator T&() const {
     if constexpr (!slot_type_allowed<T>()) {
       static_assert(slot_type_allowed<T>(),
@@ -353,6 +503,7 @@ struct aligned_iterator_storage {
 // Checked assignment of a T already constructed on the current slot.
 // Writes do not use the const-adding match (T must be the slot type itself, not its const version).
   template <class T>
+    requires (!layout_details::range_slot<T>)
   void operator=(T const& val) {
     using value_type = std::remove_cv_t<T>;
     if constexpr (!slot_type_allowed<value_type>()) {
@@ -373,11 +524,15 @@ struct aligned_iterator_storage {
   }
 
   template <class T>
-  T& as() const {
+  decltype(auto) as() const {
     if (!safe<T>()) {
       throw exception(error::type_not_safe);
     }
-    return *std::launder(reinterpret_cast<std::remove_reference_t<T>*>(ptr));
+    if constexpr (layout_details::range_slot<std::remove_reference_t<T>>) {
+      return std::remove_reference_t<T>{ptr};
+    } else {
+      return *std::launder(reinterpret_cast<std::remove_reference_t<T>*>(ptr));
+    }
   }
 
   template <numeric_operand U>
@@ -629,19 +784,44 @@ struct aligned_iterator_storage {
 // The new spelling is identical - the pipe is implemented in exactly this shape.
 // Ty... is normalized first: int& means std::reference_wrapper<int>.
 template <std::size_t Alignment = 0, class... Ty>
-using aligned_offset_stream =
-    typename meta_pipe<meta_istream_list<stored_type_t<Ty>...>>
-        ::template all_to<meta_aligned_iterator<Alignment>>
-        ::template run<meta_ostream<>>::type::to_t;
+using aligned_offset_stream = layout_details::offset_stream<
+    layout_details::layout_spec<Alignment, Ty...>, meta_ostream<>>;
 
 // Reverse offset stream: meta_rostream prepends each step seek_to, so the resulting list already
 // is a reversed table of absolute coordinates - entry j is the seek_to of reverse slot j, with
 // value as the offset from the buffer start, type as that slot type and destroy built in.
 template <std::size_t Alignment = 0, class... Ty>
-using reverse_aligned_offset_stream =
-    typename meta_pipe<meta_istream_list<stored_type_t<Ty>...>>
-        ::template all_to<meta_aligned_iterator<Alignment>>
-        ::template run<meta_rostream<>>::type::to::type;
+using reverse_aligned_offset_stream = layout_details::offset_stream<
+    layout_details::layout_spec<Alignment, Ty...>, meta_rostream<>>;
+
+namespace layout_detail {
+
+template <std::size_t Alignment, class T>
+constexpr bool slot_access_aligned() {
+  if constexpr (layout_details::range_slot<T>) return true;
+  else return meta_iostream::layout_is_aligned<T, Alignment>;
+}
+
+template <std::size_t Alignment, class... Ty>
+struct aligned_layout;
+
+template <class Range>
+struct view_layout;
+
+template <std::size_t Alignment, class... Ty>
+struct view_layout<type_safe_aligned_range<Alignment, Ty...>>
+    : aligned_layout<Alignment, Ty...> {};
+
+template <std::size_t Alignment, class T>
+constexpr bool slot_naturally_aligned() {
+  if constexpr (layout_details::range_slot<T>) {
+    return view_layout<std::remove_cv_t<T>>::naturally_aligned;
+  } else {
+    return slot_access_aligned<Alignment, T>();
+  }
+}
+
+}  // namespace layout_detail
 
 // Whether the layout can be accessed safely: Alignment keeps every cell aligned to alignof(T), or
 // the target accepts unaligned access. On weakly aligned CPUs (old ARM/MIPS/SPARC) a packed
@@ -652,13 +832,16 @@ using reverse_aligned_offset_stream =
 template <std::size_t Alignment, class... Ty>
 inline constexpr bool layout_access_ok =
     meta_iostream::unaligned_access_ok ||
-    (meta_iostream::layout_is_aligned<stored_type_t<Ty>, Alignment> && ...);
+    (layout_detail::slot_access_aligned<Alignment, stored_type_t<Ty>>() && ...);
 
 namespace layout_detail {
 
 // Static facts of the aligned layout: both iterators share this one, and addresses always use absolute offsets.
 template <std::size_t Alignment, class... Ty>
 struct aligned_layout {
+  using spec = layout_details::layout_spec<Alignment, Ty...>;
+  static constexpr bool naturally_aligned =
+      (slot_naturally_aligned<Alignment, stored_type_t<Ty>>() && ...);
 // offsets[i] is the absolute byte offset of slot i from the buffer start (not a neighbour delta).
   static constexpr auto offsets =
       to_meta_array_t<aligned_offset_stream<Alignment, Ty...>>::array();
@@ -672,25 +855,45 @@ struct aligned_layout {
 
   static bool is_aligned(std::byte* base) noexcept {
     const auto address = reinterpret_cast<std::uintptr_t>(base);
-    if constexpr ((meta_iostream::layout_is_aligned<stored_type_t<Ty>, Alignment> && ...)) {
-      constexpr auto boundary =
-          Alignment == 0 ? max_alignof_v<stored_type_t<Ty>...> : Alignment;
-      return address % boundary == 0;
-    } else {
+    if (address % spec::alignment != 0) return false;
+    if constexpr (!naturally_aligned) {
       // A packed layout can still be naturally aligned at a particular address.
-      if (address % Alignment != 0) return false;
       bool aligned = true;
       using source = meta_istream<aligned_offset_stream<Alignment, Ty...>>;
       meta_states::run<stream_states_co<>, meta_iterator, source>::for_each_void(
-          [address, &aligned](auto stream) noexcept {
+          [base, &aligned](auto stream) noexcept {
             using cursor = decltype(stream.object());
-            aligned = aligned &&
-                (address + cursor::value) % alignof(typename cursor::type) == 0;
+            using T = typename cursor::type;
+            if constexpr (layout_details::range_slot<T>) {
+              if constexpr (!view_layout<std::remove_cv_t<T>>::naturally_aligned) {
+                aligned = aligned && view_layout<std::remove_cv_t<T>>::is_aligned(
+                    cursor{}.address_of(base));
+              }
+            } else if constexpr (!slot_naturally_aligned<Alignment, T>()) {
+              aligned = aligned && reinterpret_cast<std::uintptr_t>(
+                  cursor{}.address_of(base)) % alignof(T) == 0;
+            }
           });
       return aligned;
     }
+    return true;
   }
 };
+
+template <class T>
+struct checked_slot {
+  using type = std::remove_reference_t<T>*;
+};
+
+template <class T>
+  requires layout_details::range_slot<std::remove_reference_t<T>>
+struct checked_slot<T> {
+  using type = std::remove_reference_t<T>;
+};
+
+template <bool Checked, std::size_t Alignment, class... Ty, class... Args>
+void initialize_nested(type_safe_aligned_range<Alignment, Ty...> const& range,
+                       Args&&... args) noexcept(Checked);
 
 // Every entry in the coordinate table remembers its cell type (seek_to<absolute offset, T>::type).
 template <class Seek>
@@ -877,9 +1080,8 @@ enum class range_error {
   null_pointer, insufficient_storage, misaligned_storage, index_exceed, type_not_safe
 };
 
-// Alignment is the same parameter as for the iterators and field_size: 0 aligns every cell by
-// alignof (memory layout), a power of two uses that boundary (1 = packed). initialize / begin /
-// rbegin all follow it.
+// Alignment is also used by the iterators and field_size. A nested slot may
+// require a stricter boundary, without changing the alignment of scalar slots.
 template <std::size_t Alignment = 0, class... Ty>
 class type_safe_aligned_range {
   static_assert(layout_access_ok<Alignment, Ty...>,
@@ -887,13 +1089,16 @@ class type_safe_aligned_range {
                 "unaligned access (use meta_wire_iterator for wire data, or "
                 "alignment >= alignof(T))");
 
+  using spec = layout_details::layout_spec<Alignment, Ty...>;
+
  public:
   static constexpr std::size_t bytes = field_size<Alignment, Ty...>();
+  static constexpr std::size_t alignment = spec::alignment;
   type_safe_aligned_range() = delete;  // no default construction; a base pointer is required
   // base_ptr must address storage large enough for the whole Ty... layout.
   // References may be written directly in Ty... (int&, say): layout and storage use
   // std::reference_wrapper, but values still require std::ref / std::cref.
-  explicit type_safe_aligned_range(std::byte* base_ptr) : base_ptr_(base_ptr) {}
+  explicit type_safe_aligned_range(std::byte* base_ptr) noexcept : base_ptr_(base_ptr) {}
 
   // Validates storage, not the lifetime of the objects it may hold.
   [[nodiscard]] static std::expected<type_safe_aligned_range, range_error>
@@ -907,21 +1112,25 @@ class type_safe_aligned_range {
   }
 
   template <class... Args>
-    requires (sizeof...(Args) == sizeof...(Ty)) &&
-             (std::is_nothrow_constructible_v<stored_type_t<Ty>, Args&&> && ...)
+    requires layout_details::nothrow_initialize<
+        layout_details::leaf_types_t<type_safe_aligned_range>, Args&&...>
   [[nodiscard]] static std::expected<type_safe_aligned_range, range_error>
   try_initialize(std::span<std::byte> buffer, Args&&... args) noexcept {
     auto range = try_view(buffer);
     if (!range) return range;
 
-    meta_states::run<stream_states_co<>, meta_aligned_iterator<Alignment>,
-                     meta_istream_list<stored_type_t<Ty>...>>::for_each_forward_void(
-        [data = range->data()](auto stream, auto&& arg) noexcept {
-          auto cursor = stream.object();
-          using slot_type = typename decltype(cursor)::type;
-          ::new (static_cast<void*>(cursor.address_of(data)))
-              slot_type(std::forward<decltype(arg)>(arg));
-        }, std::forward<Args>(args)...);
+    if constexpr (spec::nested) {
+      layout_detail::initialize_nested<true>(*range, std::forward<Args>(args)...);
+    } else {
+      meta_states::run<stream_states_co<>, meta_aligned_iterator<Alignment>,
+                       meta_istream_list<stored_type_t<Ty>...>>::for_each_forward_void(
+          [data = range->data()](auto stream, auto&& arg) noexcept {
+            auto cursor = stream.object();
+            using slot_type = typename decltype(cursor)::type;
+            ::new (static_cast<void*>(cursor.address_of(data)))
+                slot_type(std::forward<decltype(arg)>(arg));
+          }, std::forward<Args>(args)...);
+    }
     return range;
   }
 
@@ -973,7 +1182,7 @@ class type_safe_aligned_range {
 // Type known, index still run time: validate the slot first, then access through a constant
 // absolute offset. Exception priority matches the proxy: out of range, null, type mismatch.
   template <class T>
-  T& at(std::size_t index) const {
+  decltype(auto) at(std::size_t index) const {
     using storage_type = aligned_iterator_storage<Ty...>;
     using exception = typename storage_type::exception;
     if constexpr (!is_slot_convertible<T, stored_type_t<Ty>...>) {
@@ -997,17 +1206,21 @@ class type_safe_aligned_range {
         }
         using cursor =
             typename aligned_offset_stream<Alignment, Ty...>::template at<slot>;
-        return *std::launder(reinterpret_cast<std::remove_reference_t<T>*>(
-            cursor{}.address_of(base_ptr_)));
+        if constexpr (layout_details::range_slot<std::remove_reference_t<T>>) {
+          return std::remove_reference_t<T>{cursor{}.address_of(base_ptr_)};
+        } else {
+          return *std::launder(reinterpret_cast<std::remove_reference_t<T>*>(
+              cursor{}.address_of(base_ptr_)));
+        }
       } else {
-        return static_cast<T&>((*this)[index]);
+        return (*this)[index].template as<T>();
       }
     }
   }
 
   template <class T>
     requires is_slot_convertible<T, stored_type_t<Ty>...>
-  [[nodiscard]] std::expected<std::remove_reference_t<T>*, range_error>
+  [[nodiscard]] std::expected<typename layout_detail::checked_slot<T>::type, range_error>
   try_at(std::size_t index) const noexcept {
     if (index >= size()) return std::unexpected(range_error::index_exceed);
     if (base_ptr_ == nullptr) return std::unexpected(range_error::null_pointer);
@@ -1024,21 +1237,28 @@ class type_safe_aligned_range {
       if (volatile_slots[index]) return std::unexpected(range_error::type_not_safe);
     }
     auto* address = base_ptr_ + layout_detail::aligned_layout<Alignment, Ty...>::offsets[index];
-    if (reinterpret_cast<std::uintptr_t>(address) % alignof(slot_type) != 0) {
-      return std::unexpected(range_error::misaligned_storage);
+    if constexpr (layout_details::range_slot<slot_type>) {
+      if (!layout_detail::view_layout<std::remove_cv_t<slot_type>>::is_aligned(address)) {
+        return std::unexpected(range_error::misaligned_storage);
+      }
+      return slot_type{address};
+    } else {
+      if (reinterpret_cast<std::uintptr_t>(address) % alignof(slot_type) != 0) {
+        return std::unexpected(range_error::misaligned_storage);
+      }
+      return std::launder(reinterpret_cast<slot_type*>(address));
     }
-    return std::launder(reinterpret_cast<slot_type*>(address));
   }
 
 // ---- Compile-time index: r.get<I>() / get<I>(r) / structured bindings ----
-// Returns the exact type reference of that slot (the normalized Ty... type).
+// Returns a scalar slot by reference or a nested range view by value.
 // The cursor is the same seek_to used by slot_at<I>: base + constant offset + launder, with
 // no run-time checks and no extra table lookup for any Alignment.
   //
 // Note const: the range is a view and constness does not propagate to elements (as with
 // std::span, whose data() const returns a writable pointer), so get<I>() on a const range is still T&.
   template <std::size_t I>
-  auto& get() const noexcept {
+  decltype(auto) get() const noexcept {
     static_assert(I < sizeof...(Ty), "type_safe_aligned_range::get<I>: slot index out of range");
     using cursor = typename aligned_offset_stream<Alignment, Ty...>::template at<I>;
     return cursor{}.get(base_ptr_);
@@ -1072,7 +1292,7 @@ constexpr slot_cursor_t<I, Range> slot_at(Range const&) noexcept {
 // get<I>(range): the ADL entry for compile-time indexing, equivalent to range.get<I>().
 // Structured bindings and generic code use it (together with tuple_size / tuple_element below).
 template <std::size_t I, std::size_t Alignment, class... Ty>
-auto& get(type_safe_aligned_range<Alignment, Ty...> const& range) noexcept {
+decltype(auto) get(type_safe_aligned_range<Alignment, Ty...> const& range) noexcept {
   static_assert(I < sizeof...(Ty), "get<I>(range): slot index out of range");
   return range.template get<I>();
 }
@@ -1090,35 +1310,111 @@ void destroy_constructed(std::byte* data) {
   using source =
       meta_iostream::meta_istream<reverse_aligned_offset_stream<Alignment, Ty...>>;
   meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
-                   source>::for_each([data](auto ptr_stream) {
+                   source>::for_each_void([data](auto ptr_stream) {
     if constexpr (ptr_stream.index() >= sizeof...(Ty) - Count) {
       ptr_stream.object().destroy(data);
     }
   });
 }
 
+namespace layout_detail {
+
+// W3 publishes the end of this slot's argument slice. The next layout round
+// starts there, even when a child consumes several inputs in a single round.
+struct initialize_arguments {
+  static constexpr u64 end_mask = 0xFFFF'FFFF;
+
+  template <u8 Window, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    using namespace meta_core64;
+    if constexpr (Window == post_rec_exec && initialized_meta_object_t<Obj>) {
+      using cursor = layout_details::logical_cursor_t<meta_produce_t<Obj>>;
+      constexpr auto user = uw::user_v(U);
+      constexpr auto end = (user & end_mask) +
+          exp_size<layout_details::leaf_types_t<typename cursor::type>>;
+      static_assert(end <= end_mask, "initialize argument index exceeds USER field");
+      // Reissue the seed NOP with the updated USER bits; the repeated key
+      // settles that word without another increment.
+      return uw::with_user(meta_stream64::ops::yield(U), (user & ~end_mask) | end);
+    } else {
+      return U;
+    }
+  }();
+};
+
+template <std::size_t Count>
+using argument_indices = typename meta_states::run<stream_states_co<>,
+    meta_ostream<>, index_sequence_istream<Count>>::type::to_t;
+
+template <bool Checked, std::size_t Alignment, class... Ty, class... Args>
+void initialize_nested(type_safe_aligned_range<Alignment, Ty...> const& range,
+                       Args&&... args) noexcept(Checked) {
+  using spec = layout_details::layout_spec<Alignment, Ty...>;
+  using condition = stream_states_co<initialize_arguments>;
+  meta_states::run<condition, typename spec::receiver, typename spec::source>::for_each_void(
+      [data = range.data()](auto stream, auto&&... values) noexcept(Checked) {
+        using cursor = layout_details::logical_cursor_t<decltype(stream.object())>;
+        using T = typename cursor::type;
+        constexpr auto end = meta_core64::uw::user_v(decltype(stream)::states::U) &
+                             initialize_arguments::end_mask;
+        constexpr auto count = exp_size<layout_details::leaf_types_t<T>>;
+        static_assert(end >= count && end <= sizeof...(Args));
+        constexpr auto first = end - count;
+        auto construct = [&] {
+          if constexpr (layout_details::range_slot<T>) {
+            [&]<class... I>(exp_list<I...>) {
+              initialize_nested<Checked>(cursor{}.get(data),
+                  args_at<first + I::value>(
+                      std::forward<decltype(values)>(values)...)...);
+            }(argument_indices<count>{});
+          } else {
+            ::new (static_cast<void*>(cursor{}.address_of(data)))
+                T(args_at<first>(std::forward<decltype(values)>(values)...));
+          }
+        };
+        if constexpr (Checked) {
+          construct();
+        } else {
+          try {
+            construct();
+          } catch (...) {
+            destroy_constructed<stream.index(), Alignment, Ty...>(data);
+            throw;
+          }
+        }
+      }, std::forward<Args>(args)...);
+}
+
+}  // namespace layout_detail
+
 template <std::size_t Alignment, class... Ty, class... Args>
 void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
                 Args&&... args) {
-  static_assert(sizeof...(Ty) == sizeof...(Args),
-                "initialize requires one argument for each range element");
-  auto* data = range.data();
+  using leaves = layout_details::leaf_types_t<type_safe_aligned_range<Alignment, Ty...>>;
+  if constexpr (exp_size<leaves> != sizeof...(Args)) {
+    static_assert(exp_size<leaves> == sizeof...(Args),
+                  "initialize requires one argument for each leaf element");
+  } else if constexpr (layout_details::layout_spec<Alignment, Ty...>::nested) {
+    layout_detail::initialize_nested<false>(range, std::forward<Args>(args)...);
+  } else {
+    auto* data = range.data();
 // Reference slots are normalized to std::reference_wrapper:
 // std::ref(x) / std::cref(x) must be passed here; passing x itself fails to construct.
-  meta_states::run<meta_ios::stream_states_co<>,
-                   meta_aligned_iterator<Alignment>,
-                   meta_istream_list<stored_type_t<Ty>...>>::for_each_forward(
-      [&range, data]<class Stream, class Arg>(Stream ptr_stream, Arg&& value) {
-        try {
-          ptr_stream.object().emplace(data, std::forward<Arg>(value));
-        } catch (...) {
+    meta_states::run<meta_ios::stream_states_co<>,
+                     meta_aligned_iterator<Alignment>,
+                     meta_istream_list<stored_type_t<Ty>...>>::for_each_forward_void(
+        [data]<class Stream, class Arg>(Stream ptr_stream, Arg&& value) {
+          try {
+            ptr_stream.object().emplace(data, std::forward<Arg>(value));
+          } catch (...) {
 // ptr_stream.index() is this round (0-based) slot index: the first index elements are
 // constructed, so destroy exactly those, in reverse.
-          destroy_constructed<ptr_stream.index(), Alignment, Ty...>(data);
-          throw;
-        }
-      },
-      std::forward<Args>(args)...);
+            destroy_constructed<ptr_stream.index(), Alignment, Ty...>(data);
+            throw;
+          }
+        },
+        std::forward<Args>(args)...);
+  }
 }
 // ============================================================================
 // 6.b) Destroy every element (on exception, clean up the constructed prefix in reverse)
@@ -1130,13 +1426,14 @@ void destroy_range(type_safe_aligned_range<Alignment, Ty...>const& range){
     meta_ios::stream_states_co<>,
     meta_iostream::meta_iterator,
     source>
-    ::for_each([&](auto ptr_stream){
+    ::for_each_void([&](auto ptr_stream){
       ptr_stream.object().destroy(range.data());
     });
 }
 
 template <std::size_t Alignment, class... Ty>
-  requires (std::is_nothrow_destructible_v<stored_type_t<Ty>> && ...)
+  requires layout_details::nothrow_destroy<
+      layout_details::leaf_types_t<type_safe_aligned_range<Alignment, Ty...>>>
 [[nodiscard]] std::expected<void, range_error>
 try_destroy_range(type_safe_aligned_range<Alignment, Ty...> const& range) noexcept {
   if (range.data() == nullptr) return std::unexpected(range_error::null_pointer);
@@ -1163,7 +1460,11 @@ std::ostream& operator<<(std::ostream& os,
         using current_type = typename Stream::to_t;
         if (os && s.index() == storage.m_type_index &&
             storage.template safe<current_type>()) {
-          os << static_cast<current_type&>(storage);
+          if constexpr (layout_details::range_slot<current_type>) {
+            throw typename storage_type::exception(storage_type::error::unsupported_operation);
+          } else {
+            os << static_cast<current_type&>(storage);
+          }
         }
       });
   return os;
@@ -1182,7 +1483,11 @@ std::istream& operator>>(std::istream& is,
         using current_type = typename Stream::to_t;
         if (is && s.index() == storage.m_type_index &&
             storage.template safe<current_type>()) {
-          is >> static_cast<current_type&>(storage);
+          if constexpr (layout_details::range_slot<current_type>) {
+            throw typename storage_type::exception(storage_type::error::unsupported_operation);
+          } else {
+            is >> static_cast<current_type&>(storage);
+          }
         }
       });
   return is;
@@ -1195,7 +1500,7 @@ std::istream& operator>>(std::istream& is,
 // ============================================================================
 // type_safe_aligned_range is two things at once:
 //   - a range: begin/end/rbegin/rend plus the run-time r[i] (uniform checked proxy)
-//   - tuple-like: the compile-time get<I>(r) (exact type reference, no checks)
+//   - tuple-like: the compile-time get<I>(r) (scalar reference or child view, no checks)
 // std::array has exactly this shape - operator[] and get<I> coexist because "uniform run-time
 // access" and "compile-time heterogeneous access" are different entry points.
 //

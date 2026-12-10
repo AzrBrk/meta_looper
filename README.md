@@ -297,6 +297,27 @@ Alignment 走，不需要另外传参。
 （`initialize` 要和 `meta_objects::initialize` 消歧，调用时请写
 `type_safe_aligned::initialize(...)`。）
 
+槽位也可以是另一个 TSAR。子 range 的数据内联在父缓冲区中，不存储视图指针；
+子槽起点同时满足父布局和子布局的边界，子槽内部保持自己的对齐规则。嵌套布局的
+`Range::alignment` 是缓冲区起点及末尾填充使用的边界，`Range::bytes` 包含这些填充。
+初始化按从左到右、深度优先的叶槽顺序传参，析构（含构造失败回滚）按反序。
+
+```cpp
+using child = type_safe_aligned_range<8, int, double>;
+using parent = type_safe_aligned_range<4, child, int>;
+alignas(parent::alignment) std::byte buffer[parent::bytes];
+parent r{buffer};
+type_safe_aligned::initialize(r, 10, 2.33, 2);
+auto sub = r.get<0>();                 // 按值返回共享缓冲区的 child 视图
+auto it = r.begin();
+(*it).as<child>().get<0>() = 11;       // 与 sub 指向同一子槽
+type_safe_aligned::destroy_range(r);
+```
+
+`at<child>(i)` 和 `try_at<child>(i)` 同样按值返回子视图（后者用 `std::expected` 包装）。
+不能把子视图本身作为一个槽值赋给代理，子槽也不作为一个值参与 `<<` / `>>`；
+应通过子视图访问叶槽。
+
 #### Fiber 中的无异常接口
 
 以下入口均为 `[[nodiscard]] noexcept`，用 `std::expected` 返回错误，不用异常展开：
@@ -304,8 +325,8 @@ Alignment 走，不需要另外传参。
 | 入口 | 成功结果与检查 |
 | --- | --- |
 | `Range::try_view(buffer)` | 返回不拥有缓冲区的 `Range` 视图；检查 `std::span<std::byte>` 的指针、容量（至少 `Range::bytes`）和对齐，不构造对象。 |
-| `Range::try_initialize(buffer, args...)` | 做同样的检查，通过后才原地直接构造每个槽位；每槽一个参数，可能抛异常的构造在编译期拒绝。 |
-| `range.try_at<T>(i)` | 返回指向活对象的 `T*`（若 `T` 写成引用则去掉引用），检查下标、类型和实际地址对齐，不拷贝槽值。 |
+| `Range::try_initialize(buffer, args...)` | 做同样的检查，通过后才原地直接构造每个叶槽；每个叶槽一个参数，可能抛异常的构造在编译期拒绝。 |
+| `range.try_at<T>(i)` | 返回指向活对象的 `T*`（若 `T` 写成引用则去掉引用），或按值返回子 range 视图；检查下标、类型和实际地址对齐，不拷贝槽值。 |
 | `type_safe_aligned::try_destroy_range(range)` | 返回 `std::expected<void, range_error>`，检查指针和对齐后逆序析构；可能抛异常的析构在编译期拒绝。 |
 
 所有错误的类型都是 `type_safe_aligned::range_error`。检查结果后用 `*result` /
