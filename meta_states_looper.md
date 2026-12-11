@@ -106,8 +106,12 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 
 - `meta_loop64::window_condition<Seed, Fn>`：独立条件，只携带 `seed` 和 `function`。
 - `meta_ios::stream_states_co<Fn, Seed>`：为窗口函数加上流规则。两个参数均可省略。
-- `meta_ios::stream_run<Fn, Receiver, Generator, Args...>`：根据入口的对象类型生成流状态种子，
-  直接返回可用 `::type` 和 `::for_each` 的执行类型（见 §13）。
+- `meta_ios::stream_run<Receiver, [Generator], Args..., [Condition]>`：直接返回可用
+  `::type` 和 `::for_each` 的执行类型。先从末尾取出满足 `window_condition_t` 的条件，
+  再把剩余参数中的首个位置识别为可选生成器（仅当该位置是元对象），其他参数作为 `Args...`。
+  无生成器可写 `stream_run<Receiver, Args..., Condition>`；如果首个 `Args` 本身是元对象，
+  则显式写 `meta_empty_o` 消歧。省略条件时自动生成默认流条件及种子（见 §13）；
+  显式条件（如 `stream_states_co<Fn, Seed>`）及其种子原样使用。
 
 ## 7. Receiver 和 Generator 是什么
 
@@ -122,6 +126,10 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
   或调用 `::for_each` 等回调入口。`Generator` 默认为 `meta_empty_o`。
 - `looper<Condition, Receiver, Generator>` 是可交给 `meta_invoke` 的元函数；
   `meta_invoke<looper<Condition, Receiver, Generator>, Args...>` 与上面的 `run` 对应。
+
+`type_safe_aligned_range` 的 `Range::generator` 可放进任一对象槽。省略生成器参数时，
+`stream_run<Range::generator>` 自行推进接收器，`stream.object()` 可直接用作当前叶槽游标。
+只遍历顶层槽时用 `Range::slot_generator`。见 [TSAR 对齐遍历](README.md#在-looper-中直接遍历对齐槽)。
 
 ## 9. 回调接口：for_each 和 for_each_forward
 
@@ -332,7 +340,7 @@ int main() {
 检查耗尽（包括 `meta_break_signal`），而不是再推进已经耗尽的对象。
 
 `USER` 的相对 bits 32..39（`U` 的 bits 48..55）由流包装器保留；用户 Fn 写入会被恢复。
-`stream_run` 预先放入下表的类型事实，`run<stream_states_co<>, ...>` 默认不预填，
+省略条件的 `stream_run` 预先放入下表的类型事实，`run<stream_states_co<>, ...>` 默认不预填，
 窗口①可补记无源位：
 
 | `USER` 相对 bit | 含义 |

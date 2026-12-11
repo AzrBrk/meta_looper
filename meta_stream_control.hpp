@@ -32,15 +32,46 @@ template <meta_core64::window_fn_t Fn = meta_stream64::unchanged,
 using stream_states_co =
     meta_loop64::window_condition<Seed, meta_stream64::stream_cond64<Fn>>;
 
-// The initial entry: `run<stream_states_co<Fn>, Receiver, Generator>` but the
-// 8-bit stream state block is computed ONCE here, from the generator/receiver
-// types, and carried in the MSO `flags` (seed). stream_states_co re-owns that
-// block every window (the user Fn cannot write it) and reads it in its drop mask.
-template <meta_core64::window_fn_t Fn, meta_objects::meta_object_t Receiver,
-          meta_objects::meta_object_t Generator, class... Args>
-using stream_run = typename meta_states_looper_details::meta_states_looper<
-    stream_states_co<Fn,
-                     meta_stream64::details::stream_seed_word<Generator,
-                                                              Receiver>()>,
-    Receiver, Generator>::template apply<Args...>;
+namespace stream_run_detail {
+
+template <meta_objects::meta_object_t Receiver, class Params>
+struct entry {
+ private:
+  using tail = typename Params::back;
+  static constexpr bool has_condition = meta_loop64::window_condition_t<tail>;
+
+  template <meta_objects::meta_object_t Generator, class... Args>
+  static auto bind(exp_utilities::exp_list<Generator, Args...>) {
+    if constexpr (has_condition) {
+      return std::type_identity<meta_states::run<tail, Receiver, Generator, Args...>>{};
+    } else {
+      using condition = stream_states_co<meta_stream64::unchanged,
+          meta_stream64::details::stream_seed_word<Generator, Receiver>()>;
+      return std::type_identity<meta_states::run<condition, Receiver, Generator, Args...>>{};
+    }
+  }
+
+  template <class... Args>
+  static auto bind(exp_utilities::exp_list<Args...>) {
+    return bind(exp_utilities::exp_list<meta_objects::meta_empty_o, Args...>{});
+  }
+
+  static auto select() {
+    if constexpr (has_condition) {
+      return bind(typename Params::pop_back{});
+    } else {
+      return bind(Params{});
+    }
+  }
+
+ public:
+  using type = typename decltype(select())::type;
+};
+
+}  // namespace stream_run_detail
+
+// stream_run<Receiver, [Generator], Args..., [Condition]>
+template <meta_objects::meta_object_t Receiver, class... Params>
+using stream_run = typename stream_run_detail::entry<
+    Receiver, exp_utilities::exp_list<Params...>>::type;
 }  // namespace meta_ios

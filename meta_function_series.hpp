@@ -13,7 +13,7 @@
 //        series_index / argc_index         - two 16-bit cursors
 //
 //      Binder and return values both use the type_safe_aligned_range layout. The
-//      binder offset array comes from meta_pipe (aligned_offset_stream), and
+//      binder offset array comes from aligned_offset_stream, and
 //      construction / destruction / addressing all use seek_to compile-time
 //      offsets: no heterogeneous value container, linked list, shared_ptr or
 //      per-node heap allocation.
@@ -223,7 +223,7 @@ class function_series {
 
  private:
 // Stage binders also sit in one contiguous buffer with the aligned_range layout:
-// the offset array comes from meta_pipe (aligned_offset_stream), and construction,
+// the offset array comes from aligned_offset_stream, and construction,
 // access and destruction all use seek_to compile-time offsets, never a run-time
 // iterator.
   using stages_list = exp_list<Binders...>;
@@ -253,7 +253,7 @@ class function_series {
  public:
 // Entry I is the absolute offset of binder I from the start of the stages buffer.
 // Same thing as type_safe_aligned_range::aligned_layout::offsets; only the input
-// here is a type list of binders fed through meta_pipe.
+// here is the type list of binders.
   static constexpr auto stage_offsets =
       to_meta_array_t<type_safe_aligned::aligned_offset_stream<
           0, Binders...>>::array();
@@ -272,7 +272,7 @@ class function_series {
   template <std::size_t I>
   using return_cursor = typename returns_layout::template cursor<I>;
 
-// Return-value offset table: the same meta_pipe layout.
+// Return-value offset table: the same aligned layout.
   static constexpr auto return_offsets =
       to_meta_array_t<type_safe_aligned::aligned_offset_stream<
           0, detail::return_slot_of<Binders>...>>::array();
@@ -470,7 +470,7 @@ class function_series {
     return stage_at<I>();
   }
 
-// Run-time index: address of binder index (base plus the meta_pipe offset table).
+// Run-time index: address of binder index (base plus the offset table).
   std::byte* stage_address(std::size_t index) noexcept {
     if (index >= stage_count) throw exception{error::index_exceed};
     return stages_storage_.data() + stage_offsets[index];
@@ -846,7 +846,7 @@ class function_series {
 #endif
   }
 
-// ---- Stage objects (binders): contiguous buffer + meta_pipe offset table ----
+// ---- Stage objects (binders): contiguous buffer + offset table ----
   template <std::size_t I>
   std::byte* stage_address() noexcept {
     return stage_cursor<I>{}.address_of(stages_storage_.data());

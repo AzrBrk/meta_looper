@@ -16,11 +16,11 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 | `meta_stream.hpp` | 管道：`meta_pipe` / `all_to` / `run`（实现；由 `meta_ios.hpp` 统一公开） |
 | `meta_stream_algorithms.hpp` | 管道组合：`transform` / `filter` / `take` / `fold` / `collect` |
 | `meta_iostream.hpp` | 基于元对象协议的输入流、输出流及对齐迭代器 |
-| `type_safe_aligned_iterator.hpp` | 类型安全的对齐字节缓冲迭代器（`meta_pipe` 的实际使用者） |
+| `type_safe_aligned_iterator.hpp` | 类型安全的对齐字节缓冲迭代器与逐槽布局生成器 |
 | `meta_abi_range.hpp` | 非拥有 ABI 协程栈布局：固定 16 字节对齐、寄存器槽、启动返回帧及 Windows shadow space；支持 x86/x64、AAPCS、RISC-V，参见 [布局与切换协议](meta_abi_range.md) |
 | `meta_function_binder.hpp` | `function_binder`：参数栈 = `type_safe_aligned_range`，无堆分配；`bind` / `bind_as` / 成员函数绑定 |
 | `meta_shared_series.hpp` | 独立共享参数栈原型：`link_shared`、按编译期区间取参的 binder；新旧 series 均可用 `series_initialize` 直接初始化空槽位。参见 [实验与测量](examples/shared_series.md) |
-| `meta_function_series.hpp` | `function_series`：多段 binder（连续 aligned_range 缓冲 + `meta_pipe` 偏移表）+ 返回值 aligned_range 缓冲；`link_f` / `series_bind` / `series_cat` / `_continue` / `drive` / `for_each` / `for_each_forward` / `run_loop`；`series[I]` 运行期子链视图 |
+| `meta_function_series.hpp` | `function_series`：多段 binder（连续 aligned_range 缓冲与偏移表）+ 返回值 aligned_range 缓冲；`link_f` / `series_bind` / `series_cat` / `_continue` / `drive` / `for_each` / `for_each_forward` / `run_loop`；`series[I]` 运行期子链视图 |
 | `winapi_series.hpp` | 可组合 WinAPI series：module / register / create / show / message loop，`window_series` / `window_loop_series` |
 | `winapi_ui.hpp` | 组件化 UI：默认绑定组件、标准控件、`place` / `with_child` / `run`；参见 [组件用法](winapi_ui.md) |
 | `meta_objects.hpp` | 元对象协议：`meta_object` / `meta_states_object` / `meta_ret_object` / `meta_empty_o` / `flags_operator`（u64 或 `segment_bank` 载体） |
@@ -36,8 +36,8 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 `meta_ios.hpp` 聚合执行入口、元对象流、流控制、管道和组合算法。
 `meta_iostream.hpp` 可单独包含；`meta_stream.hpp` 可直接使用，不依赖 `meta_ios.hpp`。
 looper 与 pipe 共用四窗口单步、值面指令和计时器，但各自独立调度。
-管道传递上游死亡事件并处理 emit/flush，节点条件决定何时停机。`type_safe_aligned_iterator.hpp` 使用管道生成
-偏移表；binder / series 在对齐布局之上实现参数和返回值缓冲。
+管道传递上游死亡事件并处理 emit/flush，节点条件决定何时停机。TSAR 使用自己的布局生成器
+产出偏移；binder / series 在对齐布局之上实现参数和返回值缓冲。
 
 ## 用法
 
@@ -100,8 +100,11 @@ static_assert(observed() == 1);
 `meta_timer_object` 则通过 `::timer::value` 在各自的 **pre** 窗口判断耗尽，避免再次推进已耗尽对象。
 
 `USER` 字段的相对 bits 32..39（整个 `U` 的 bits 48..55）由流包装器维护，用户写入会被覆盖。
-`meta_ios::stream_run<Fn, Receiver, Generator, Args...>` 在入口根据对象类型预填充该块，
-供初始化边界判定；普通 `run<stream_states_co<>, ...>` 使用默认零种子，空源标志由
+`meta_ios::stream_run<Receiver, [Generator], Args..., [Condition]>` 将满足 `window_condition_t`
+的末尾参数当作显式条件，原样使用其种子；省略条件时才按对象类型预填充该块。
+例如，可写 `stream_run<Receiver, stream_states_co<Fn>>`，不必写 `meta_empty_o` 占位。
+取下可选条件后，只有首项是元对象才把它当作生成器；普通 `run<stream_states_co<>, ...>`
+使用默认零种子，空源标志由
 `pre_gen` 补记。不存在独立的 128 位载体或高字计时器保留区。
 详细布局、计时器和预置门位见 [looper 使用手册](meta_states_looper.md)。
 
@@ -317,6 +320,31 @@ type_safe_aligned::destroy_range(r);
 `at<child>(i)` 和 `try_at<child>(i)` 同样按值返回子视图（后者用 `std::expected` 包装）。
 不能把子视图本身作为一个槽值赋给代理，子槽也不作为一个值参与 `<<` / `>>`；
 应通过子视图访问叶槽。
+
+#### 在 looper 中直接遍历对齐槽
+
+`Range::generator` 是一个 `meta_ret_object`，按从左到右、深度优先的顺序逐次产出叶槽的
+`seek_to` 游标，无需先生成偏移表。游标的 `value` 是相对外层缓冲区起点的字节偏移，
+`align` 是叶槽在自身布局中的有效对齐，`get(data)` 接收外层缓冲区指针。
+若需要逐个访问顶层槽（子 TSAR 作为一个槽，`get(data)` 返回子视图），改用
+`Range::slot_generator`。两者不改变实际存储布局。
+
+```cpp
+using child = type_safe_aligned::type_safe_aligned_range<8, int, double>;
+using range = type_safe_aligned::type_safe_aligned_range<0, char, child, int>;
+using walk = meta_ios::stream_run<range::generator>;
+
+void visit(range const& r) {
+  walk::for_each_void([data = r.data()](auto stream) {
+    auto cursor = stream.object();
+    [[maybe_unused]] auto&& slot = cursor.get(data);
+  });
+}
+```
+
+上例是无独立生成器的单对象模式。也可以写
+`run<stream_states_co<Fn>, meta_iterator, Range::generator>`，把游标产物交给接收器；
+使用 `meta_iterator` 时回调写法不变。布局随对象推进，不占用条件的 `USER` 位域。
 
 #### Fiber 中的无异常接口
 
@@ -626,7 +654,7 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 
 ### 对齐布局实现（`type_safe_aligned_iterator.hpp`）
 
-- **偏移表**：`meta_pipe` 把类型流依次灌进 `meta_aligned_iterator<>`，正向用 `meta_ostream<>`
+- **偏移表**：布局生成器按槽产出 `seek_to`，正向用 `meta_ostream<>`
   收成"绝对偏移表"，反向用 `meta_rostream<>` 收成"逆序的绝对坐标表"（偏移仍相对缓冲区
   起点，只是顺序反了）。两个迭代器各用自己的表，槽位号就是表的下标，不做跨表换算；
   `offsets[i]` 是绝对偏移而不是相邻差值，`++` 只查表重新定位。
@@ -766,7 +794,7 @@ rmdir "$tmp"
 | 堆分配 | 构造时 N 次 `make_shared` | 0 |
 | 运行期下标 | 沿链表递归 + `typeid` 检查 | 槽位号分派 + 编译期偏移表 |
 | 返回值 | `std::tuple` | 同样按 `aligned_range` 布局的对齐缓冲 |
-| 组合 | `exp_shared_node` 串 EFB | binder 也排在 aligned_range 缓冲里（`meta_pipe` 生成偏移表） |
+| 组合 | `exp_shared_node` 串 EFB | binder 也排在 aligned_range 缓冲里（共享 TSAR 布局） |
 
 ### 绑定
 
@@ -893,7 +921,7 @@ using combined = typename decltype(stage)::to_t::template to<function_series>;
 
 `function_series` 的存储就是两段 `std::byte[field_size<...>]`（每段 binder 自身、每段
 返回值）加两个 16 位游标（`series_index` / `argc_index`）；binder 与返回值的偏移表都由
-`meta_pipe` 的 `aligned_offset_stream` 生成，构造 / 寻址 / 销毁全走 `seek_to` 的编译期偏移。
+`aligned_offset_stream` 生成，构造 / 寻址 / 销毁全走 `seek_to` 的编译期偏移。
 取段对象默认按编译期偏移直接 `reinterpret_cast`（placement new 已经构造好、类型编译期
 已知）；想严格按 P0137 的对象模型走 `std::launder`，定义 `META_BIND_STRICT_LAUNDER=1`，
 代价是 GCC 16 上 3 段链慢约 3 倍（`seek_to::get` 里的 `std::launder` 被当成优化屏障）。

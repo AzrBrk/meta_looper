@@ -123,8 +123,8 @@ void print(auto& os, auto&&... args) {
     }();
     static_assert(placeholders == sizeof...(args), "print: placeholder/argument count mismatch");
 
-    meta_ios::stream_run<print_detail::condition,
-        meta_iostream::meta_ostream<>, meta_iostream::meta_istream<str_to_list<s>>>
+    meta_ios::stream_run<meta_iostream::meta_ostream<>,
+        meta_iostream::meta_istream<str_to_list<s>>, meta_ios::stream_states_co<print_detail::condition>>
         ::for_each_forward([&](auto str_stream, auto&& arg) {
             using fragment = typename decltype(str_stream.object())::pop_back;
             using terminated = typename fragment::template push_back<exp_char<'\0'>>;

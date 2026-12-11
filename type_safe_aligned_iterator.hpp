@@ -4,7 +4,7 @@
 // type_safe_aligned_iterator: type-safe aligned byte-buffer iterators.
 //
 // Ported from type_safe_aligned_iterator.hpp (meta_stream_head_only) onto meta_looper.
-// The public API is unchanged:
+// The public API:
 //
 //   type_safe_aligned_iterator<Alignment, Ty...>         forward iterator (operator* / ++ / ==)
 //   type_safe_aligned_reverse_iterator<Alignment, Ty...> reverse iterator (used by destroy)
@@ -22,13 +22,10 @@
 //
 // The implementation is built entirely on meta_looper:
 //
-//   - Aligned offsets: meta_pipe feeds the type stream through meta_aligned_iterator<>;
-//     forward collects absolute offsets with meta_ostream<>, reverse uses meta_rostream<>
-//     to collect a reversed table of absolute coordinates (offsets still count from the
-//     buffer start; only the order is reversed). Each iterator owns its own table, and a
-//     slot index is that table subscript - no cross-table arithmetic.
-//   - Total size: meta_pipe runs meta_aligned_iterator<> to the end and reads the last
-//     seek_to's advance_t; max alignment is a plain fold (max_alignof_v).
+//   - The slot generator advances the type stream and layout iterator together.
+//     The public generator descends into child slots; runtime iterator tables
+//     collect the top-level offsets with meta_ostream<> or meta_rostream<>.
+//   - Total size rounds the final seek_to's advance_t by the layout alignment.
 //   - type_mask: a direct pack fold over const_convertible, packed into two u64 halves
 //     (low = bits 0..63, high = 64..127). The old class-type 128-bit MSO bitmap is retired (D1);
 //     the two-word shape keeps the 128-type limit with no class-type arithmetic.
@@ -187,30 +184,120 @@ struct logical_cursor<Seek, layout_slot<T, Align, Bytes>> {
 template <class Seek>
 using logical_cursor_t = typename logical_cursor<Seek>::type;
 
-// The aligned iterator after consuming every type: its ::type is the last
-// seek_to, whose advance_t is the end offset (before the tail rounding). The
-// old looper spelling is gone; the pipe is the receive-to-init walker now.
-template <class Spec>
-using aligned_receiver_after_all =
-    typename meta_pipe<typename Spec::source>
-        ::template run<typename Spec::receiver>::type::to;
+// In a receiver-only run, pack_stream::object() constructs the payload. Give
+// it the same cursor interface as the result without exposing the stream state.
+template <meta_ret_object_t Input, pure_meta_object_t Layout>
+struct seek_position : logical_cursor_t<meta_produce_t<Layout>>, end_of_stream<false> {
+  using input = Input;
+  using layout = Layout;
+  using cursor = logical_cursor_t<meta_produce_t<Layout>>;
+};
 
-template <class Spec, pure_meta_object_t Output>
-struct offset_stream_result {
-  using offsets = typename meta_pipe<typename Spec::source>
-      ::template all_to<typename Spec::receiver>::template run<Output>::type::to_t;
+struct seek_result {
+  template <class Position>
+  using apply = typename Position::cursor;
+};
+
+template <class Spec>
+struct advance_layout {
+ private:
+  template <meta_ret_object_t Input, pure_meta_object_t Layout>
   static auto select() {
-    if constexpr (Spec::nested) {
-      return std::type_identity<typename offsets::template for_each<logical_cursor_t>>{};
+    if constexpr (eol<meta_produce_t<Input>>) {
+      return std::type_identity<end_of_stream<true>>{};
     } else {
-      return std::type_identity<offsets>{};
+      return std::type_identity<seek_position<Input, meta_object_invoke<Layout, Input>>>{};
     }
   }
-  using type = typename decltype(select())::type;
+
+  template <end_of_stream_t Position>
+  static auto advance() {
+    if constexpr (Position::end) {
+      return std::type_identity<Position>{};
+    } else {
+      return select<meta_invoke<typename Position::input>, typename Position::layout>();
+    }
+  }
+
+ public:
+  template <no_arguments>
+  using initialize = typename decltype(
+      select<meta_invoke<typename Spec::source>, typename Spec::receiver>())::type;
+
+  template <end_of_stream_t Position, class...>
+  using apply = typename decltype(advance<Position>())::type;
+};
+
+template <class Spec>
+using layout_generator = meta_ret_object<advance_layout<Spec>, end_of_ret<seek_result>>;
+
+template <meta_ret_object_t Slots, class Cursor, meta_object_t Child = meta_empty_o>
+struct leaf_position : Cursor, end_of_stream<false> {
+  using slots = Slots;
+  using child = Child;
+  using cursor = Cursor;
+};
+
+template <meta_ret_object_t Slots>
+struct advance_leaves {
+ private:
+  template <meta_ret_object_t Parent, meta_ret_object_t Child>
+  static auto select_child() {
+    using child_cursor = meta_produce_t<Child>;
+    if constexpr (eol<child_cursor>) {
+      return select<meta_invoke<Parent>>();
+    } else {
+      using slot_cursor = meta_produce_t<Parent>;
+      using cursor = meta_iostream::aligned_iterator_detail::seek_to<
+          slot_cursor::value + child_cursor::value, typename child_cursor::type,
+          child_cursor::align>;
+      return std::type_identity<leaf_position<Parent, cursor, Child>>{};
+    }
+  }
+
+  template <meta_ret_object_t Current>
+  static auto select() {
+    using cursor = meta_produce_t<Current>;
+    if constexpr (eol<cursor>) {
+      return std::type_identity<end_of_stream<true>>{};
+    } else if constexpr (range_slot<typename cursor::type>) {
+      using range = std::remove_cv_t<typename cursor::type>;
+      return select_child<Current, meta_invoke<typename range::generator>>();
+    } else {
+      return std::type_identity<leaf_position<Current, cursor>>{};
+    }
+  }
+
+  template <end_of_stream_t Position>
+  static auto advance() {
+    if constexpr (Position::end) {
+      return std::type_identity<Position>{};
+    } else if constexpr (meta_empty_object_t<typename Position::child>) {
+      return select<meta_invoke<typename Position::slots>>();
+    } else {
+      return select_child<typename Position::slots, meta_invoke<typename Position::child>>();
+    }
+  }
+
+ public:
+  template <no_arguments>
+  using initialize = typename decltype(select<meta_invoke<Slots>>())::type;
+
+  template <end_of_stream_t Position, class...>
+  using apply = typename decltype(advance<Position>())::type;
+};
+
+struct flatten_layout {
+  template <meta_ret_object_t Slots>
+  using apply = meta_ret_object<advance_leaves<Slots>, end_of_ret<seek_result>>;
 };
 
 template <class Spec, pure_meta_object_t Output>
-using offset_stream = typename offset_stream_result<Spec, Output>::type;
+using layout_result = meta_produce_t<
+    typename run<stream_states_co<>, Output, layout_generator<Spec>>::type::to>;
+
+template <class Spec, pure_meta_object_t Output>
+using offset_stream = layout_result<Spec, Output>;
 
 template <class T, class Key = std::remove_cv_t<T>>
 struct leaf_types {
@@ -265,7 +352,7 @@ consteval std::size_t field_size() {
   static_assert(Alignment == 0 || std::has_single_bit(Alignment),
                 "field_size alignment must be 0 or a power of two");
   using spec = layout_details::layout_spec<Alignment, Ty...>;
-  using end_seek = meta_produce_t<layout_details::aligned_receiver_after_all<spec>>;
+  using end_seek = layout_details::layout_result<spec, meta_iterator>;
   constexpr std::size_t raw_end = end_seek::advance_t::value;
   constexpr std::size_t align = spec::alignment;
   return raw_end + ((0 - raw_end) & (align - 1));
@@ -780,9 +867,7 @@ struct aligned_iterator_storage {
 // 4) Forward and reverse iterators
 // ============================================================================
 
-// Old spelling: meta_pipe<...>::all_to<meta_aligned_iterator<>>::run<meta_ostream<>>::type::to_t
-// The new spelling is identical - the pipe is implemented in exactly this shape.
-// Ty... is normalized first: int& means std::reference_wrapper<int>.
+// Forward and reverse tables collect absolute cursors from the same generator.
 template <std::size_t Alignment = 0, class... Ty>
 using aligned_offset_stream = layout_details::offset_stream<
     layout_details::layout_spec<Alignment, Ty...>, meta_ostream<>>;
@@ -859,8 +944,7 @@ struct aligned_layout {
     if constexpr (!naturally_aligned) {
       // A packed layout can still be naturally aligned at a particular address.
       bool aligned = true;
-      using source = meta_istream<aligned_offset_stream<Alignment, Ty...>>;
-      meta_states::run<stream_states_co<>, meta_iterator, source>::for_each_void(
+      meta_states::run<stream_states_co<>, layout_details::layout_generator<spec>>::for_each_void(
           [base, &aligned](auto stream) noexcept {
             using cursor = decltype(stream.object());
             using T = typename cursor::type;
@@ -1092,6 +1176,9 @@ class type_safe_aligned_range {
   using spec = layout_details::layout_spec<Alignment, Ty...>;
 
  public:
+  using slot_generator = layout_details::layout_generator<spec>;
+  using generator =
+      select_if_t<spec::nested, layout_details::flatten_layout, identity_fn, slot_generator>;
   static constexpr std::size_t bytes = field_size<Alignment, Ty...>();
   static constexpr std::size_t alignment = spec::alignment;
   type_safe_aligned_range() = delete;  // no default construction; a base pointer is required
@@ -1122,8 +1209,7 @@ class type_safe_aligned_range {
     if constexpr (spec::nested) {
       layout_detail::initialize_nested<true>(*range, std::forward<Args>(args)...);
     } else {
-      meta_states::run<stream_states_co<>, meta_aligned_iterator<Alignment>,
-                       meta_istream_list<stored_type_t<Ty>...>>::for_each_forward_void(
+      meta_states::run<stream_states_co<>, generator>::for_each_forward_void(
           [data = range->data()](auto stream, auto&& arg) noexcept {
             auto cursor = stream.object();
             using slot_type = typename decltype(cursor)::type;
@@ -1328,7 +1414,7 @@ struct initialize_arguments {
   static constexpr u64 value = [] {
     using namespace meta_core64;
     if constexpr (Window == post_rec_exec && initialized_meta_object_t<Obj>) {
-      using cursor = layout_details::logical_cursor_t<meta_produce_t<Obj>>;
+      using cursor = meta_produce_t<Obj>;
       constexpr auto user = uw::user_v(U);
       constexpr auto end = (user & end_mask) +
           exp_size<layout_details::leaf_types_t<typename cursor::type>>;
@@ -1349,11 +1435,11 @@ using argument_indices = typename meta_states::run<stream_states_co<>,
 template <bool Checked, std::size_t Alignment, class... Ty, class... Args>
 void initialize_nested(type_safe_aligned_range<Alignment, Ty...> const& range,
                        Args&&... args) noexcept(Checked) {
-  using spec = layout_details::layout_spec<Alignment, Ty...>;
+  using source = typename type_safe_aligned_range<Alignment, Ty...>::slot_generator;
   using condition = stream_states_co<initialize_arguments>;
-  meta_states::run<condition, typename spec::receiver, typename spec::source>::for_each_void(
+  meta_states::run<condition, meta_iterator, source>::for_each_void(
       [data = range.data()](auto stream, auto&&... values) noexcept(Checked) {
-        using cursor = layout_details::logical_cursor_t<decltype(stream.object())>;
+        using cursor = decltype(stream.object());
         using T = typename cursor::type;
         constexpr auto end = meta_core64::uw::user_v(decltype(stream)::states::U) &
                              initialize_arguments::end_mask;
@@ -1400,9 +1486,8 @@ void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
     auto* data = range.data();
 // Reference slots are normalized to std::reference_wrapper:
 // std::ref(x) / std::cref(x) must be passed here; passing x itself fails to construct.
-    meta_states::run<meta_ios::stream_states_co<>,
-                     meta_aligned_iterator<Alignment>,
-                     meta_istream_list<stored_type_t<Ty>...>>::for_each_forward_void(
+    using source = typename type_safe_aligned_range<Alignment, Ty...>::generator;
+    meta_states::run<meta_ios::stream_states_co<>, source>::for_each_forward_void(
         [data]<class Stream, class Arg>(Stream ptr_stream, Arg&& value) {
           try {
             ptr_stream.object().emplace(data, std::forward<Arg>(value));

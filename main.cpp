@@ -78,6 +78,7 @@ struct ignore_reference{
   }();
 };
 
+#include<iostream>
 
 
 int main() {
@@ -116,5 +117,55 @@ int main() {
   S* data = reinterpret_cast<S*>(buffer);
   std::printf("a = %c, s = %s, d = %.2f\n", data->a, data->s.data(), data->d);
 
-  
+  using nested_range = type_safe_aligned::type_safe_aligned_range<0, bool, char, int>;
+  using outter_range = type_safe_aligned::type_safe_aligned_range<0, double, nested_range, std::string>;
+  alignas(outter_range::alignment) std::byte nested_buffer[outter_range::bytes];
+  outter_range outer{nested_buffer};
+
+  std::puts("Entering stream_run (no_generator)");
+  std::size_t callbacks = 0;
+  stream_run<outter_range::generator>::for_each_forward_void(
+      [data = outer.data(), &callbacks](auto ptrs, auto&& arg) {
+        auto cursor = ptrs.object();
+        cursor.emplace(data, std::forward<decltype(arg)>(arg));
+        std::printf("  slot %zu: offset=%zu, alignment=%zu\n",
+                    ptrs.index(), cursor.value, cursor.align);
+        ++callbacks;
+      }, 2.33, true, 'k', 10, std::string("hello"));
+  std::printf("stream_run callbacks: %zu\n", callbacks);
+  assert(callbacks == 5);
+
+  auto child = outer.get<1>();
+  std::printf("constructed: %.2f, %s, %c, %d, %s\n",
+              outer.get<0>(), child.get<0>() ? "true" : "false",
+              child.get<1>(), child.get<2>(), outer.get<2>().c_str());
+  struct range_like{
+    double d;
+    struct inner{bool b; char c; int i;} in;
+    std::string s;
+  };
+  //must true;
+  static_assert(sizeof(range_like) == outter_range::bytes);
+  callbacks = 0;
+  stream_run<outter_range::generator, ignore_for_co<1, 3, meta_core64::gates::obs>>::for_each_void(
+      [data = outer.data(), &callbacks](auto ptrs) {
+        auto cursor = ptrs.object();
+        std::cout << cursor.get(data) << std::endl;
+        ++callbacks;
+      });
+  assert(callbacks == 2);
+  tsa::destroy_range(outer);
+
+  using namespace meta_iostream;
+
+  auto tp = stream_run<
+    meta_ostream<std::tuple<>>, //receiver
+    meta_istream_list<int, double, char, long, int*>, //generator
+    ignore_for_co<1, 3, meta_core64::gates::rec>>
+  ::for_each([](auto stream){
+    return stream.object();
+  });
+
+  std::cout << typeid(tp).name() << std::endl;
+
 }

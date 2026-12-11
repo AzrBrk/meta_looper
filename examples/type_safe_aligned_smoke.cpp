@@ -17,6 +17,76 @@ using namespace type_safe_aligned;
 
 namespace type_safe_tests {
 
+using aligned_grandchild = type_safe_aligned_range<4, int, char>;
+using aligned_child = type_safe_aligned_range<16, aligned_grandchild, char>;
+
+struct aligned_filter {
+  template <meta_states::u8 Window, meta_states::u64 L, meta_states::u64 U,
+            meta_objects::meta_object_t Obj>
+  static constexpr meta_states::u64 value = [] {
+    using namespace meta_core64;
+    namespace ops = meta_stream64::ops;
+    if constexpr (Window == 2 && lw::pos_v(L) == 1) {
+      return ops::delay_gates(U, 3, gates::defaults & ~gates::obs, false, false);
+    } else {
+      return ops::yield(U);
+    }
+  }();
+};
+
+void test_aligned_generator() {
+  using range = type_safe_aligned_range<0, char, aligned_child, short, char, int>;
+  using walk = meta_ios::stream_run<range::generator>;
+  alignas(range::alignment) std::byte data[range::bytes];
+  range r{data};
+  type_safe_aligned::initialize(r, 'a', 10, 'b', 'd', short{20}, 'c', 30);
+  std::size_t count = 0;
+  walk::for_each_void([&](auto stream) {
+    constexpr std::size_t offsets[]{0, 16, 20, 32, 48, 50, 52};
+    constexpr std::size_t alignments[]{1, 4, 4, 16, 2, 1, 4};
+    constexpr int values[]{'a', 10, 'b', 'd', 20, 'c', 30};
+    constexpr auto i = stream.index();
+    auto cursor = stream.object();
+    using position = decltype(cursor);
+    using result = meta_produce_t<typename decltype(stream)::to>;
+    using leaves = exp_list<char, int, char, char, short, char, int>;
+    static_assert(std::same_as<typename result::type, exp_select<i, leaves>>);
+    static_assert(position::value == offsets[i] && result::value == offsets[i]);
+    static_assert(position::align == alignments[i] && result::align == alignments[i]);
+    assert(cursor.get(data) == values[i]);
+    ++count;
+  });
+  assert(count == 7);
+
+  count = 0;
+  meta_ios::stream_run<range::slot_generator>::for_each_void([&](auto stream) {
+    if constexpr (stream.index() == 1) {
+      auto child = stream.object().get(data);
+      static_assert(std::same_as<decltype(child), aligned_child>);
+      assert(child.template get<0>().template get<0>() == 10);
+    }
+    ++count;
+  });
+  assert(count == 5);
+  type_safe_aligned::destroy_range(r);
+
+  using packed_range = type_safe_aligned_range<4, char, aligned_child, short, char, int>;
+  using filtered = meta_states::run<stream_states_co<aligned_filter>, meta_iterator,
+                                    packed_range::generator>;
+  count = 0;
+  filtered::for_each_void([&](auto stream) {
+    constexpr std::size_t offsets[]{0, 16, 20, 32, 48, 52, 56};
+    constexpr std::size_t alignments[]{4, 4, 4, 16, 4, 4, 4};
+    constexpr auto i = stream.index();
+    using cursor = decltype(stream.object());
+    static_assert(std::same_as<cursor, typename decltype(stream)::cache>);
+    static_assert(i != 1);
+    static_assert(cursor::value == offsets[i] && cursor::align == alignments[i]);
+    ++count;
+  });
+  assert(count == 6);
+}
+
 struct alignas(32) big_align {
   std::string s;
   double d;
@@ -437,6 +507,7 @@ int main() {
   const bool expected_ok = type_safe_tests::test_expected_range();
   type_safe_tests::test_nested_range();
   type_safe_tests::test_nested_lifetime();
+  type_safe_tests::test_aligned_generator();
   const bool ok = legacy_ok && expected_ok;
   std::cout << (ok ? "PASS" : "FAIL") << '\n';
   return ok ? 0 : 1;

@@ -52,8 +52,7 @@ static_assert(planned_third::observed && !planned_third::w0::staged);
 static_assert(planned_end::w0::staged && planned_end::w1::staged && !planned_end::cont);
 
 constexpr auto size = META_STATES_LOOPER_BUDGET + 3;
-using cross_chunk = meta_states::run<meta_ios::stream_states_co<>,
-                                    meta_iterator, index_sequence_istream<size>>;
+using cross_chunk = meta_ios::stream_run<meta_iterator, index_sequence_istream<size>>;
 static_assert([] {
   std::size_t next = 0;
   bool ordered = true;
@@ -73,6 +72,27 @@ static_assert([] {
     ordered &= stream.index() == next++ && view::to_t::value == stream.index();
   });
   return ordered && next == size;
+}());
+
+using receiver_only = meta_istream_list<int, char, double>;
+constexpr u64 user_mark = u64{1} << 40;
+using observe_last = meta_ios::stream_states_co<ignore_rounds<0, 1, gates::obs>,
+                                                uw::make(0, user_mark)>;
+using receiver_only_run = meta_ios::stream_run<receiver_only, int, observe_last>;
+static_assert(std::same_as<receiver_only_run,
+                          meta_states::run<observe_last, receiver_only, meta_empty_o, int>>);
+static_assert(std::same_as<meta_ios::stream_run<meta_iterator, gen3, int, observe_last>,
+                          meta_states::run<observe_last, meta_iterator, gen3, int>>);
+static_assert([] {
+  unsigned calls = 0;
+  receiver_only_run::for_each_void([&](auto stream) {
+    using view = decltype(stream);
+    static_assert(stream.index() == 2);
+    static_assert(std::same_as<meta_produce_t<typename view::to>, double>);
+    static_assert((uw::user_v(view::states::U) & user_mark) != 0);
+    ++calls;
+  });
+  return calls == 1;
 }());
 
 consteval bool empty_generator() {
