@@ -6,11 +6,16 @@
 #include<cstdio>
 #include <cstring>
 #include <expected>
+#include <future>
 #include<memory>
+#include <minwindef.h>
 #include <optional>
+#include <processthreadsapi.h>
 #include <span>
 #include<cassert>
 #include <string>
+#include <stdexcept>
+#include <thread>
 
 using namespace meta_execution;
 
@@ -64,7 +69,152 @@ void string_series(fiber_type& f, std::string const& s)
         }
     }
 }
+
+#if defined(_WIN64) || defined(__linux__)
+int test_async_thread_fiber()
+{
+    const auto caller_thread = std::this_thread::get_id();
+    auto task = std::async(std::launch::async, [caller_thread] {
+        const auto worker_thread = std::this_thread::get_id();
+        if (worker_thread == caller_thread) {
+            std::fprintf(stderr, "async fiber test did not run on a worker thread\n");
+            return false;
+        }
+
+        stack_arena arena{512 * 1024};
+        using async_fiber = fiber<64 * 1024, true>;
+        constexpr int yield_count = 64;
+        bool fiber_thread_matches = true;
+        async_fiber values{arena, [&](async_fiber& self) {
+            for (int i = 0; i < yield_count; ++i) {
+                fiber_thread_matches =
+                    fiber_thread_matches &&
+                    std::this_thread::get_id() == worker_thread;
+                self.yield<int>(i);
+            }
+            self.yield_final<int>(yield_count);
+        }};
+
+        for (int i = 0; i < yield_count; ++i) {
+            if (!values.resume() || values.finished()) {
+                std::fprintf(stderr, "async fiber stopped before yield %d\n", i);
+                return false;
+            }
+            const auto* value = values.yielded_value<int>();
+            if (value == nullptr || *value != i) {
+                std::fprintf(stderr, "async fiber returned an invalid yield at %d\n", i);
+                return false;
+            }
+        }
+        if (!values.resume() || !values.finished()) {
+            std::fprintf(stderr, "async fiber did not finish with its final yield\n");
+            return false;
+        }
+        const auto* final_value = values.yielded_value<int>();
+        if (final_value == nullptr || *final_value != yield_count ||
+            values.resume() || !fiber_thread_matches) {
+            std::fprintf(stderr, "async fiber final yield or thread affinity failed\n");
+            return false;
+        }
+
+        fiber<64 * 1024> throwing{arena, [](fiber<64 * 1024>&) {
+            throw std::runtime_error("async fiber exception probe");
+        }};
+        try {
+            (void)throwing.resume();
+            std::fprintf(stderr, "async fiber exception was not rethrown\n");
+            return false;
+        } catch (const std::runtime_error& error) {
+            if (std::strcmp(error.what(), "async fiber exception probe") != 0 ||
+                !throwing.finished()) {
+                std::fprintf(stderr, "async fiber exception state was invalid\n");
+                return false;
+            }
+        }
+
+        std::puts("fiber yield/resume and exception checks passed on async worker thread");
+        return true;
+    });
+
+    try {
+        return task.get() ? 0 : 1;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "async fiber test failed: %s\n", error.what());
+        return 1;
+    }
+}
+#endif
+
 #if defined (_WIN64)
+int test_fiber_migration() try{
+    stack_arena arena{512 * 1024};
+    using migration_fiber = fiber<64 * 1024, true>;
+    DWORD observe_thread = 0;
+    bool fiber_limits_match = false;
+
+    migration_fiber f{arena, [&](migration_fiber& self){
+        int value = 40;
+        for (int i = 0; i < 3; ++i) {
+            observe_thread = ::GetCurrentThreadId();
+            const auto limits = meta_execution::detail::read_stack_limits();
+            fiber_limits_match = self.stack_high() && limits.limit == self.stack_low();
+            self.yield<int>(++value);
+        }
+    }};
+    
+    const DWORD thread_a = ::GetCurrentThreadId();
+    const auto resume_and_check = [&](int expected) {
+        const DWORD caller = ::GetCurrentThreadId();
+        if (!f.resume() || f.finished()) {
+           const auto before = meta_execution::detail::read_stack_limits();
+           const bool yielded = f.resume();
+           const auto after = meta_execution::detail::read_stack_limits();
+
+           if (::GetCurrentThreadId() != caller || after.base != before.base || after.limit != before.limit) {
+            std::fprintf(stderr, "migration: wrong caller context at yield %d\n", expected);
+            return false;
+           } 
+           if (!yielded || f.finished()) {
+            std::fprintf(stderr, "migration: stopped before yield %d\n", expected);
+            return false;
+           }
+           if (!fiber_limits_match) {
+            std::fprintf(stderr, "migration: wrong fiber stack limits at yield %d\n", expected);
+            return false;
+           }
+        }
+        const int* value = f.yielded_value<int>();
+        if (value == nullptr || *value != expected || observe_thread != caller) {
+            std::fprintf(stderr, "migration: expected = %d, caller = %lu, fiber = %lu, value = %d\n",
+                         expected, static_cast<unsigned long>(caller), 
+                         static_cast<unsigned long>(observe_thread), value ? *value : -1);
+            return false;
+        }
+        return true;
+    };
+
+    if (!resume_and_check(41)) return 1;
+
+    auto on_b = std::async(std::launch::async, [&]{
+        if (::GetCurrentThreadId() == thread_a) {
+            std::fputs("migration: worker is not a distinct thread\n", stderr);
+            return false;
+        }
+        return resume_and_check(42);
+    });
+
+    if (!on_b.get() || !resume_and_check(43)) return 1;
+    if (f.resume() || !f.finished()) {
+        std::fputs("migration: expected normal completion\n", stderr);
+        return 1;
+    }
+
+    std::puts("fiber migration A -> B -> A passed (41, 42, 43)");
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "migration: %s\n", error.what());
+    return 1;
+}
 namespace test_{
     using meta_execution::detail::plan_guarded_stack;
     void test(){
@@ -189,6 +339,9 @@ namespace test_{
 int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
 #if defined (_WIN64)
+    if (argc == 2 && std::strcmp(argv[1], "--probe-fiber-migration") == 0) {
+        return test_fiber_migration();
+    }
     if (argc == 2 && std::strcmp(argv[1], "--probe-cross-fiber-write") == 0) {
         return test_::test_cross_fiber_write(false);
     }
@@ -197,6 +350,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
     }
     test_::test(); 
     if(!test_::test_guarded_reset()) return 1;
+#endif
+#if defined(_WIN64) || defined(__linux__)
+    if (test_async_thread_fiber() != 0) return 1;
 #endif
 #if defined(_WIN64) || defined(__linux__)
     stack_arena memory_arena{512 * 1024};
