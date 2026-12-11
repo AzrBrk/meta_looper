@@ -11,7 +11,7 @@
 | 方案 | 可行性 | 代价 |
 |---|---|---|
 | x86-64 SysV：手写 `swap_context` + 普通 C++ trampoline，arena 当栈 | 可行 | ABI 锁定；不能跨栈抛异常；调试器/栈回溯看不到协程栈 |
-| x86-64 Win64：同上 | 可行，本仓库已跑通 | 必须保存 XMM6..15；SEH 没有换栈帧的 unwind 信息，协程栈上的 `throw` 依赖 TEB 栈界限同步（见「Win64 的 TEB 栈界限」） |
+| x86-64 Win64：同上 | 可行，本仓库已跑通 | 必须保存 XMM6..15；SEH 没有换栈帧的 unwind 信息，协程栈上的 `throw` 依赖 TEB 栈界限同步（见「Win64 的 TEB 栈界限」），且分发器要在这块栈上用掉 8–18 KiB —— 栈小于 24 KiB 时抛异常可能直接崩，见「栈大小与异常」 |
 | AArch64 | 原理相同（x19–x28 / d8–d15 / fp/lr） | 本仓库只提供帧布局，不提供切换实现 |
 | 库级可移植 | 不可行 | 等于重写 Boost.Context 的 ABI 与 OS 层 |
 | C++20 无栈协程 | 可行但语义不同 | 只能在 `co_await` 点挂起，且默认一帧一次堆分配 |
@@ -169,7 +169,60 @@ worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
 - **调试与栈回溯看不到跨协程的调用链。** 每个协程是独立栈，`backtrace` 只看
   得到当前这一条。
 - **只在 x86-64 上实现。** Win64 和 Linux 分别使用 Win64 和 SysV ABI。
-- **跨线程交接由调用方同步。** 只有当上一轮 resume() 或 resume_with() 已返回、fiber 已挂起、旧线程已读完本轮结果时，才可将访问权交给另一线程。同一时刻只有持有访问权的线程能恢复、读取或销毁该 fiber；不得把 yielded_value() 返回的指针留到交接之后。fiber 和其依赖的 arena 必须在整个交接期间保持有效；仍有 fiber 依赖该 arena 时，不得重置或销毁它。
+- **跨线程交接走属主协议。** 见下一节：任一时刻只有一个属主线程能恢复、读取、
+  交接或销毁 fiber；交接用 `release()` / `handoff_to()` / `claim()`，fiber 和它依赖的
+  arena 必须在整个交接期间保持有效。
+
+## 跨线程交接
+
+`fiber_control` 记录当前**属主线程**（owning thread）。创建它的线程是第一个属主，
+之后每次 `resume()` / `resume_with()` 都把属主留在发起调用的线程上。属主是唯一允许
+恢复、读 `yielded_value()`、交接和销毁该 fiber 的线程；其它线程碰它会拿到
+`std::logic_error`，不会安静地踩状态。
+
+把一个已挂起的 fiber 交给另一个线程：
+
+```cpp
+// 线程 A（属主）
+if (!worker.resume()) return;        // 跑到某个 yield 并挂起
+worker.release();                    // 或者 worker.handoff_to(thread_b_id)
+
+// 把 worker 的指针经你自己的队列 / 互斥量 / 条件变量交给 B
+
+// 线程 B
+worker.claim();                      // handoff_to(B) 时不需要这一步
+if (worker.resume()) {
+    auto const* value = worker.yielded_value<int>();  // 本轮的值，B 是属主
+}
+worker.handoff_to(thread_a_id);      // 交回 A
+```
+
+- `release()` 清空属主，任意线程可 `claim()`；`handoff_to(id)` 直接把属主定为 `id`，
+  目标线程不必再 claim。两者都只允许属主在 fiber **没有在跑**时调用；在 fiber 体内
+  调用（此时 `running()` 为真）会被拒绝。
+- `claim()` 是 `atomic<std::thread::id>` 上的 CAS：两个线程同时抢只有一个成功，
+  输的那个抛 `std::logic_error`；对仍然有属主的 fiber claim 也会抛。
+- `owner_thread()` / `owned_by_this_thread()` 只读查询属主；`running()` /
+  `suspended()` 是属主视角的调度状态（`suspended()` 即“已启动、没在跑、没结束”），
+  非属主读到的值没有意义。
+- 交接自带 happens-before：`release()` / `handoff_to()` 用 release 语义写属主，
+  `claim()` / `resume()` 用 acquire 语义读，所以上一属主写过的东西——yield 槽、
+  `yield_for` 的挂起请求、fiber 栈上的对象——对下一属主可见。**其余同步仍由调用方
+  负责**：交接指针本身要经你自己的同步传递，且交接前后不得有第三个线程读写该 fiber。
+- `yielded_value()` 返回的指针仍只在本轮有效；交接后由新属主负责读取和丢弃，
+  旧属主不得再碰。
+- 交接不复制栈：`resume()` 在新线程上重新记录调用者栈帧和 TEB 栈界限（见下一节），
+  fiber 从同一个挂起点继续；`current_fiber()` 在新线程上就是它。Win64 的 TEB
+  `StackBase` / `StackLimit` 与 SysV 的 `.eh_frame` 语义都不受影响。
+- fiber 体内的线程局部状态（`thread_local`、`errno`、TLS 槽）跟随**承载它的线程**，
+  不随 fiber 迁移；需要时在 fiber 体内重新取。
+- `stack_arena` 不是线程安全的：交接期间不得有第二个线程分配 / `reset()` / 销毁它；
+  按值保存和借用的实参必须活到交接结束。
+- 未启动的 fiber 也能交接：属主在第一次 `resume()` 之前 `release()` /
+  `handoff_to()`，由接手线程完成第一次恢复。
+- `execution.cpp` 的 `test_fiber_handoff_checks()`（默认运行）覆盖拒绝路径与
+  A→B→A 往返、`yield_for()` 请求跨线程交货；`--probe-fiber-migration` 另跑一遍
+  A→B→A 并逐轮校验 fiber 栈就是承载线程的 TEB 栈、TEB 界限在返回后已还原。
 
 ## Win64 的 TEB 栈界限
 
@@ -262,6 +315,42 @@ if (meta_execution::is_at_safe_depth(required_bytes)) {
 `is_at_safe_depth()` 从采样余量中扣除低端标记和 ABI red zone（SysV 为 128 字节，
 Win64 为 0）；无法采样时返回 `false`。预算仍须覆盖后续调用的栈帧和调用开销。
 这是当前采样点的检查，不会预知下一次调用的实际用量，也不能保护已经执行的函数 prologue。
+
+## 栈大小与异常
+
+Win64 的 SEH 分发器（`KiUserExceptionDispatcher` → `RtlpxVirtualUnwind` →
+`ntdll!__chkstk`）**运行在抛异常的协程自己的栈上**，它要把整个分发器压上去。实测门槛随
+链接的展开运行时不同：
+
+| 工具链（x86-64 Win64） | 崩 | 起效 |
+|---|---|---|
+| GCC 16.2 + libstdc++ / libgcc_s（含 -O0 与 -O2） | 4/6/7 KiB | 8 KiB |
+| clang 23 + libc++ / libunwind | 8/9/10/12/16/17 KiB | 18 KiB |
+
+`-O0` 与 `-O2` 结论一致。因此：
+
+- `meta_execution::min_stack_for_exceptions` 取两者的安全上界 **24 KiB**。协程栈小于它
+  时，**在协程体内 `throw` 无法被任何人捕获**：进程会在 `ntdll!__chkstk` 的栈探针处
+  访问违例（`0xC0000005`）退出，resumer 的 `try` 根本收不到。
+  把 `try/catch` 挪进协程体内也不管用——代价是"进入分发器"本身，不是找 handler
+  （8 KiB 栈上 GCC 实测 `depth-at-throw = 480`，即分发器吃掉约 7.7 KiB；clang 侧同理
+  但更大，因为 libunwind 的 SEH handler 自己也要栈）。
+- `fiber<StackBytes>::throw_fits_on_this_stack()` 用当前 RSP 判断这次 `throw` 是否
+  还能安全展开；`stack_headroom()` 返回同样的余量字节数。计划抛异常（或调用可能抛异常的
+  库函数）前先问一句。
+- 库自己的错误路径（`yield_for` 不在运行中的协程里、重复 `yield_final`、
+  `resume()` 在错误线程上）不再在原地 `throw`：小栈上它把消息记进
+  `pending_error_`，把 fiber 标记为结束并切回 resumer，由 resumer 在下一行
+  `resume()` 处收到可捕获的 `std::logic_error`。所以小栈 fiber 里的"误用"仍然可诊断，
+  只是"用户自己的异常"不行。
+- 协程体抛出的异常在大栈上照常经 `run()` 的 catch 存进 `failure_`，`resume()` 返回时
+  在 resumer 栈上重新抛出；`finished()` 之后再次 `resume()` 不会重复抛。
+- 不要在可能只剩几 KiB 栈的代码路径里 `printf`/日志：`printf` 自己就要约 3.5 KiB。
+  实测同一段「4 KiB 协程里 `printf` 一行、之前只用掉约 0.5 KiB」的代码，GCC 16.2 恰好装得下
+  （剩 3616 字节），clang 23 在 `ucrtbase` 的 `fprintf` 里 AV；clang 下要 6 KiB 才稳。
+  栈耗尽时连"报告错误"都不可靠（4 KiB 栈上 `__mingw_fprintf → fputc → fwrite` 自己就会崩）。
+
+Linux（SysV / DWARF）没有这个"分发器在目标栈上"的约束，异常可以正常展开到 resumer。
 
 ## 和 `static_function_series` 的关系
 
@@ -456,3 +545,8 @@ MASM 项 + C++ 一起构建，Debug 与 Release 跑出同样的 `execution_conte
 上面这些行分别证明：两块协程栈互不重叠且都落在 arena 里；嵌套调用在第三层挂起后
 局部变量与 `__m128d` 原样还在；编译期流水线能从中间挂起再续；1000 次往返与
 协程内异常的路径都稳定。
+
+`execution.cpp` 默认还会跑 `test_fiber_exception_contract()`：64 KiB 协程体抛出的异常
+必须在 `resume()` 处被捕获；`min_stack_for_exceptions`（24 KiB）正好是可抛的边界；
+4 KiB 协程上的库误用必须以可捕获的 `logic_error` 弹回；`throw_fits_on_this_stack()` 在
+4 KiB 上为 `false`、64 KiB 上为 `true`。通过时打印 `fiber exception contract passed`。

@@ -1,10 +1,13 @@
 #include"meta_execution_context.hpp"
+#include "meta_iostream.hpp"
+#include "meta_stream_control.hpp"
 #include "type_safe_aligned_iterator.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include<cstdio>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <future>
 #include<memory>
@@ -145,6 +148,281 @@ int test_async_thread_fiber()
 }
 #endif
 
+#if defined(_WIN64) || defined(__linux__)
+// Cross-thread handoff contract: one owning thread at a time, explicit
+// release()/claim()/handoff_to(), and every misuse is a std::logic_error.
+int test_fiber_handoff_checks() try {
+    stack_arena arena{512 * 1024};
+    using handoff_fiber = fiber<64 * 1024, true>;
+    const auto thread_a = std::this_thread::get_id();
+
+    handoff_fiber f{arena, [](handoff_fiber& self) {
+        self.yield<int>(1);
+        self.yield<int>(2);
+        self.yield<int>(3);
+    }};
+
+    if (!f.resume() || f.finished() || *f.yielded_value<int>() != 1 ||
+        !f.owned_by_this_thread() || !f.suspended() || f.running()) {
+        std::fprintf(stderr, "handoff: the creating thread does not own the fiber\n");
+        return 1;
+    }
+
+    // A foreign thread may neither resume nor release the suspended fiber.
+    auto foreign = std::async(std::launch::async, [&] {
+        bool resume_rejected = false;
+        bool release_rejected = false;
+        try {
+            f.resume();
+        } catch (const std::logic_error&) {
+            resume_rejected = true;
+        }
+        try {
+            f.release();
+        } catch (const std::logic_error&) {
+            release_rejected = true;
+        }
+        return resume_rejected && release_rejected && !f.owned_by_this_thread();
+    });
+    if (!foreign.get()) {
+        std::fprintf(stderr, "handoff: a foreign thread was allowed to touch the fiber\n");
+        return 1;
+    }
+
+    // The owner cannot claim a fiber it already owns.
+    bool claim_rejected = false;
+    try {
+        f.claim();
+    } catch (const std::logic_error&) {
+        claim_rejected = true;
+    }
+    if (!claim_rejected) {
+        std::fprintf(stderr, "handoff: claim() succeeded on an owned fiber\n");
+        return 1;
+    }
+
+    // release() drops ownership; the resumed fiber must be claimed again.
+    f.release();
+    if (f.owner_thread() != std::thread::id{} || f.owned_by_this_thread()) {
+        std::fprintf(stderr, "handoff: release() did not clear the owner\n");
+        return 1;
+    }
+    bool resume_after_release_rejected = false;
+    try {
+        f.resume();
+    } catch (const std::logic_error&) {
+        resume_after_release_rejected = true;
+    }
+    if (!resume_after_release_rejected) {
+        std::fprintf(stderr, "handoff: resume() succeeded on a released fiber\n");
+        return 1;
+    }
+    f.claim();
+    if (!f.owned_by_this_thread() || !f.resume() || *f.yielded_value<int>() != 2) {
+        std::fprintf(stderr, "handoff: claim() did not restore the suspended value\n");
+        return 1;
+    }
+
+    // Only a suspended fiber can be handed off: release() from inside the fiber
+    // must be rejected instead of clearing the owner mid-run.
+    bool release_inside_rejected = false;
+    fiber<64 * 1024> inner{arena, [&](fiber<64 * 1024>& self) {
+        try {
+            self.release();
+        } catch (const std::logic_error&) {
+            release_inside_rejected = true;
+        }
+    }};
+    if (inner.resume() || !inner.finished() || !release_inside_rejected) {
+        std::fprintf(stderr, "handoff: release() inside the fiber was not rejected\n");
+        return 1;
+    }
+
+    // handoff_to() rejects an empty destination id.
+    bool empty_id_rejected = false;
+    try {
+        f.handoff_to(std::thread::id{});
+    } catch (const std::logic_error&) {
+        empty_id_rejected = true;
+    }
+    if (!empty_id_rejected) {
+        std::fprintf(stderr, "handoff: handoff_to(empty) succeeded\n");
+        return 1;
+    }
+
+    // A fiber that never ran may be handed off too: the receiver performs the
+    // first resume, then hands it back for the final one.
+    std::thread::id first_run_thread{};
+    fiber<64 * 1024, true> fresh{arena, [&](fiber<64 * 1024, true>& self) {
+        first_run_thread = std::this_thread::get_id();
+        self.yield<int>(5);
+    }};
+    if (fresh.suspended() || !fresh.owned_by_this_thread()) {
+        std::fprintf(stderr, "handoff: an unstarted fiber reports the wrong state\n");
+        return 1;
+    }
+    const auto main_thread = std::this_thread::get_id();
+    fresh.release();
+    std::thread::id fresh_thread{};
+    auto run_fresh = std::async(std::launch::async, [&] {
+        fresh_thread = std::this_thread::get_id();
+        fresh.claim();
+        if (!fresh.resume() || *fresh.yielded_value<int>() != 5) {
+            return false;
+        }
+        fresh.handoff_to(main_thread);
+        return true;
+    });
+    if (!run_fresh.get() || first_run_thread != fresh_thread) {
+        std::fprintf(stderr, "handoff: the unstarted fiber did not run on the receiver\n");
+        return 1;
+    }
+    if (!fresh.owned_by_this_thread() || fresh.resume() || !fresh.finished()) {
+        std::fprintf(stderr, "handoff: the unstarted fiber did not finish back on A\n");
+        return 1;
+    }
+
+    // Full A -> B -> A handoff through handoff_to().
+    std::promise<std::thread::id> b_ready;
+    auto b_id = b_ready.get_future();
+    std::promise<void> handoff_done;
+    auto may_resume = handoff_done.get_future();
+    auto on_b = std::async(std::launch::async, [&] {
+        b_ready.set_value(std::this_thread::get_id());
+        may_resume.wait();
+        if (!f.owned_by_this_thread() || !f.resume() || f.finished()) {
+            return false;
+        }
+        if (*f.yielded_value<int>() != 3) {
+            return false;
+        }
+        f.handoff_to(thread_a);
+        return true;
+    });
+
+    const auto thread_b = b_id.get();
+    if (thread_b == thread_a) {
+        std::fprintf(stderr, "handoff: the receiver is not a distinct thread\n");
+        return 1;
+    }
+    f.handoff_to(thread_b);
+    handoff_done.set_value();
+    if (!on_b.get()) {
+        std::fprintf(stderr, "handoff: the receiver failed after the handoff\n");
+        return 1;
+    }
+
+    if (!f.owned_by_this_thread() || f.resume() || !f.finished()) {
+        std::fprintf(stderr, "handoff: the fiber did not finish after returning to A\n");
+        return 1;
+    }
+
+    // A fiber parked in yield_for() carries its pending request across the
+    // handoff, and the value is delivered on the receiving thread.
+    int received = 0;
+    fiber<64 * 1024> waiter{arena, [&](fiber<64 * 1024>& self) {
+        received = static_cast<int>(self.yield_for<unsigned long>());
+    }};
+    if (!waiter.resume() || received != 0 || !waiter.suspended()) {
+        std::fprintf(stderr, "handoff: the waiter did not park in yield_for()\n");
+        return 1;
+    }
+    waiter.release();
+    auto deliver = std::async(std::launch::async, [&] {
+        waiter.claim();
+        return waiter.resume_with<unsigned long>(77) || waiter.finished();
+    });
+    if (!deliver.get() || received != 77) {
+        std::fprintf(stderr, "handoff: the pending yield_for() value did not cross threads\n");
+        return 1;
+    }
+
+    std::puts("fiber handoff ownership checks passed");
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "handoff: %s\n", error.what());
+    return 1;
+}
+// The Win64 exception dispatcher runs on the fiber's own stack and needs about
+// 7.5 KiB before any handler can run, so a throw below min_stack_for_exceptions
+// faults inside ntdll!chkstk and nothing can catch it. The library's own error
+// paths therefore bounce the message to the resumer instead of throwing there.
+// This pins both halves of that contract.
+int test_fiber_exception_contract() try {
+    stack_arena arena{512 * 1024};
+
+    // 1) A body that throws on a big enough stack still reaches run()'s catch.
+    fiber<64 * 1024> thrower{arena, [](fiber<64 * 1024>&) {
+                                 throw std::runtime_error("boom-64k");
+                             }};
+    bool caught = false;
+    try {
+        thrower.resume();
+    } catch (const std::runtime_error& error) {
+        caught = std::strcmp(error.what(), "boom-64k") == 0;
+    }
+    if (!caught || !thrower.finished()) {
+        std::fprintf(stderr, "exception: a throwing body did not reach the resumer\n");
+        return 1;
+    }
+
+    // 2) The measured floor works: 8 KiB is min_stack_for_exceptions.
+    fiber<meta_execution::min_stack_for_exceptions> floored{arena, [](auto&) {
+        throw std::runtime_error("boom-floor");
+    }};
+    caught = false;
+    try {
+        floored.resume();
+    } catch (const std::runtime_error& error) {
+        caught = std::strcmp(error.what(), "boom-floor") == 0;
+    }
+    if (!caught) {
+        std::fprintf(stderr, "exception: %zu bytes was not enough for a throw\n",
+                     meta_execution::min_stack_for_exceptions);
+        return 1;
+    }
+
+    // 3) A throw cannot be dispatched on a 4 KiB fiber, so the library's own
+    //    misuse path has to arrive as a catchable logic_error at resume().
+    fiber<4 * 1024, true> tiny{arena, [](fiber<4 * 1024, true>& self) {
+        self.yield_final<int>(int{1});
+        self.yield_final<int>(int{2});
+    }};
+    caught = false;
+    try {
+        tiny.resume();
+    } catch (const std::logic_error& error) {
+        caught = std::strcmp(error.what(), "a final yield is already pending") == 0;
+    }
+    if (!caught || !tiny.finished()) {
+        std::fprintf(stderr, "exception: the small-stack error path did not bounce\n");
+        return 1;
+    }
+
+    // 4) The predicate users consult before throwing on their own.
+    bool tiny_fits = true;
+    bool big_fits = false;
+    fiber<4 * 1024> probe_tiny{arena, [&](auto& self) {
+        tiny_fits = self.throw_fits_on_this_stack();
+    }};
+    (void)probe_tiny.resume();
+    fiber<64 * 1024> probe_big{arena, [&](auto& self) {
+        big_fits = self.throw_fits_on_this_stack();
+    }};
+    (void)probe_big.resume();
+    if (tiny_fits || !big_fits) {
+        std::fprintf(stderr, "exception: throw_fits_on_this_stack() misjudged\n");
+        return 1;
+    }
+
+    std::puts("fiber exception contract passed");
+    return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "exception contract: %s\n", error.what());
+    return 1;
+}
+#endif
+
 #if defined (_WIN64)
 int test_fiber_migration() try{
     stack_arena arena{512 * 1024};
@@ -162,50 +440,71 @@ int test_fiber_migration() try{
         }
     }};
     
-    const DWORD thread_a = ::GetCurrentThreadId();
-    const auto resume_and_check = [&](int expected) {
-        const DWORD caller = ::GetCurrentThreadId();
-        if (!f.resume() || f.finished()) {
-           const auto before = meta_execution::detail::read_stack_limits();
-           const bool yielded = f.resume();
-           const auto after = meta_execution::detail::read_stack_limits();
-
-           if (::GetCurrentThreadId() != caller || after.base != before.base || after.limit != before.limit) {
-            std::fprintf(stderr, "migration: wrong caller context at yield %d\n", expected);
-            return false;
-           } 
-           if (!yielded || f.finished()) {
-            std::fprintf(stderr, "migration: stopped before yield %d\n", expected);
-            return false;
-           }
-           if (!fiber_limits_match) {
-            std::fprintf(stderr, "migration: wrong fiber stack limits at yield %d\n", expected);
-            return false;
-           }
-        }
+    const auto thread_a = std::this_thread::get_id();
+    const DWORD thread_a_native = ::GetCurrentThreadId();
+    const auto check_yield = [&](int expected,
+                                 meta_execution::detail::stack_limits caller_limits) {
+        const auto limits = meta_execution::detail::read_stack_limits();
         const int* value = f.yielded_value<int>();
-        if (value == nullptr || *value != expected || observe_thread != caller) {
-            std::fprintf(stderr, "migration: expected = %d, caller = %lu, fiber = %lu, value = %d\n",
-                         expected, static_cast<unsigned long>(caller), 
-                         static_cast<unsigned long>(observe_thread), value ? *value : -1);
+        if (value == nullptr || *value != expected) {
+            std::fprintf(stderr, "migration: expected %d, value = %d\n",
+                         expected, value ? *value : -1);
+            return false;
+        }
+        if (!fiber_limits_match) {
+            std::fprintf(stderr, "migration: fiber stack is not the TEB stack at yield %d\n",
+                         expected);
+            return false;
+        }
+        if (observe_thread != ::GetCurrentThreadId()) {
+            std::fprintf(stderr, "migration: yield %d resumed on the wrong thread\n", expected);
+            return false;
+        }
+        if (limits.base != caller_limits.base || limits.limit != caller_limits.limit) {
+            std::fprintf(stderr, "migration: TEB stack limits were not restored at yield %d\n",
+                         expected);
             return false;
         }
         return true;
     };
 
-    if (!resume_and_check(41)) return 1;
+    const auto a_limits = meta_execution::detail::read_stack_limits();
+    if (!f.resume() || f.finished() || !check_yield(41, a_limits)) return 1;
 
+    std::promise<std::thread::id> b_ready;
+    auto b_id = b_ready.get_future();
+    std::promise<void> handoff_done;
+    auto may_resume = handoff_done.get_future();
     auto on_b = std::async(std::launch::async, [&]{
-        if (::GetCurrentThreadId() == thread_a) {
-            std::fputs("migration: worker is not a distinct thread\n", stderr);
-            return false;
-        }
-        return resume_and_check(42);
+        b_ready.set_value(std::this_thread::get_id());
+        may_resume.wait();
+        const auto b_limits = meta_execution::detail::read_stack_limits();
+        if (!f.owned_by_this_thread() || !f.resume() || f.finished()) return false;
+        if (!check_yield(42, b_limits)) return false;
+        f.handoff_to(thread_a);
+        return true;
     });
 
-    if (!on_b.get() || !resume_and_check(43)) return 1;
+    const auto thread_b = b_id.get();
+    if (thread_b == thread_a) {
+        std::fputs("migration: worker is not a distinct thread\n", stderr);
+        return 1;
+    }
+    f.handoff_to(thread_b);
+    handoff_done.set_value();
+    if (!on_b.get()) return 1;
+
+    const auto a_limits_again = meta_execution::detail::read_stack_limits();
+    if (!f.owned_by_this_thread() || !f.resume() || f.finished() ||
+        !check_yield(43, a_limits_again)) {
+        return 1;
+    }
     if (f.resume() || !f.finished()) {
         std::fputs("migration: expected normal completion\n", stderr);
+        return 1;
+    }
+    if (thread_a_native != ::GetCurrentThreadId()) {
+        std::fputs("migration: the last resume did not run on thread A\n", stderr);
         return 1;
     }
 
@@ -353,6 +652,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 #endif
 #if defined(_WIN64) || defined(__linux__)
     if (test_async_thread_fiber() != 0) return 1;
+    if (test_fiber_handoff_checks() != 0) return 1;
+    if (test_fiber_exception_contract() != 0) return 1;
 #endif
 #if defined(_WIN64) || defined(__linux__)
     stack_arena memory_arena{512 * 1024};
@@ -425,4 +726,34 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         std::fprintf(stderr, "TSAR destruction failed\n");
         return 1;
     }
+
+    // 8 KiB, not 4: this body prints, and printf needs ~3.5 KiB of its own on top
+    // of the ~0.5 KiB already used here. 8 KiB leaves ~7.2 KiB under GCC and
+    // clang at -O0/-O2; at 4 KiB clang 23 faults inside ucrtbase's printf (GCC
+    // happens to fit). Anything that may throw needs min_stack_for_exceptions.
+    fiber<8 * 1024, true> tiny_fiber{memory_arena, [](fiber<8 * 1024, true> & self){
+        using range_t = type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
+        alignas(8) std::array<std::byte, range_t::bytes> data{};
+
+        meta_ios::stream_run<range_t::slot_generator>::for_each_void([&](auto stream){
+            stream.object().emplace(data.data(), self.yield_for<typename decltype(stream.object())::type>());
+        });
+        range_t R{data.data()};
+
+        std::printf("%d, %.2f, %c\n", R.get<0>(), R.get<1>(), R.get<2>());
+        auto result = type_safe_aligned::try_destroy_range(R);
+        self.yield();
+    }};
+
+    try {
+        tiny_fiber.resume();
+        meta_ios::stream_run<meta_iostream::stream_timer<3>>::for_each_forward_void([&]([[maybe_unused]] auto stream, auto && arg){
+            tiny_fiber.resume_with(arg);
+        }, 10, 2.33, 'k');
+    } catch (std::exception const& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+    }
+
+   
+    tiny_fiber.resume();
 }

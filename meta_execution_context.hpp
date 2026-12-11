@@ -27,6 +27,10 @@
 //   }};
 //   while (f.resume()) { ... }     // true for each suspension or final value
 //
+// A fiber has exactly one owning thread at a time. release() / handoff_to() /
+// claim() move a suspended fiber to another thread without copying its stack;
+// see fiber_control and "跨线程交接" in the design notes.
+//
 // Design notes: meta_execution_context.md.
 // ============================================================================
 
@@ -34,8 +38,10 @@
 #include "type_safe_aligned_iterator.hpp"
 
 #include <array>
+#include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -46,7 +52,9 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -368,6 +376,22 @@ class fiber_control;
 template <std::size_t StackBytes, bool HasYieldValue = false>
 class fiber;
 
+// A C++ throw never crosses a swap_context: it unwinds the stack it is thrown
+// on. On Win64 the OS exception dispatcher therefore runs on the fiber's own
+// stack, and it needs several KiB before any handler - our catch(...) in
+// fiber_control::run() included - can run. Under that budget the dispatch
+// itself faults inside ntdll!chkstk (KiUserExceptionDispatcher -> stack probe),
+// and the resulting access violation cannot be caught at all: the process dies
+// with no handler reached. The floor is runtime-dependent, measured on
+// x86-64 Win64 with a trivial throw/catch body: 8 KiB for GCC 16.2 +
+// libstdc++/libgcc_s (7 KiB faults), 18 KiB for clang 23 + libc++/libunwind
+// (17 KiB faults), -O0 and -O2 alike. Catching inside the fiber body does not
+// lower it: the cost is entering the dispatcher, not finding a handler. This
+// constant takes the safe upper bound so it holds whatever a TU links; a fiber
+// below it is an exception-free zone, give it at least this much if its body
+// may throw.
+inline constexpr std::size_t min_stack_for_exceptions = 24 * 1024;
+
 // Currently running fiber, or nullptr on the main flow.
 inline thread_local fiber_control* running_fiber = nullptr;
 
@@ -625,6 +649,109 @@ class fiber_control {
   fiber_control(fiber_control const&) = delete;
   fiber_control& operator=(fiber_control const&) = delete;
 
+  // -------------------------------------------------------------------------
+  // 跨线程交接 / cross-thread handoff
+  //
+  // A fiber has exactly one owning thread at a time. The creating thread owns
+  // it first, and every resume()/resume_with() leaves ownership on the thread
+  // that issued the call. Only the owner may resume the fiber, read its
+  // yielded value, hand it off, or destroy it; every other thread gets a
+  // std::logic_error instead of a silent data race.
+  //
+  // Moving a suspended fiber to another thread:
+  //
+  //   owner:     fiber.release();            // or fiber.handoff_to(next_id)
+  //   receiver:  fiber.claim();              // not needed after handoff_to
+  //              fiber.resume();
+  //
+  // release()/handoff_to() store the owner with release ordering and
+  // claim()/resume() load it with acquire ordering, so everything the previous
+  // owner wrote - a yielded value, a pending yield_for() request, objects on
+  // the fiber stack - is visible to the next owner. Everything else still has
+  // to be synchronized by the caller: pass the pointer through your own queue
+  // or lock, and keep the arena and every borrowed argument alive for the whole
+  // handoff. Only a fiber that is not running may be handed off.
+  // -------------------------------------------------------------------------
+  // Bytes left between the stack we are standing on and its low end. On an
+  // ordinary thread stack (no running fiber) this is meaningless and huge;
+  // callers use it only to judge whether a throw can be dispatched.
+  std::size_t stack_headroom() const noexcept {
+    std::byte probe{};
+    const auto sp = reinterpret_cast<std::uintptr_t>(std::addressof(probe));
+    const fiber_control* active = running_fiber;
+    const auto low = active != nullptr
+                         ? reinterpret_cast<std::uintptr_t>(active->stack_.low)
+                         : std::uintptr_t{0};
+    return static_cast<std::size_t>(sp - low);
+  }
+
+  // Whether a throw on this stack can reach a handler at all; see
+  // min_stack_for_exceptions. False means "do not throw here".
+  bool throw_fits_on_this_stack() const noexcept {
+    return stack_headroom() >= min_stack_for_exceptions;
+  }
+
+  // Error path used instead of `throw std::logic_error`. On a stack that is too
+  // small to dispatch an exception, the throw would fault inside the Win64
+  // dispatcher and kill the process with an uncatchable access violation (see
+  // min_stack_for_exceptions). There the running fiber records the message and
+  // stops for good; whoever resumed it rethrows on its own stack, so a misuse is
+  // still a catchable logic_error at the resume()/release() call site. Such a
+  // fiber does not unwind its body - acceptable for a programming error, and
+  // unavoidable below the dispatcher budget.
+  [[noreturn]] void raise(std::string message) const {
+    fiber_control* active = running_fiber;
+    if (active != nullptr &&
+        active->stack_headroom() < min_stack_for_exceptions) {
+      active->pending_error_.emplace(std::move(message));
+      active->final_yield_.reset();
+      active->pending_yield_ = nullptr;
+      active->finished_ = true;
+      active->suspend();
+      std::abort();  // suspend() does not return for a finished fiber
+    }
+    throw std::logic_error(std::move(message));
+  }
+
+  std::thread::id owner_thread() const noexcept {
+    return owner_.load(std::memory_order_acquire);
+  }
+  bool owned_by_this_thread() const noexcept {
+    return owner_thread() == std::this_thread::get_id();
+  }
+  // Owner-only observation of the scheduler state.
+  bool running() const noexcept { return running_; }
+  bool suspended() const noexcept {
+    return started_ && !running_ && !finished_;
+  }
+
+  // Drop ownership without naming the next owner; any thread may claim().
+  void release() {
+    require_owner("release");
+    require_not_running("release");
+    owner_.store(std::thread::id{}, std::memory_order_release);
+  }
+
+  // Give ownership directly to `next`; that thread may resume() right away.
+  void handoff_to(std::thread::id next) {
+    require_owner("handoff_to");
+    require_not_running("handoff_to");
+    if (next == std::thread::id{}) {
+      raise("handoff_to: destination thread id is empty");
+    }
+    owner_.store(next, std::memory_order_release);
+  }
+
+  // Take ownership of a released fiber. Exactly one racer wins.
+  void claim() {
+    std::thread::id expected{};
+    if (!owner_.compare_exchange_strong(expected, std::this_thread::get_id(),
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_relaxed)) {
+      raise("claim: fiber is still owned by another thread");
+    }
+  }
+
   bool resume() {
     return resume_impl(nullptr, nullptr);
   }
@@ -639,7 +766,7 @@ class fiber_control {
   //Runs target until it yields or finishes, then return to this fiber
   bool yield_to(fiber_control& target) {
     if (running_fiber != this) {
-      throw std::logic_error("yield_to requires the currently running fiber");
+      raise("yield_to requires the currently running fiber");
     }
     return target.resume();
   }
@@ -728,10 +855,10 @@ class fiber_control {
   template<class T>
   void stage_final_yield(T&& value) {
     if (running_fiber != this) {
-      throw std::logic_error("yield_final requires the currently running fiber");
+      raise("yield_final requires the currently running fiber");
     }
     if (final_yield_) {
-      throw std::logic_error("a final yield is already pending");
+      raise("a final yield is already pending");
     }
     final_yield_ = std::make_unique<stored_final_yield<T>>(std::move(value));
   }
@@ -746,7 +873,7 @@ class fiber_control {
 
   void* suspend_for(const void* expected_type) {
     if (running_fiber != this) {
-      throw std::logic_error("yield_for requires the currently running fiber");
+      raise("yield_for requires the currently running fiber");
     }
 
     yield_request request{expected_type};
@@ -787,25 +914,30 @@ class fiber_control {
     std::memcpy(layout.fp_control() + sizeof(mxcsr), &fpucw, sizeof(fpucw));
   }
   bool resume_impl(const void* supplied_type, void* incomming_value) {
+    require_owner("resume");
+    if (running_) {
+      raise("resume: fiber is already running");
+    }
     for(auto* active = running_fiber; active != nullptr; 
       active = active->active_caller_){
       if(active == this){
-        throw std::logic_error("cannot resume a fiber on the active caller chain");
+        raise("cannot resume a fiber on the active caller chain");
       }
     }
     if (pending_yield_ != nullptr) {
       if (supplied_type == nullptr) {
-        throw std::logic_error("fiber is waiting for a value; use resume_with");
+        raise("fiber is waiting for a value; use resume_with");
       }
       if (supplied_type != pending_yield_->expected_type) {
-        throw std::logic_error("resume_with value type does not match yield_for");
+        raise("resume_with value type does not match yield_for");
       }
       pending_yield_->incoming_value = incomming_value;
     } else if (supplied_type != nullptr) {
-      throw std::logic_error("fiber is not waiting for a value");
+      raise("fiber is not waiting for a value");
     }
     if (finished_) {
       final_yield_.reset();
+      rethrow_pending_error();
       if (failure_ != nullptr) {
         std::exception_ptr failure = std::exchange(failure_, nullptr);
         std::rethrow_exception(failure);
@@ -823,15 +955,44 @@ class fiber_control {
     // no stack traffic, so it is safe on either stack.
     caller_limits_ = detail::read_stack_limits();
     detail::write_stack_limits(stack_.high, stack_.low);
+    started_ = true;
+    running_ = true;
     detail::swap_context(caller_.frame.data(), stack_frame_);
+    running_ = false;
     detail::write_stack_limits(caller_limits_);
     running_fiber = previous;
     active_caller_ = nullptr;
-    if (finished_ && failure_ != nullptr) {
-      std::exception_ptr failure = std::exchange(failure_, nullptr);
-      std::rethrow_exception(failure);
+    if (finished_) {
+      rethrow_pending_error();
+      if (failure_ != nullptr) {
+        std::exception_ptr failure = std::exchange(failure_, nullptr);
+        std::rethrow_exception(failure);
+      }
     }
     return !finished_ || final_yield_ != nullptr;
+  }
+
+  void rethrow_pending_error() {
+    if (!pending_error_.has_value()) return;
+    std::string message = std::move(*pending_error_);
+    pending_error_.reset();
+    raise(std::move(message));  // bounces once more on a small resumer stack
+  }
+
+  void require_owner(char const* operation) const {
+    if (!owned_by_this_thread()) {
+      raise(std::string(operation) +
+            ": fiber is not owned by the calling thread; "
+            "claim() it or wait for a handoff");
+    }
+  }
+
+  void require_not_running(char const* operation) const {
+    if (running_) {
+      raise(std::string(operation) +
+            ": fiber is running; only a suspended fiber can "
+            "be handed off");
+    }
   }
 
   detail::context caller_{};
@@ -842,8 +1003,14 @@ class fiber_control {
   stack_arena::bounds stack_{};
   std::byte* stack_frame_ = nullptr;
   std::byte* yield_slot_ = nullptr;
+  std::atomic<std::thread::id> owner_{std::this_thread::get_id()};
+  bool started_ = false;
+  bool running_ = false;
   bool finished_ = false;
   std::exception_ptr failure_{};
+  // Set when raise() could not dispatch an exception on this fiber's stack; the
+  // next resume() of the finished fiber rethrows it on the caller's stack.
+  std::optional<std::string> pending_error_{};
   std::unique_ptr<final_yield_storage> final_yield_;
   fiber_control* active_caller_ = nullptr;
   yield_request* pending_yield_ = nullptr;
