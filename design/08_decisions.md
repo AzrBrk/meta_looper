@@ -146,6 +146,38 @@
   - 反过来，任何把逻辑泄漏到运行期的改动（真循环、真分支）都是缺陷，而不是“优化”；
   - 基准只用 `-fsyntax-only` + RSS + 实例化数；运行期基准只用来验证“没有泄漏”，不用来比设计。
 
+### D20 fiber 等待 socket 用无值 yield，不传 wake reason
+
+- **决策**：reactor 一律 `resume()`；fiber 醒来重试 syscall，超时自己按 `steady_clock`
+  判定，不通过 `resume_with` / `yield_for` 传“为什么醒”。
+- **理由**：`resume_with<T>` 必须与 `yield_for<T>` 的 `T` 精确匹配，不匹配就抛
+  `logic_error`；reactor 只持有 `fiber_control&`，静态上不知道 `T`。把原因放连接状态、
+  超时由 fiber 自判，协议最薄且不会在运行时才炸。
+- **被否**：`yield_for<enum wake_reason>()` 统一协议。收益只是省一次 `now()` 比较，
+  却把 reactor 和 fiber 的类型参数绑死，并引入类型不匹配的运行期错误路径。
+
+### D21 socket 后端先只做 Linux epoll，不引入 IO 抽象层
+
+- **决策**：阶段 1/2 只支持 Linux（epoll），示例内实现；Windows 后端另行设计；不引入
+  Boost.Asio，也不自造可移植事件层。
+- **理由**：当前验证环境是 Linux/aarch64（proot 里 `epoll_create1` 已实测可用）；
+  只有一个后端时抽象层是空壳，违反“先找框架原语、不造轮子”的取向（规则 6）。
+  Asio 版本会把示例变成第三方依赖，本机没有 Boost、编不了。
+- **被否**：直接基于 Boost.Asio 做 fiber 集成（与换栈语义重复、依赖重）；
+  自造 `poll` 抽象（两处实现的成本小于抽象维护成本）。
+
+### D22 连接栈复用放在 stack_arena 的 LIFO 空闲链，不做 reset / 每连接 mmap
+
+- **决策**：阶段 2 给 `stack_arena` 加 `release(bounds)` + 固定尺寸类空闲链，
+  `allocate()` 先弹空闲块；fiber 对象本身不重用。
+- **理由**：fiber 不可重启（entry 只在第一次 `resume()` 前绑定），能复用的粒度只有栈块；
+  一块 fiber 占的正是 arena 给的 `bounds`。`reset()` 会把所有活连接的栈一起退掉，
+  不能用于在线回收。
+- **被否**：每连接独立 `mmap`（管理成本、碎片、与现有保护页布局重复）；
+  用 `reset()` 周期重建（打断所有连接）。
+- **前置**：`meta_execution_context.hpp` 是运行时基础件，按规则 2 先说明影响、取得同意
+  再动手。
+
 ## 待定
 
 - 是否把 D11 写进 `AGENTS.md`（重构期约定）。
