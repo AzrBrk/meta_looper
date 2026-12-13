@@ -64,19 +64,41 @@ reactor 主循环
 | 栈 | 每 fiber 一块 | `stack_arena` |
 | 定时器 | deadline 堆 + generation 取消 | `std::push_heap` / `std::pop_heap`（固定数组） |
 
-连接槽位是**固定数组**，启动后不再做运行期分配：
+连接槽位是**固定数组 + LIFO 空闲索引栈**，启动后不再做运行期分配：
 
 ```cpp
-struct conn_slot {
+enum class conn_state : std::uint8_t { free, waiting, finished };
+
+struct alignas(64) conn_slot {
   int fd = -1;
-  std::optional<fiber_type> fiber;   // fiber 不可拷贝/移动，原地 emplace
-  std::uint32_t generation = 0;      // 每次 re-arm 递增，作废旧定时器
+  std::optional<fiber_type> fiber;   // 每槽常驻一个 fiber：首次 emplace，之后 restart_with
+  conn_state state = conn_state::free;
+  std::uint32_t generation = 0;      // 槽位每次复用自增；epoll data 与定时器都带它
   std::uint64_t deadline_ms = 0;     // 0 = 不限时
   std::size_t read_have = 0;         // 当前帧已收到字节数
   std::size_t write_left = 0;        // 部分写剩余
   std::byte write_buf[kWriteBuf];
 };
+
+// 槽位表 + 空闲索引栈：启动后零分配，分配/回收 O(1)
+std::array<conn_slot, kMaxConnections> slots_{};
+std::array<std::uint16_t, kMaxConnections> free_slots_{};
+std::size_t free_count_ = kMaxConnections;   // 初始化成 N-1..0
+
+// epoll 事件只带 (generation, index)，不带裸指针：同一轮 epoll_wait 里旧 fd 的事件
+// 可能在槽位复用之后才被处理，靠 generation 丢弃。
+std::uint64_t epoll_tag(std::uint32_t index) {
+  return (static_cast<std::uint64_t>(slots_[index].generation) << 32) | index;
+}
 ```
+
+- 槽位状态机：`free → waiting（accept 后立刻 start）→ finished（resume 返回 false/异常）
+  → free`。`waiting` 期间 fiber 挂起等 fd；`finished` 是"栈上还有 fiber、任务已结束"的
+  中间态，下一次 `spawn()` 直接 `restart_with` 复用，**不销毁重建，arena 不增长**。
+- 槽位里放 `std::optional<fiber_type>` 而不是 `fiber_type`：fiber 没有默认构造、也不可
+  移动；首次连接 `emplace(...)`，之后 `restart_with(...)`。
+- 规模：`fiber<32 KiB>` 对象约 400 B（栈在 arena 里，不在对象里），64 槽位约 25 KiB
+  加写缓冲。选数组而不是 map/链表：零分配、索引直接进 epoll data、遍历缓存友好。
 
 ### 2. 等待原语：无值 yield + EPOLLONESHOT
 
@@ -104,37 +126,70 @@ wait_status wait(reactor& r, conn_slot& c, fiber_type& self, std::uint32_t event
 - 同一连接同一时刻只有一个等待（fiber 顺序执行），单事件位足够；监听 fd 与连接 fd
   用同一个机制，只是 events 不同。
 
-### 3. reactor 主循环
+### 3. reactor 主循环与 fiber 结束判定
+
+**判定原则：谁 resume，谁判定。** reactor 是唯一的 `resume()` 调用方，所以"fiber 结束"
+只可能在这个调用点被观察到，不需要轮询槽位数组。
 
 ```cpp
-void reactor::wake(std::uint32_t slot) {
-  conn_slot& c = slots_[slot];
-  if (c.fd < 0 || !c.fiber) return;
+void reactor::wake(std::uint64_t tag) {
+  const auto index = static_cast<std::uint32_t>(tag & 0xffff'ffffu);
+  conn_slot& c = slots_[index];
+  if (c.state != conn_state::waiting) return;                          // 已回收
+  if (c.generation != static_cast<std::uint32_t>(tag >> 32)) return;   // 槽位已复用
   try {
-    if (!c.fiber->resume()) retire(slot);      // false = fiber 已结束
-  } catch (const std::exception& e) {          // fiber 内异常在 reactor 栈上重抛
-    log_connection_error(slot, e.what());
-    retire(slot);
-  } catch (...) {
-    retire(slot);
+    if (!c.fiber->resume()) {            // false：无值 fiber 已结束
+      retire(index);
+      return;
+    }
+    if (c.fiber->finished()) {           // 值 fiber 的 final 语义兜底
+      retire(index);
+    }
+  } catch (...) {                        // run() 已把 fiber 标成 finished 后才重抛
+    if (!c.fiber->finished()) std::abort();   // 不变式：抛出的 fiber 必然已结束
+    retire(index);
   }
 }
 
-void reactor::retire(std::uint32_t slot) {     // finished() 之后才走到这里
-  conn_slot& c = slots_[slot];
-  epoll_ctl(ep_, EPOLL_CTL_DEL, c.fd, nullptr);
-  ::close(c.fd);
-  c.fiber.reset();                             // 阶段 2：先 release 栈块再 reset
-  c.fd = -1;
-  c.generation++;                              // 作废堆里旧定时器
-  try_start_accepts();                         // 槽位释放后恢复 accept
+void reactor::retire(std::uint32_t index) {
+  conn_slot& c = slots_[index];
+  if (c.fd >= 0) {
+    epoll_ctl(ep_, EPOLL_CTL_DEL, c.fd, nullptr);
+    ::close(c.fd);
+    c.fd = -1;
+  }
+  ++c.generation;                        // 作废同一轮里的旧事件与堆里旧定时器
+  c.deadline_ms = 0;
+  c.state = conn_state::free;
+  free_slots_[free_count_++] = static_cast<std::uint16_t>(index);
+  try_start_accepts();                   // 槽位释放后恢复 accept
+}
+
+void reactor::spawn(int fd) {
+  if (free_count_ == 0) { ::close(fd); return; }   // 槽位耗尽：拒绝，随后暂停 accept
+  const auto index = free_slots_[--free_count_];
+  conn_slot& c = slots_[index];
+  c.fd = fd;
+  c.read_have = 0;
+  c.write_left = 0;
+  ++c.generation;
+  c.state = conn_state::waiting;
+  if (!c.fiber) {
+    c.fiber.emplace(arena_, &serve_connection, std::ref(c));  // 首次：直接构造
+  } else {
+    c.fiber->restart_with(&serve_connection, std::ref(c));    // 复用：重装初始帧
+  }
+  wake(epoll_tag(index));            // 立刻启动：第一次 recv 可能直接成功
 }
 ```
 
-- `resume()` 的返回值语义：`true` = 还挂起，`false` = 已结束（结束后的再次 resume
-  只释放 final yield、不再切栈）。
-- acceptor fiber 也走同一循环；`try_start_accepts()` 只是 re-arm 监听 fd 并
-  `resume()` acceptor fiber。
+- `resume()` 返回 `false` 对**无值 fiber** 就等价于 `finished()`；值 fiber 带 final yield
+  时可能返回 `true` 而 `finished()` 已为真，所以再用 `finished()` 兜底。`suspended()`
+  才是"还活着但挂起"，三者不要混用。
+- 异常路径的 `finished()` 是库保证的：`run()` 先置 `finished_` 再 `suspend()`，`resume()`
+  随后在 reactor 栈上重抛；catch 里只做连接收尾，然后照常 `retire`（槽位可复用）。
+- acceptor fiber 也走同一循环；`try_start_accepts()` 只是 re-arm 监听 fd 并 `resume()`
+  acceptor fiber。
 - 所有 slot 操作都在 reactor 线程内完成，不需要原子操作。
 
 ### 4. socket 语义适配

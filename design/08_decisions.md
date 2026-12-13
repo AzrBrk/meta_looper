@@ -193,6 +193,22 @@
   未启动 fiber、异常结束清除、final yield 丢弃、构造抛异常强保证、挂起/运行中拒绝、
   1000 次重启后栈地址与 arena 用量不变。
 
+### D24 连接槽位用固定数组 + LIFO 空闲索引，fiber 结束在 resume 调用点判定
+
+- **决策**：每槽常驻一个 `fiber`（`std::optional` 原地构造），槽位用
+  `std::array<conn_slot, N>` + LIFO 空闲索引栈管理；epoll data 打包 `(generation, index)`；
+  fiber 是否结束只在 reactor 的 `resume()` 调用点判定——返回 `false` 或 `finished()` 为真
+  就 retire，下次 accept 时 `restart_with` 复用。
+- **理由**：reactor 是唯一 resume 调用方，"任务结束"必然在这个调用点可见，轮询没有事件源；
+  固定数组零分配、索引进 epoll data、generation 能挡住同一轮 `epoll_wait` 里旧 fd 事件
+  在槽位复用后到达的串扰；`restart_with` 让 fiber 对象与 arena 栈块都不用换（D23）。
+- **被否**：`std::vector`/链表 + 裸指针（分配、迭代器失效、use-after-free）；
+  fiber 随连接销毁重建（arena 只 bump，会耗尽，见 D22/D23）；外部轮询 `finished()`
+  （没有事件源，只能在每个 resume 之后才有意义，等于把判定点又搬回 resume 处）。
+- **关联**：判定语义依赖 `run()` 先置 `finished_` 再切回、`resume()` 在 reactor 栈上
+  重抛异常；两者是 `execution_context_smoke` 已有的用例。
+
+
 ## 待定
 
 - 是否把 D11 写进 `AGENTS.md`（重构期约定）。
