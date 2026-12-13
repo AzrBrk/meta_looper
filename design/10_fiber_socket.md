@@ -187,9 +187,14 @@ void reactor::retire(std::uint32_t slot) {     // finished() 之后才走到这�
 
 ### 7. 异常与关闭
 
-- fiber 体内 `throw`：`fiber_control::run()` 截住存 `failure_`，`resume()` 在 reactor
-  栈上重抛（不穿换栈帧，也不要求 fiber 栈上有 unwinder 预算）；reactor `catch` 后
-  关该连接、计数，其它连接不受影响。
+- **fiber 体内不抛异常，错误走 `std::expected`。** wire 解码、写回和 TSAR 访问一律用
+  `try_view` / `try_initialize` / `try_at` / `try_destroy_range`，`range_error` 直接
+  映射成连接层记账与关连接。原因：Win64 的 SEH 分发器在**抛出者自己的协程栈**上要吃掉
+  8–18 KiB，`min_stack_for_exceptions` = 24 KiB，32 KiB 的连接栈没有这个余量；
+  Clang/GCC 的函数帧差异很小，大头在抛出时刻（数据见 README「Fiber 中的无异常接口」）。
+- 如果 fiber 体内确实抛了：`fiber_control::run()` 截住存 `failure_`，`resume()` 在
+  reactor 栈上重抛，reactor 捕获后只关该连接、计数，其它连接不受影响——这是兜底，
+  不是控制流；调用前用 `throw_fits_on_this_stack()` 判断余量。
 - **不要用值 yield 做 reactor 协议**：`resume_with<T>` 必须与 `yield_for<T>` 的 `T`
   精确匹配，否则抛 `logic_error`；reactor 只持有 `fiber_control&`，静态上不知道 `T`。
   统一用无值 `yield()`。
@@ -238,9 +243,12 @@ void reactor::retire(std::uint32_t slot) {     // finished() 之后才走到这�
 4. **部分写**：服务端写缓冲压小（如 8B），验证 `EPOLLOUT` 等待与剩余字节续写。
 5. **超时**：连上不发数据，服务端在 deadline 后关连接。
 6. **异常隔离**：某连接 fiber 内 `throw`，reactor 捕获并关闭它，另一连接继续正常收帧。
-7. **建销与资源**（阶段 2）：1000 次开/关，`arena.used()` 保持有界；
+7. **无异常路径**：16 KiB 小栈 fiber 里只用 expected 入口（`try_initialize` / `try_at` /
+   `try_destroy_range`），`throw_fits_on_this_stack()` 为 false 也照常工作、不产生异常；
+   `execution_context_smoke` 的 `check_expected_path_in_fiber()` 是基线。
+8. **建销与资源**（阶段 2）：1000 次开/关，`arena.used()` 保持有界；
    `/proc/self/fd` 计数回到基线。
-8. **静态检查**：`tools/check_rules.sh` 对新增行无硬违规；`epoll_create1` 可用性已在本机
+9. **静态检查**：`tools/check_rules.sh` 对新增行无硬违规；`epoll_create1` 可用性已在本机
    实测（返回合法 fd）。
 
 ## 待定

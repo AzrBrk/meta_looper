@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <span>
@@ -51,6 +52,7 @@
 #endif
 
 #include "meta_static_function_series.hpp"
+#include "type_safe_aligned_iterator.hpp"
 
 // assert 在 NDEBUG 下整条表达式都不求值，所以“恢复协程 / 挂起协程”这类有副作用的
 // 动作必须先落进变量再断言，否则 Release 构建下这些 fiber 根本不会被恢复。
@@ -515,6 +517,59 @@ void check_restart_with() {
   META_EXECUTION_CHECK(arena.used() == churn_baseline);
 }
 
+// ---- 小栈 fiber 里的无异常路径：TSAR 的 expected 入口，不产生 EH 控制流 ----
+//
+// 16 KiB 的协程栈低于 meta_execution::min_stack_for_exceptions（24 KiB）。
+// Win64 上在这种栈里 throw，分发器会死在栈探针里，resumer 根本收不到；所以
+// fiber 体内的默认错误通道是 std::expected：range_error 直接返回，不展开。
+void check_expected_path_in_fiber() {
+  using payload =
+      type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
+  using small_fiber = meta_execution::fiber<16 * 1024>;
+
+  auto memory = std::make_unique<aligned_buffer<2 * 16 * 1024 + 64>>();
+  meta_execution::stack_arena arena{memory->bytes.data(), sizeof(*memory)};
+
+  alignas(type_safe_aligned::max_alignof_v<int, double, char>)
+      std::array<std::byte, payload::bytes> storage{};
+
+  bool no_exception_headroom = false;
+  bool view_ok = false;
+  bool value_ok = false;
+  bool error_ok = false;
+  bool destroy_ok = false;
+  bool escaped = false;
+  try {
+    small_fiber worker{arena, [&](small_fiber&) noexcept {
+      no_exception_headroom =
+          meta_execution::current_fiber() != nullptr &&
+          !meta_execution::current_fiber()->throw_fits_on_this_stack();
+
+      auto range = payload::try_initialize(
+          std::span<std::byte>{storage.data(), storage.size()}, 7, 2.5, 'k');
+      view_ok = range.has_value();
+      if (!range) return;
+
+      auto value = range->try_at<int>(0);
+      value_ok = value.has_value() && **value == 7;
+
+      auto out_of_range = range->try_at<int>(3);
+      error_ok = !out_of_range.has_value() &&
+                 out_of_range.error() ==
+                     type_safe_aligned::range_error::index_exceed;
+
+      auto destroyed = type_safe_aligned::try_destroy_range(*range);
+      destroy_ok = destroyed.has_value();
+    }};
+    META_EXECUTION_CHECK(!worker.resume());
+  } catch (...) {
+    escaped = true;  // 这条路径不应产生任何异常
+  }
+  META_EXECUTION_CHECK(!escaped);
+  META_EXECUTION_CHECK(no_exception_headroom);
+  META_EXECUTION_CHECK(view_ok && value_ok && error_ok && destroy_ok);
+}
+
 void check_yield_to() {
   using namespace meta_execution;
 
@@ -779,6 +834,7 @@ int main() {
 
   check_bound_entries();
   check_restart_with();
+  check_expected_path_in_fiber();
   check_yield_to();
   check_yield_for();
   std::puts("execution_context_smoke: ok");

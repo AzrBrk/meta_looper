@@ -364,6 +364,15 @@ void visit(range const& r) {
 容量仍由调用方保证；访问或析构前必须已完成构造。旧接口及其异常行为不变。
 `execution.cpp` 演示如何在收到 `insufficient_storage` 后将更大的 span 交给 fiber 重试。
 
+**为什么 fiber 里默认走这条路。** 异常在协程里是兜底，不是控制流：Win64 的 SEH
+分发器运行在**抛出者自己的协程栈**上，实测要吃掉 8–18 KiB，`min_stack_for_exceptions`
+取 24 KiB 作安全上界（见 [运行时执行上下文](meta_execution_context.md) 的「栈大小与异常」），
+16–64 KiB 的连接 fiber 基本没有这个余量；Clang 与 GCC 的差别主要在**抛出时刻**的分发器
+开销，函数帧本身差异不大（本机 clang 20.1.2 / GCC 16.2.0、aarch64、`-O2 -fstack-usage`：
+含 `try/catch` 的访问函数 16 B / 32 B，`expected` 版本 0 B）。所以 fiber 体内的错误通道用
+`std::expected`，`throw` 只留给最外层兜底；要确认当前 fiber 还有没有异常余量，用
+`fiber_control::throw_fits_on_this_stack()`。
+
 #### 运行期 `r[i]` / `at<T>(i)` 与编译期 `get<I>`
 
 `type_safe_aligned_range` 同时是 range 和 tuple-like，三个入口分工明确：

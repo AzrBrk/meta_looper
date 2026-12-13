@@ -209,6 +209,13 @@ worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
 - **异常不穿过换栈帧。** 协程里抛出的异常在 `run()` 里被就地截住，`resume()` 在
   调用者的栈上重抛；否则 unwind 会走进没有 `.pdata` / `.eh_frame` 的换栈帧，直接 UB。
   Win64 上这条路径还要求协程栈在系统眼里是“活动栈”，见「Win64 的 TEB 栈界限」。
+- **fiber 体内优先无异常接口，`throw` 只作兜底。** 小栈 fiber 里 `throw` 的代价是
+  分发器（Win64 实测 8–18 KiB，`min_stack_for_exceptions` = 24 KiB），不是函数帧；
+  16–64 KiB 的连接 fiber 没有这个余量。`type_safe_aligned_range` 提供
+  `try_view` / `try_initialize` / `try_at` / `try_destroy_range` 的 `std::expected`
+  路径（见 README「Fiber 中的无异常接口」），错误用 `range_error` 返回。确实要在
+  fiber 内抛时，先问 `throw_fits_on_this_stack()`；小栈上库自己的误用路径已经会退化成
+  “记录到 `pending_error_`、由 resumer 重抛”。
 - **协程栈上的对象析构由 C++ 自己保证**（正常 return / 异常都会被展开到
   `run()` 之前），但**引用协程栈的指针不能逃逸**：`fiber` 一结束，那块栈就
   交给 arena 不再使用。
