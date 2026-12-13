@@ -1,0 +1,722 @@
+// epoll 单线程 reactor + 换栈 fiber 的回环 TCP echo。
+//
+// 服务器（本文件内，独立线程）：
+//   * 一个线程、一个 epoll；accept 和每条连接各跑一个 fiber（fiber<32 KiB>）；
+//   * 每连接 fiber 用“阻塞式”语句写 recv/send：EAGAIN 时注册 EPOLLONESHOT 后 yield，
+//     reactor 在 fd 就绪时 resume 它，醒来重试 syscall；
+//   * 连接槽位是固定数组 + LIFO 空闲索引栈；连接结束后 fiber 用 restart_with 复用，
+//     arena 不随连接数增长（design/10 §1/§3）；
+//   * fiber 体内不抛异常：错误全部走返回值；wire 编解码用 noexcept 的 meta_wire_iterator。
+//
+// 协议与 examples/wire_socket_smoke.cpp 相同：32 字节 packed / 大端
+//   magic u32 / version u8 / kind u8 / flags u16 / device u32 /
+//   timestamp u64 / value double / length u32
+// 服务器把 value + 1 后整帧回传，客户端逐字节核对。
+//
+// 构建（Linux；本机 aarch64 / GCC 16.2 已验证）：
+//   g++ -std=c++23 -O2 -I. -pthread examples/fiber_socket_smoke.cpp -o fiber_socket_smoke
+//   ./fiber_socket_smoke
+//
+// 这个文件只用 Linux（epoll）；其它平台编译成一句提示并返回 0。
+
+#include <cstdio>
+
+#if defined(__linux__)
+
+#include "meta_execution_context.hpp"
+#include "type_safe_aligned_iterator.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace fiber_socket {
+
+// ---------------------------------------------------------------- 32B 大端帧
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+using fields = meta_iostream::meta_istream_list<u32, u8, u8, u16, u32, u64,
+                                                double, u32>;
+// wire 是 packed 的 32 字节；解码进“原生布局”的 40 字节视图（天然对齐）。
+// 不直接往 packed 视图里 emplace：那是未对齐的 typed store，严格对齐平台不合法，
+// UBSAN 也会报错。wire 迭代器负责端序和字节偏移，视图只负责内存布局。
+inline constexpr std::size_t wire_frame_bytes = 32;
+inline constexpr std::size_t native_frame_bytes =
+    type_safe_aligned::field_size<0, u32, u8, u8, u16, u32, u64, double, u32>();
+inline constexpr std::size_t native_frame_align =
+    type_safe_aligned::max_alignof_v<u32, u8, u8, u16, u32, u64, double, u32>;
+
+static_assert(type_safe_aligned::field_size<1, u32, u8, u8, u16, u32, u64,
+                                            double, u32>() == wire_frame_bytes);
+static_assert(native_frame_bytes == 40 && native_frame_align == 8);
+
+using wire_storage = std::array<std::byte, wire_frame_bytes>;
+using frame_storage = std::array<std::byte, native_frame_bytes>;
+using frame_view = type_safe_aligned::type_safe_aligned_range<
+    0, u32, u8, u8, u16, u32, u64, double, u32>;
+
+inline constexpr std::size_t magic_slot = 0;
+inline constexpr std::size_t version_slot = 1;
+inline constexpr std::size_t value_slot = 6;
+
+inline constexpr u32 kMagic = 0xCAFE'BABEu;
+
+// wire → 原生视图：wire 游标负责偏移与端序，range 负责内存布局。
+void decode_into(frame_view view, std::byte const* wire) noexcept {
+  auto it = view.begin();
+  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_wire_iterator<>,
+                   fields>::for_each([&]<class Stream>(Stream s) {
+    (*it).emplace(s.object().read(wire));
+    ++it;
+  });
+}
+
+// 原生视图 → wire。
+wire_storage encode(frame_view view) noexcept {
+  wire_storage out{};
+  auto it = view.begin();
+  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_wire_iterator<>,
+                   fields>::for_each([&]<class Stream>(Stream s) {
+    using field = typename Stream::to_t::type;
+    s.object().write(out.data(), static_cast<field&>(*it));
+    ++it;
+  });
+  return out;
+}
+
+wire_storage make_frame(double value) {
+  alignas(native_frame_align) frame_storage storage{};
+  frame_view view{storage.data()};
+  type_safe_aligned::initialize(
+      view, kMagic, u8{1}, u8{2}, u16{0}, u32{0x0000'0123u},
+      u64{0x0000'0001'7090'0000ull}, value, u32{0});
+  return encode(view);
+}
+
+// ---------------------------------------------------------------- 常量与类型
+inline constexpr std::size_t kMaxConnections = 8;
+inline constexpr std::size_t kConnStackBytes = 32 * 1024;
+// 每块栈下面还有一页保护页：9 块 × (32 KiB + 4 KiB) ≈ 324 KiB。
+inline constexpr std::size_t kArenaBytes = 512 * 1024;
+inline constexpr std::size_t kPendingCapacity = 16;
+inline constexpr std::size_t kTimerCapacity = 512;
+inline constexpr std::uint32_t kIdleTimeoutMs = 400;  // 等一帧的超时
+
+using fiber_type = meta_execution::fiber<kConnStackBytes>;
+
+enum class conn_state : std::uint8_t { free, waiting, finished };
+
+struct conn_slot {
+  int fd = -1;
+  conn_state state = conn_state::free;
+  std::optional<fiber_type> fiber;  // fiber 不可移动：原地 emplace / restart_with
+  std::uint32_t generation = 0;     // 槽位每次复用自增
+  bool epoll_added = false;
+  std::uint64_t deadline_ms = 0;
+  std::uint32_t wait_id = 0;        // 每次等待自增，用来丢弃过期的定时器
+  bool timed_out = false;
+  std::size_t read_have = 0;
+  wire_storage read_buf{};
+};
+
+struct timer_entry {
+  std::uint64_t deadline = 0;
+  std::uint16_t slot = 0;
+  std::uint32_t generation = 0;
+  std::uint32_t wait_id = 0;
+};
+
+// 小顶堆：deadline 早的在前。
+struct timer_later_first {
+  bool operator()(timer_entry const& a, timer_entry const& b) const noexcept {
+    return a.deadline > b.deadline;
+  }
+};
+
+std::uint64_t now_ms() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+void sleep_ms(int ms) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+// ---------------------------------------------------------------- reactor
+class reactor {
+ public:
+  explicit reactor(std::uint16_t port) : arena_(kArenaBytes) {
+    ep_ = ::epoll_create1(EPOLL_CLOEXEC);
+    if (ep_ < 0) throw std::runtime_error("epoll_create1");
+
+    listen_fd_ =
+        ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) throw std::runtime_error("socket");
+
+    const int one = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+      throw std::runtime_error("bind");
+    if (::listen(listen_fd_, SOMAXCONN) != 0) throw std::runtime_error("listen");
+
+    socklen_t length = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &length) ==
+        0) {
+      port_ = ntohs(addr.sin_port);
+    }
+
+    // 空闲索引栈：先弹出 0，再 1……（LIFO 只是为了让槽位先用小的）
+    for (std::size_t i = 0; i < kMaxConnections; ++i) {
+      free_slots_[i] = static_cast<std::uint16_t>(kMaxConnections - 1 - i);
+    }
+  }
+
+  ~reactor() {
+    for (auto& c : slots_) {
+      if (c.fd >= 0) {
+        ::epoll_ctl(ep_, EPOLL_CTL_DEL, c.fd, nullptr);
+        ::close(c.fd);
+        c.fd = -1;
+      }
+    }
+    if (listen_fd_ >= 0) ::close(listen_fd_);
+    if (ep_ >= 0) ::close(ep_);
+  }
+
+  reactor(reactor const&) = delete;
+  reactor& operator=(reactor const&) = delete;
+
+  void run() {
+    accept_fiber_.emplace(arena_, [this](fiber_type& self) { accept_entry(self); });
+    resume_accept(true);  // 启动 acceptor：accept → EAGAIN → arm listen → yield
+
+    std::array<epoll_event, 16> events{};
+    while (!stop_.load(std::memory_order_relaxed)) {
+      const int n = ::epoll_wait(ep_, events.data(),
+                                 static_cast<int>(events.size()),
+                                 epoll_timeout_ms());
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      for (int i = 0; i < n; ++i) wake(events[i].data.u64);
+      expire_timers();
+      drain_pending();
+    }
+
+    // 收尾：关闭所有连接。挂起中的 fiber 对象留到析构（不再 resume）。
+    for (auto& c : slots_) {
+      if (c.fd >= 0) {
+        ::epoll_ctl(ep_, EPOLL_CTL_DEL, c.fd, nullptr);
+        ::close(c.fd);
+        c.fd = -1;
+        c.state = conn_state::free;
+      }
+    }
+  }
+
+  void stop() noexcept { stop_.store(true, std::memory_order_relaxed); }
+  std::uint16_t port() const noexcept { return port_; }
+  std::size_t arena_used() const noexcept {
+    return arena_used_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  static constexpr std::uint64_t kListenTag = ~std::uint64_t{0};
+
+  std::uint64_t tag_of(std::uint32_t index) const noexcept {
+    return (static_cast<std::uint64_t>(slots_[index].generation) << 32) | index;
+  }
+  std::uint32_t index_of(conn_slot const& c) const noexcept {
+    return static_cast<std::uint32_t>(&c - slots_.data());
+  }
+
+  // fd 就绪通知：EPOLLONESHOT 保证一次事件只 resume 一次。
+  void arm(conn_slot& c, std::uint32_t events) {
+    epoll_event ev{};
+    ev.events = events | EPOLLONESHOT;
+    ev.data.u64 = tag_of(index_of(c));
+    if (::epoll_ctl(ep_, c.epoll_added ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, c.fd,
+                    &ev) != 0) {
+      return;
+    }
+    c.epoll_added = true;
+  }
+
+  void arm_listen() {
+    epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLONESHOT;
+    ev.data.u64 = kListenTag;
+    ::epoll_ctl(ep_, listen_added_ ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, listen_fd_,
+                &ev);
+    listen_added_ = true;
+  }
+
+  // fiber 侧：等 fd 就绪或超时；醒来后一律重试 syscall，不看“事件类型”。
+  bool wait_for(conn_slot& c, fiber_type& self, std::uint32_t events,
+                std::uint32_t timeout_ms) {
+    arm(c, events);
+    const std::uint32_t index = index_of(c);
+    c.timed_out = false;
+    c.wait_id = ++next_wait_id_;
+    c.deadline_ms = now_ms() + timeout_ms;
+    timer_push(timer_entry{c.deadline_ms, static_cast<std::uint16_t>(index),
+                           c.generation, c.wait_id});
+    self.yield();
+    c.deadline_ms = 0;
+    const bool expired = c.timed_out;
+    c.timed_out = false;
+    return !expired;
+  }
+
+  // reactor 侧：唯一的 resume 调用点，fiber 是否结束就在这里判定。
+  void wake(std::uint64_t tag) {
+    if (tag == kListenTag) {
+      resume_accept(true);
+      return;
+    }
+    const std::uint32_t index = static_cast<std::uint32_t>(tag & 0xffff'ffffu);
+    if (index >= kMaxConnections) return;
+    conn_slot& c = slots_[index];
+    if (c.state != conn_state::waiting || !c.fiber) return;
+    if (c.generation != static_cast<std::uint32_t>(tag >> 32)) return;
+    try {
+      const bool suspended = c.fiber->resume();
+      if (!suspended || c.fiber->finished()) retire(index);
+    } catch (...) {
+      // 库保证：resume() 重抛时 fiber 一定已经 finished。
+      retire(index);
+    }
+  }
+
+  void retire(std::uint32_t index) {
+    conn_slot& c = slots_[index];
+    if (c.fd >= 0) {
+      ::epoll_ctl(ep_, EPOLL_CTL_DEL, c.fd, nullptr);
+      ::close(c.fd);
+      c.fd = -1;
+    }
+    c.state = conn_state::free;
+    c.epoll_added = false;
+    c.deadline_ms = 0;
+    c.wait_id = 0;
+    c.timed_out = false;
+    c.read_have = 0;
+    ++c.generation;  // 作废同一轮 epoll_wait 里可能还排着的旧事件
+    free_slots_[free_count_++] = static_cast<std::uint16_t>(index);
+    pool_full_ = false;
+    resume_accept(true);  // 槽位空出来，继续 accept
+  }
+
+  // 在 reactor 上下文里分配槽位并启动连接 fiber（不在 fiber 里做，避免分配抛异常）。
+  void spawn(int fd) {
+    if (free_count_ == 0) {
+      ::close(fd);
+      return;
+    }
+    const std::uint32_t index = free_slots_[--free_count_];
+    conn_slot& c = slots_[index];
+    c.fd = fd;
+    c.state = conn_state::waiting;
+    c.deadline_ms = 0;
+    c.wait_id = 0;
+    c.timed_out = false;
+    c.read_have = 0;
+    ++c.generation;
+
+    if (!c.fiber) {
+      c.fiber.emplace(arena_, [this, index](fiber_type& self) {
+        serve_connection(self, slots_[index]);
+      });
+    } else {
+      // 复用：同一块栈重新跑新入口，fiber 对象与 arena 都不换。
+      c.fiber->restart_with([this, index](fiber_type& self) {
+        serve_connection(self, slots_[index]);
+      });
+    }
+    arena_used_.store(arena_.used(), std::memory_order_relaxed);
+    wake(tag_of(index));  // 立刻启动入口：第一次 recv 可能直接成功
+  }
+
+  void drain_pending() {
+    bool spawned = false;
+    while (pending_count_ > 0 && free_count_ > 0 && !stop_.load()) {
+      const int fd = pending_pop();
+      try {
+        spawn(fd);
+      } catch (...) {
+        ::close(fd);
+      }
+      spawned = true;
+    }
+    if (pending_count_ > 0 && free_count_ == 0) {
+      // 槽位耗尽：关掉排队的连接并暂停 accept，等 retire 放槽位。
+      while (pending_count_ > 0) ::close(pending_pop());
+      pool_full_ = true;
+    }
+    if (spawned || !pool_full_) resume_accept(false);
+  }
+
+  void resume_accept(bool force) {
+    if (!accept_fiber_ || accept_fiber_->finished()) return;
+    if (!force && !accept_blocked_) return;
+    accept_blocked_ = false;
+    try {
+      accept_fiber_->resume();
+    } catch (...) {
+      // acceptor 内不应抛；兜底让 accept 停掉。
+    }
+  }
+
+  // acceptor fiber：只做 accept4，把 fd 塞进待处理环；不在这里构造 fiber。
+  void accept_entry(fiber_type& self) {
+    for (;;) {
+      if (stop_.load(std::memory_order_relaxed)) return;
+      if (pool_full_) {
+        accept_blocked_ = true;
+        self.yield();
+        continue;
+      }
+      const int fd = ::accept4(listen_fd_, nullptr, nullptr,
+                               SOCK_NONBLOCK | SOCK_CLOEXEC);
+      if (fd >= 0) {
+        if (!pending_push(fd)) {  // 待处理环满
+          ::close(fd);
+          accept_blocked_ = true;
+          self.yield();
+        }
+        continue;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        arm_listen();
+        self.yield();
+        continue;
+      }
+      return;  // 监听 fd 出错
+    }
+  }
+
+  // 连接 fiber：用阻塞式写法完成“收满一帧 → 解码 → value+1 → 写回”。
+  void serve_connection(fiber_type& self, conn_slot& c) {
+    for (;;) {
+      // 1) 收满一帧（允许分片）
+      while (c.read_have < wire_frame_bytes) {
+        const auto got = ::recv(c.fd, c.read_buf.data() + c.read_have,
+                                wire_frame_bytes - c.read_have, 0);
+        if (got > 0) {
+          c.read_have += static_cast<std::size_t>(got);
+          continue;
+        }
+        if (got == 0) return;  // 对端关闭
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          if (!wait_for(c, self, EPOLLIN, kIdleTimeoutMs)) return;  // 超时
+          continue;
+        }
+        return;  // 其它错误
+      }
+      c.read_have = 0;
+
+      // 2) 解码 → 校验 → value + 1 → 编码（全程不抛异常）
+      alignas(native_frame_align) frame_storage decoded{};
+      frame_view view{decoded.data()};
+      decode_into(view, c.read_buf.data());
+      const u32 magic =
+          type_safe_aligned::slot_at<magic_slot>(view).get(view.data());
+      const u8 version =
+          type_safe_aligned::slot_at<version_slot>(view).get(view.data());
+      if (magic != kMagic || version != 1u) return;  // 非法帧：关连接
+      type_safe_aligned::slot_at<value_slot>(view).get(view.data()) += 1.0;
+      const wire_storage reply = encode(view);
+
+      // 3) 写回整帧（部分写时等 EPOLLOUT）
+      std::size_t sent_total = 0;
+      while (sent_total < reply.size()) {
+        const auto sent = ::send(c.fd, reply.data() + sent_total,
+                                 reply.size() - sent_total, MSG_NOSIGNAL);
+        if (sent > 0) {
+          sent_total += static_cast<std::size_t>(sent);
+          continue;
+        }
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          if (!wait_for(c, self, EPOLLOUT, kIdleTimeoutMs)) return;
+          continue;
+        }
+        return;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- 定时器
+  void timer_push(timer_entry entry) {
+    if (timer_count_ == timers_.size()) return;  // 极端情况下丢弃（只是少一个超时）
+    timers_[timer_count_++] = entry;
+    std::push_heap(timers_.begin(), timers_.begin() + timer_count_,
+                   timer_later_first{});
+  }
+
+  timer_entry timer_pop() {
+    std::pop_heap(timers_.begin(), timers_.begin() + timer_count_,
+                  timer_later_first{});
+    return timers_[--timer_count_];
+  }
+
+  void expire_timers() {
+    const auto now = now_ms();
+    while (timer_count_ > 0 && timers_.front().deadline <= now) {
+      const timer_entry entry = timer_pop();
+      conn_slot& c = slots_[entry.slot];
+      if (c.state != conn_state::waiting) continue;
+      if (c.generation != entry.generation) continue;
+      if (c.wait_id != entry.wait_id) continue;  // 已被别的等待取代
+      c.timed_out = true;
+      wake((static_cast<std::uint64_t>(c.generation) << 32) | entry.slot);
+    }
+  }
+
+  int epoll_timeout_ms() const {
+    int timeout = 20;  // 上限：让 stop() 能及时生效
+    if (timer_count_ > 0) {
+      const auto now = now_ms();
+      const auto remaining = timers_.front().deadline > now
+                                 ? timers_.front().deadline - now
+                                 : 0;
+      timeout = static_cast<int>(std::min<std::uint64_t>(remaining, 20));
+    }
+    return timeout;
+  }
+
+  // ---------------------------------------------------------------- 待处理环
+  bool pending_push(int fd) {
+    if (pending_count_ == pending_.size()) return false;
+    pending_[(pending_head_ + pending_count_) % pending_.size()] = fd;
+    ++pending_count_;
+    return true;
+  }
+
+  int pending_pop() {
+    const int fd = pending_[pending_head_];
+    pending_head_ = (pending_head_ + 1) % pending_.size();
+    --pending_count_;
+    return fd;
+  }
+
+  meta_execution::stack_arena arena_;
+  std::atomic<std::size_t> arena_used_{0};
+  std::atomic<bool> stop_{false};
+  int ep_ = -1;
+  int listen_fd_ = -1;
+  std::uint16_t port_ = 0;
+  std::optional<fiber_type> accept_fiber_;
+  bool accept_blocked_ = false;
+  bool listen_added_ = false;
+  bool pool_full_ = false;
+
+  std::array<conn_slot, kMaxConnections> slots_{};
+  std::array<std::uint16_t, kMaxConnections> free_slots_{};
+  std::size_t free_count_ = kMaxConnections;
+
+  std::array<int, kPendingCapacity> pending_{};
+  std::size_t pending_head_ = 0;
+  std::size_t pending_count_ = 0;
+
+  std::array<timer_entry, kTimerCapacity> timers_{};
+  std::size_t timer_count_ = 0;
+  std::uint32_t next_wait_id_ = 0;
+};
+
+// ---------------------------------------------------------------- 客户端
+int dial(std::uint16_t port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return -1;
+  timeval timeout{};
+  timeout.tv_sec = 2;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool write_all(int fd, std::byte const* data, std::size_t size) {
+  std::size_t sent = 0;
+  while (sent < size) {
+    const auto n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
+    if (n > 0) {
+      sent += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+bool read_all(int fd, std::byte* data, std::size_t size) {
+  std::size_t got = 0;
+  while (got < size) {
+    const auto n = ::recv(fd, data + got, size - got, 0);
+    if (n > 0) {
+      got += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+// 一次完整往返：发 value，收 value + 1，逐字节核对整帧。
+bool roundtrip_value(std::uint16_t port, double value) {
+  const int fd = dial(port);
+  if (fd < 0) {
+    std::puts("client: connect failed");
+    return false;
+  }
+  const wire_storage request = make_frame(value);
+  const wire_storage expected = make_frame(value + 1.0);
+  wire_storage reply{};
+  const bool ok = write_all(fd, request.data(), request.size()) &&
+                  read_all(fd, reply.data(), reply.size());
+  ::close(fd);
+  return ok && reply == expected;
+}
+
+bool single_roundtrip(std::uint16_t port) {
+  return roundtrip_value(port, 23.5);
+}
+
+bool concurrent_roundtrip(std::uint16_t port) {
+  bool first = false;
+  bool second = false;
+  std::jthread a{[&] { first = roundtrip_value(port, 1.5); }};
+  std::jthread b{[&] { second = roundtrip_value(port, 2.5); }};
+  a.join();
+  b.join();
+  return first && second;
+}
+
+bool fragmented_frame(std::uint16_t port) {
+  const int fd = dial(port);
+  if (fd < 0) return false;
+  const wire_storage request = make_frame(7.25);
+  const wire_storage expected = make_frame(8.25);
+  wire_storage reply{};
+  const bool ok = write_all(fd, request.data(), 9) &&
+                  (sleep_ms(30), true) &&
+                  write_all(fd, request.data() + 9, request.size() - 9) &&
+                  read_all(fd, reply.data(), reply.size());
+  ::close(fd);
+  return ok && reply == expected;
+}
+
+// 连上不说话：服务端应在 kIdleTimeoutMs 后关闭连接（客户端 recv 返回 0）。
+bool idle_timeout(std::uint16_t port) {
+  const int fd = dial(port);
+  if (fd < 0) return false;
+  const auto start = std::chrono::steady_clock::now();
+  std::array<std::byte, 1> byte{};
+  const auto n = ::recv(fd, byte.data(), byte.size(), 0);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  ::close(fd);
+  std::printf("timeout: 服务端关闭空闲连接用时 %lld ms（n=%zd）\n",
+              static_cast<long long>(elapsed), n);
+  return n == 0 && elapsed >= 200 && elapsed <= 2000;
+}
+
+bool churn(std::uint16_t port, int count) {
+  for (int i = 0; i < count; ++i) {
+    if (!roundtrip_value(port, 100.5 + i)) return false;
+  }
+  return true;
+}
+
+}  // namespace fiber_socket
+
+int main() {
+  using namespace fiber_socket;
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+  try {
+    reactor server{0};  // port 0 → 内核分配
+    const std::uint16_t port = server.port();
+    std::printf("server: 127.0.0.1:%u（epoll + fiber，单线程）\n",
+                static_cast<unsigned>(port));
+
+    std::jthread server_thread{[&server] { server.run(); }};
+    bool ok = true;
+
+    ok = single_roundtrip(port) && ok;
+    std::puts("single: value 23.5 -> 24.5 ok");
+    ok = concurrent_roundtrip(port) && ok;
+    std::puts("concurrent: 2 条连接交错 ok");
+    ok = fragmented_frame(port) && ok;
+    std::puts("fragmented: 分两段发送的帧被拼回 ok");
+    ok = idle_timeout(port) && ok;
+
+    sleep_ms(50);
+    const std::size_t before = server.arena_used();
+    ok = churn(port, 20) && ok;
+    // 等 server 把 churn 的连接全部 retire（槽位复用，arena 不涨）
+    for (int i = 0; i < 300 && server.arena_used() != before; ++i) sleep_ms(10);
+    const std::size_t after = server.arena_used();
+    std::printf("churn: 20 条连接后 arena %zu -> %zu 字节（复用 fiber，不增长）\n",
+                before, after);
+    ok = (after == before) && ok;
+
+    server.stop();
+    server_thread.join();
+    std::puts(ok ? "fiber_socket_smoke: ok" : "fiber_socket_smoke: FAILED");
+    return ok ? 0 : 1;
+  } catch (std::exception const& error) {
+    std::printf("fiber_socket_smoke: error: %s\n", error.what());
+    return 1;
+  }
+}
+
+#else  // !__linux__
+
+int main() {
+  std::puts("fiber_socket_smoke: Linux only (epoll)");
+  return 0;
+}
+
+#endif

@@ -199,6 +199,10 @@ device u32 / timestamp u64 / value double / length u32`），客户端用
 同一个 `Ty...` 下 `field_size<1, ...>()` 是 32（packed），`field_size<0, ...>()` 是 40
 （alignof 布局），测试里两个都有断言。
 
+`examples/fiber_socket_smoke.cpp` 是同一协议的**零依赖 epoll + fiber** 版本：单线程
+reactor，accept 和每条连接各跑一个换栈 fiber，固定槽位数组 + `restart_with` 复用栈；
+设计与边界见 [design/10_fiber_socket.md](design/10_fiber_socket.md)。
+
 ### Benchmark
 
 以下是此前在 `bench/wire_decode_bench.cpp` 记录的基线，不代表当前提交复测结果。

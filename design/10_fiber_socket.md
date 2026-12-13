@@ -272,8 +272,8 @@ void reactor::spawn(int fd) {
 |---|---|
 | `examples/wire_socket_smoke.cpp`（Boost.Asio 回环） | 保留不动；新示例复用其 32 字节大端帧定义与 `meta_wire_iterator` 用法 |
 | `execution.cpp`（Windows 线程型 fiber 集成演示） | 不动 |
-| `examples/fiber_socket_smoke.cpp` | **新增**，阶段 1 唯一代码产出 |
-| `AGENTS.md` 验证清单 | 阶段 2 稳定后加入该示例 |
+| `examples/fiber_socket_smoke.cpp` | **已实现**（Linux/epoll；Windows 编译为提示桩），见「实施记录」 |
+| `AGENTS.md` 验证清单 | 已加入该示例（Linux，`-pthread`） |
 
 与 AGENTS.md 规则 8 一致：fiber 体内就是普通运行期业务代码（校验、解码、写回、
 计数在一个函数里闭环），reactor 层不做类型魔法。
@@ -282,7 +282,7 @@ void reactor::spawn(int fd) {
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| 1 | 示例：accept + 回环 echo + `meta_wire_iterator` 解 32B 帧 + 超时 + 异常隔离；固定并发上限、不做栈复用 | 本机 aarch64 跑通，x86-64 编译通过 |
+| 1 | ✅ 示例：accept + 回环 echo + `meta_wire_iterator` 解 32B 帧 + 超时；固定并发上限；连接结束后 `restart_with` 复用槽位 | 本机 aarch64 实测通过（single/concurrent/fragmented/timeout/churn），见「实施记录」 |
 | 2 | 连接槽位复用 `fiber::restart_with`（栈池是可选优化，见 §6） | 1000 次建销后 `arena.used()` 有界、fd 数不增长 |
 | 3 | 多 reactor / 线程、Windows 后端（WSAPoll/IOCP）、socket 选项（NODELAY/keepalive） | 另行设计 |
 
@@ -305,6 +305,38 @@ void reactor::spawn(int fd) {
    `/proc/self/fd` 计数回到基线。
 9. **静态检查**：`tools/check_rules.sh` 对新增行无硬违规；`epoll_create1` 可用性已在本机
    实测（返回合法 fd）。
+
+## 实施记录（阶段 1，2026-12-13）
+
+- **代码**：`examples/fiber_socket_smoke.cpp`（722 行，零第三方依赖）。
+- **构建/运行**：
+  ```sh
+  g++ -std=c++23 -O2 -I. -pthread examples/fiber_socket_smoke.cpp -o fiber_socket_smoke
+  ./fiber_socket_smoke
+  ```
+- **环境**：Ubuntu 24.04 proot / aarch64 / GCC 16.2.0（conda-forge）、clang 20.1.2、
+  Linux 6.6。除 `-O2` 外还跑了 `-O0`、clang 构建与 UBSAN（`-fsanitize=undefined`）。
+- **实测**（同一台机器，连续 5 次无抖动）：
+  - single：23.5 → 24.5，整帧逐字节相等；
+  - concurrent：2 条连接交错，各自正确；
+  - fragmented：帧拆成 9 + 23 字节两次发送，服务端拼回；
+  - timeout：空闲连接在 400 ms 被服务端关闭（测得 400/401 ms）；
+  - churn：20 条顺序连接，arena 用量不变（GCC 16.2 `-O2`：110 592 → 110 592 字节；
+    UBSAN `-O1`：73 728 → 73 728 字节。两者数值不同是因为慢构建下并发连接落槽位的
+    时序不同，判据是"前后不变"）；
+  - UBSAN：0 个 runtime error。
+- **与设计的两处实施偏差**：
+  1. acceptor 是独立 fiber，但只做 `accept4` 并把 fd 放进待处理环；**槽位分配和第一次
+     `resume()` 在 reactor 上下文做**——`restart_with`/`emplace` 会分配，放进 fiber 体内
+     就违反「fiber 体内不抛异常」；顺带避免了从 acceptor fiber 里嵌套 resume 连接 fiber。
+  2. wire 解码进**原生布局**的 TSAR 视图（40 B，天然对齐），wire 仍是 packed 32 B。
+     初版直接把 packed 视图当解码目标，UBSAN 抓到未对齐 typed store（`double` 要求 8
+     字节对齐）；改成原生视图后，严格对齐平台也能用，wire 迭代器只负责端序与字节偏移。
+- **平台隔离**：整个文件在 `#if defined(__linux__)` 内；Windows 用
+  clang 20 `--target=x86_64-w64-windows-gnu` 交叉编译只编出提示桩（rc=0）。
+  x86-64 Linux 的**运行**未在本机验证（设备只有 aarch64），只验证了编译路径。
+- **未覆盖**：阶段 2 的 1000 次建销与 fd 计数检查、阶段 3 的多 reactor / Windows 后端。
+
 
 ## 待定
 

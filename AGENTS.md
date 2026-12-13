@@ -266,7 +266,8 @@
 - 示例：`examples/function_binder_smoke.cpp`、`examples/function_series_smoke.cpp`、
   `examples/window_series_smoke.cpp`、`examples/winapi_ui_smoke.cpp`、
   `examples/meta_abi_range_smoke.cpp`、`examples/abi_switch_smoke.cpp`、`examples/execution_context_smoke.cpp`、
-  `examples/type_name_smoke.cpp`、`examples/pipe_smoke.cpp`。
+  `examples/type_name_smoke.cpp`、`examples/pipe_smoke.cpp`、
+  `examples/fiber_socket_smoke.cpp`（Linux epoll，构建带 `-pthread`；其它平台编译为提示桩）。
   `examples/abi_switch_smoke.cpp` 只在 Windows x64 上能编，且要一起链接
   `assemble/abi_switch_win64.s`（换栈器）与 `assemble/abi_switch_probe_win64.s`（测试探针）。
   `examples/execution_context_smoke.cpp` 在 GCC/Clang 上零依赖；MSVC ABI 构建要把
