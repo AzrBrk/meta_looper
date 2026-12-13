@@ -84,10 +84,42 @@
 7. **凡调用带有 `apply` 的元函数，必须走 `meta_invoke`**，不得直接调用其 `apply`；
    **多重折叠一元元函数必须使用 `meta_fold`**，不要手写嵌套调用或递归折叠。
    `meta_jostream` 的底层实现除外。
-8. **`for_each` / `for_each_forward` 是编译期展开的循环，不是运行期循环；能写成它们的
-   一律用它们。** looper 的一轮就是一层类型（`flags_driver` / `flags_chunk` 的
-   `if constexpr` 分支），`observe_` / `consume_` 都是 `static constexpr`，所以没有
-   “运行期再走一轮”这回事：跳过的轮次既不实例化回调，也不产生运行期动作。推论：
+8. **`for_each` / `for_each_forward` / `for_each_void` 是运行期逻辑的默认入口：轮次在
+   编译期展开，每一轮回调体是普通运行期代码；一个回调就是一个完整的业务单元。**
+   lambda 是装逻辑的地方，不是"每轮打一个钩子、真正的事在外面做"。校验、转换、分支、
+   写缓冲、错误处理、状态更新，都放在同一个回调里一次做完，不要散到类型层、helper
+   或循环外面。
+   looper 的一轮就是一层类型（`flags_driver` / `flags_chunk` 的
+   `if constexpr` 分支），`observe_` / `consume_` 都是 `static constexpr`，所以轮次在
+   编译期确定：跳过的轮次既不实例化回调，也不产生运行期动作。**但轮次在编译期展开，
+   不等于逻辑要进类型系统**：
+   - 能在某一轮回调里用普通语句完成的事（读写缓冲 / 校验 / 累加 / 调用用户函数 /
+     改外部状态），一律写在回调体里；本轮槽位号用 `stream.index()`（consteval），
+     本轮类型用 `stream.to_t` / `stream.from_t`。`for_each_forward` 每轮消耗一个实参、
+     `for_each` 每轮拿到整包实参、`for_each_void` 要求回调返回 `void`——数据从实参
+     进来，不要绕道类型列表。
+   - **不要**先用 `for_each` / `collect` 把每轮结果收成 `exp_list`，再在回调之外用
+     `[]<class... Ts>(exp_list<Ts...>)`、`std::apply` 或折叠语句一次性展开。只有
+     "整包类型列表本身就是下游要的输入"时才收集（见本条第 3 点的 ostream 情形与
+     `all_to<receiver>::run<ostream>` 的用法）；否则收集就是绕路。
+   - **不要**为了逐槽处理去生成 `std::index_sequence` 再 `(f<I>(), ...)` 折叠，
+     下标遍历是 `for_each` 的职责（见下条）。
+   - **判据（动手前先问一遍）**：这批数据如果已经是一串运行期实参，回调里能不能用
+     普通语句做完？能，就别碰类型层。反过来：删掉类型层的展开、只留回调体后逻辑
+     仍然完整，那段展开就是多余的。
+     还有一条同样重要：**把光标放进这个 lambda，能不能只读它就讲清这段业务？**
+     要跳到另一个 lambda、一个 helper、或循环之后的统一处理才说得清，就是散开了。
+   - **它不是运行期循环，也没有运行期开销。** `for_each_void` 内部就是
+     `next::for_each_void(...)` 的逐层展开，每一轮一层类型；回调体里的语句才是运行期
+     代码。同一任务（32 槽）实测：`run::for_each_void` 与手写 `index_sequence` 展开
+     生成的机器码逐字节相同（text 120 B / 20 条指令 / 同样的向量化），编译耗时也相同
+     （约 0.65 s）；"先 collect 成列表再展开"同样是 0.65 s。所以**不要**以"编译期展开
+     更快"或"运行期循环太慢"为由绕开它——绕开既省不下运行期指令，也省不下编译时间，
+     只是把逻辑搬进了类型层。它比替代写法更短、更可读，这才是选它的理由。
+   - **慢就改实现，不要绕开接口。** 如果 `for_each` 系列的编译开销真的成了瓶颈，
+     按规则 2 提方案去减少实例化（合并步骤、压 u64 状态、去掉多余的探测参数），
+     而不是在调用处换成类型列表 + 展开。绕开只是把同一份成本换个地方付，
+     还让逻辑失去可读性、让后续维护者看不出原来想干什么。
    - 遍历参数包、`type_safe_aligned_range`、`meta_aligned_iterator` / `meta_wire_iterator`
      造出来的内存布局，以及任何需要编译期下标的容器，用
      `meta_states::run<Condition, Receiver, Generator>::for_each` / `for_each_forward`
@@ -104,6 +136,9 @@
      `G_CONSUME` 决定，关掉则同一实参传给下一轮），`for_each` 每轮拿完整实参包。需要
      “一次摊开整包”时，让接收器（ostream）把每轮产物收成 `exp_list`，再对那份列表做一次
      variadic 展开（例：`meta_ios::meta_pipe<istream>::all_to<receiver>::run<ostream>`）。
+   参考写法：`examples/for_each_idiom_smoke.cpp`（三种入口各一段）、
+   `examples/header_scan_business_smoke.cpp`（一个回调里做完校验、端序转换、写缓冲、
+   累加与计数，外层不收集也不展开）。
 
 9. **模板参数优先用 concept 约束，不要写裸 `class` / `typename`；元对象协议里的 `Fn`
    必须是 `meta_function_t`；接收元对象的模板参数必须是 `meta_object_t` 或其子集
@@ -189,9 +224,9 @@
 
 - `meta_states::run<Condition, Receiver, Generator>::for_each` /
   `for_each_forward`：标准执行入口；回调返回值、`skip_t` / `yield_t` / `stop_t`、
-  额外参数都由它处理。**它们是编译期展开的循环**（见硬性规则 8）：遍历参数包 / TSAR /
-  对齐布局优先写这两个，段号与槽位号在回调里用 `stream.index()` 取；不要用
-  `std::index_sequence` 自己展开下标。
+  额外参数都由它处理。**轮次在编译期展开，回调体是运行期代码**（见硬性规则 8）：
+  业务逻辑写在回调里，数据走额外实参，段号与槽位号用 `stream.index()` 取；
+  不要先把结果收成类型列表再在回调外展开，也不要用 `std::index_sequence` 自己展开下标。
 - `meta_ios::stream_states_co<Fn>`：流控制条件；只需要 `Fn` 处理用户门位/自定义条件，
   初始化、结束、计时器不要重写。
 - `meta_iostream::meta_jostream<exp_list<>>`：按类型收集并摊平类型列表。
@@ -231,7 +266,7 @@
 - 示例：`examples/function_binder_smoke.cpp`、`examples/function_series_smoke.cpp`、
   `examples/window_series_smoke.cpp`、`examples/winapi_ui_smoke.cpp`、
   `examples/meta_abi_range_smoke.cpp`、`examples/abi_switch_smoke.cpp`、`examples/execution_context_smoke.cpp`、
-  `examples/type_name_smoke.cpp`、`examples/pipe_liveness_smoke.cpp`。
+  `examples/type_name_smoke.cpp`、`examples/pipe_smoke.cpp`。
   `examples/abi_switch_smoke.cpp` 只在 Windows x64 上能编，且要一起链接
   `assemble/abi_switch_win64.s`（换栈器）与 `assemble/abi_switch_probe_win64.s`（测试探针）。
   `examples/execution_context_smoke.cpp` 在 GCC/Clang 上零依赖；MSVC ABI 构建要把
