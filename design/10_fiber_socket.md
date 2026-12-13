@@ -324,19 +324,21 @@ void reactor::spawn(int fd) {
   - churn：20 条顺序连接，arena 用量不变（GCC 16.2 `-O2`：110 592 → 110 592 字节；
     UBSAN `-O1`：73 728 → 73 728 字节。两者数值不同是因为慢构建下并发连接落槽位的
     时序不同，判据是"前后不变"）；
-  - UBSAN：`-fno-sanitize=alignment`（packed 访问是标准意义 UB、目标相关允许的设计内行为，
-    见上面第 2 条）下 0 个 runtime error；反向实验
-    `-DMETA_IOSTREAM_ALLOW_UNALIGNED=0` 编译期被库拒绝，证明严格对齐平台的闸门生效。
+  - UBSAN（**alignment 检查全开**）：0 个 runtime error——wire/aligned 两条线都不产生
+    未对齐 typed 访问；
+  - 严格对齐目标模拟：`-DMETA_IOSTREAM_ALLOW_UNALIGNED=0` 编译**并运行**通过，
+    说明编解码不再依赖目标支持未对齐访问（不再需要 packed 视图那条目标相关逃逸）。
 - **与设计的两处实施偏差**：
   1. acceptor 是独立 fiber，但只做 `accept4` 并把 fd 放进待处理环；**槽位分配和第一次
      `resume()` 在 reactor 上下文做**——`restart_with`/`emplace` 会分配，放进 fiber 体内
      就违反「fiber 体内不抛异常」；顺带避免了从 acceptor fiber 里嵌套 resume 连接 fiber。
-  2. wire 就是 `#pack(1)` 的 32 字节，所以协议视图按 **`Alignment = 1`** 摆在收到的
-     byte 缓冲上（与 `examples/wire_socket_smoke.cpp` 一致，`field_size<1>` = 32 有断言）。
-     packed 的 typed 访问是仓库的显式目标相关逃逸：x86 / x86-64 / arm64 默认允许
-     （`META_IOSTREAM_ALLOW_UNALIGNED=1`，见 `meta_iostream.hpp` 的 `unaligned_access_ok`）；
-     验证时用一个反向实验确认边界：`-DMETA_IOSTREAM_ALLOW_UNALIGNED=0` 会在编译期被
-     `static_assert` 拒绝，并提示改用 `meta_wire_iterator`。
+  2. wire ↔ native 的编解码用 **`meta_pipe::fork`**：一条 source 流，decode 主线
+     `meta_wire_iterator` 按字节读（`bit_cast` + `byteswap`），支线
+     `meta_aligned_iterator` 把值写进 `alignas(8)` 的 40 B 原生帧；encode 反过来
+     （主线 aligned 读、支线 wire 写）。两条线共享同一个 index 帧。
+     这样 **wire 侧从不形成未对齐 typed 引用，native 侧只做对齐访问**：没有 UB，
+     也不依赖目标是否允许未对齐访问。代价是每个槽位多一块 40 B 原生帧（对齐基址由
+     `alignas(native_frame_align)` 保证），而不是拿 32 B wire 缓冲直接当视图。
 - **平台隔离**：整个文件在 `#if defined(__linux__)` 内；Windows 用
   clang 20 `--target=x86_64-w64-windows-gnu` 交叉编译只编出提示桩（rc=0）。
   x86-64 Linux 的**运行**未在本机验证（设备只有 aarch64），只验证了编译路径。

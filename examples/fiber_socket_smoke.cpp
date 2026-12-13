@@ -6,7 +6,9 @@
 //     reactor 在 fd 就绪时 resume 它，醒来重试 syscall；
 //   * 连接槽位是固定数组 + LIFO 空闲索引栈；连接结束后 fiber 用 restart_with 复用，
 //     arena 不随连接数增长（design/10 §1/§3）；
-//   * fiber 体内不抛异常：错误全部走返回值；wire 编解码用 noexcept 的 meta_wire_iterator。
+//   * fiber 体内不抛异常：错误全部走返回值；
+//   * wire ↔ native 编解码用 meta_pipe::fork：wire 游标只做字节拷贝、aligned 游标只写
+//     对齐布局，不产生未对齐 typed 访问，也不依赖目标是否允许未对齐访问。
 //
 // 协议与 examples/wire_socket_smoke.cpp 相同：32 字节 packed / 大端
 //   magic u32 / version u8 / kind u8 / flags u16 / device u32 /
@@ -24,6 +26,7 @@
 #if defined(__linux__)
 
 #include "meta_execution_context.hpp"
+#include "meta_ios.hpp"
 #include "type_safe_aligned_iterator.hpp"
 
 #include <algorithm>
@@ -57,26 +60,37 @@ using u64 = std::uint64_t;
 
 using fields = meta_iostream::meta_istream_list<u32, u8, u8, u16, u32, u64,
                                                 double, u32>;
-// wire 就是 packed 的 32 字节：#pack(1) 的布局本身就是协议的一部分，所以协议视图
-// 直接按 1 字节对齐摆在收到的 byte 缓冲上（和 examples/wire_socket_smoke.cpp 一致）。
-// packed 的 typed 访问是仓库的显式目标相关逃逸：x86 / x86-64 / arm64 等默认允许
-// （META_IOSTREAM_ALLOW_UNALIGNED=1），严格对齐平台会在编译期 static_assert 拒绝，
-// 那时应改用 meta_wire_iterator 逐字段读进对齐存储。见 meta_iostream.hpp 的
-// unaligned_access_ok。
-//
-// 注意：UBSAN 的 -fsanitize=alignment 会报这里的 packed 访问（标准意义上是 UB，但目标
-// 硬件允许，属于设计内行为）；验证时用 -fno-sanitize=alignment，其余 UB 检查保持开启。
-inline constexpr std::size_t frame_bytes = 32;
+// wire 是 packed 的 32 字节；但这里不把 packed 偏移当 native 类型访问：
+// 编解码走 meta_pipe::fork —— 一条 source 流，主线用 wire 游标按字节读/写
+// （bit_cast + byteswap，不形成未对齐 typed 访问），支线用 aligned 游标读写原生
+// 布局（alignas 缓冲，天然对齐）。两条线共享同一个 index 帧，产物是
+// pipe_fork<main_t, branch_t>，回调里 s.main() / s.branch() 各取一边。
+inline constexpr std::size_t wire_frame_bytes = 32;
+inline constexpr std::size_t native_frame_bytes =
+    type_safe_aligned::field_size<0, u32, u8, u8, u16, u32, u64, double, u32>();
+inline constexpr std::size_t native_frame_align =
+    type_safe_aligned::max_alignof_v<u32, u8, u8, u16, u32, u64, double, u32>;
 
-// 同一个 Ty... 下：packed 布局 32 字节（wire），alignof 布局 40 字节（普通 struct）。
+// 同一个 Ty... 下：packed 布局 32 字节（wire），alignof 布局 40 字节（原生）。
 static_assert(type_safe_aligned::field_size<1, u32, u8, u8, u16, u32, u64,
-                                            double, u32>() == frame_bytes);
-static_assert(type_safe_aligned::field_size<0, u32, u8, u8, u16, u32, u64,
-                                            double, u32>() == 40);
+                                            double, u32>() == wire_frame_bytes);
+static_assert(native_frame_bytes == 40 && native_frame_align == 8);
 
-using frame_storage = std::array<std::byte, frame_bytes>;
+using wire_storage = std::array<std::byte, wire_frame_bytes>;
+using frame_storage = std::array<std::byte, native_frame_bytes>;
 using frame_view = type_safe_aligned::type_safe_aligned_range<
-    1, u32, u8, u8, u16, u32, u64, double, u32>;
+    0, u32, u8, u8, u16, u32, u64, double, u32>;
+
+// decode：主线 wire（按字节读）→ 支线 aligned（写入原生布局）。
+using decode_pipe = meta_ios::meta_pipe<fields>
+                        ::all_to<meta_iostream::meta_wire_iterator<>>
+                        ::fork<meta_iostream::meta_aligned_iterator<>>
+                        ::run<>;
+// encode：主线 aligned（读原生布局）→ 支线 wire（写字节）。
+using encode_pipe = meta_ios::meta_pipe<fields>
+                        ::all_to<meta_iostream::meta_aligned_iterator<>>
+                        ::fork<meta_iostream::meta_wire_iterator<>>
+                        ::run<>;
 
 inline constexpr std::size_t magic_slot = 0;
 inline constexpr std::size_t version_slot = 1;
@@ -84,36 +98,29 @@ inline constexpr std::size_t value_slot = 6;
 
 inline constexpr u32 kMagic = 0xCAFE'BABEu;
 
-// wire → 原生视图：wire 游标负责偏移与端序，range 负责内存布局。
-void decode_into(frame_view view, std::byte const* wire) noexcept {
-  auto it = view.begin();
-  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_wire_iterator<>,
-                   fields>::for_each([&]<class Stream>(Stream s) {
-    (*it).emplace(s.object().read(wire));
-    ++it;
+// wire → 对齐的原生帧；两边各走各的游标，全程没有未对齐 typed 访问。
+void decode_frame(frame_view native, std::byte const* wire) noexcept {
+  decode_pipe::for_each([&]<class Stream>(Stream s) {
+    s.branch().emplace(native.data(), s.main().read(wire));
   });
 }
 
-// 协议视图 → wire 字节。
-frame_storage encode(frame_view view) noexcept {
-  frame_storage out{};
-  auto it = view.begin();
-  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_wire_iterator<>,
-                   fields>::for_each([&]<class Stream>(Stream s) {
-    using field = typename Stream::to_t::type;
-    s.object().write(out.data(), static_cast<field&>(*it));
-    ++it;
+// 对齐的原生帧 → wire 字节。
+void encode_frame(std::byte* wire, frame_view native) noexcept {
+  encode_pipe::for_each([&]<class Stream>(Stream s) {
+    s.branch().write(wire, s.main().get(native.data()));
   });
-  return out;
 }
 
-frame_storage make_frame(double value) {
-  frame_storage storage{};
-  frame_view view{storage.data()};
+wire_storage make_frame(double value) {
+  alignas(native_frame_align) frame_storage native{};
+  frame_view view{native.data()};
   type_safe_aligned::initialize(
       view, kMagic, u8{1}, u8{2}, u16{0}, u32{0x0000'0123u},
       u64{0x0000'0001'7090'0000ull}, value, u32{0});
-  return encode(view);
+  wire_storage wire{};
+  encode_frame(wire.data(), view);
+  return wire;
 }
 
 // ---------------------------------------------------------------- 常量与类型
@@ -139,7 +146,8 @@ struct conn_slot {
   std::uint32_t wait_id = 0;        // 每次等待自增，用来丢弃过期的定时器
   bool timed_out = false;
   std::size_t read_have = 0;
-  frame_storage read_buf{};
+  wire_storage read_buf{};                        // 收到的 wire 字节（32 B）
+  alignas(native_frame_align) frame_storage native{};  // 解码后的原生帧（40 B，对齐）
 };
 
 struct timer_entry {
@@ -431,9 +439,9 @@ class reactor {
   void serve_connection(fiber_type& self, conn_slot& c) {
     for (;;) {
       // 1) 收满一帧（允许分片）
-      while (c.read_have < frame_bytes) {
+      while (c.read_have < wire_frame_bytes) {
         const auto got = ::recv(c.fd, c.read_buf.data() + c.read_have,
-                                frame_bytes - c.read_have, 0);
+                                wire_frame_bytes - c.read_have, 0);
         if (got > 0) {
           c.read_have += static_cast<std::size_t>(got);
           continue;
@@ -448,17 +456,18 @@ class reactor {
       }
       c.read_have = 0;
 
-      // 2) 解码 → 校验 → value + 1 → 编码（全程不抛异常）
-      frame_storage decoded{};
-      frame_view view{decoded.data()};
-      decode_into(view, c.read_buf.data());
+      // 2) 解码到对齐的原生帧 → 校验 → value + 1 → 编码回 wire
+      //    （全程不抛异常，也没有未对齐 typed 访问）
+      frame_view view{c.native.data()};
+      decode_frame(view, c.read_buf.data());
       const u32 magic =
-          type_safe_aligned::slot_at<magic_slot>(view).get(view.data());
+          type_safe_aligned::slot_at<magic_slot>(view).get(c.native.data());
       const u8 version =
-          type_safe_aligned::slot_at<version_slot>(view).get(view.data());
+          type_safe_aligned::slot_at<version_slot>(view).get(c.native.data());
       if (magic != kMagic || version != 1u) return;  // 非法帧：关连接
-      type_safe_aligned::slot_at<value_slot>(view).get(view.data()) += 1.0;
-      const frame_storage reply = encode(view);
+      type_safe_aligned::slot_at<value_slot>(view).get(c.native.data()) += 1.0;
+      wire_storage reply{};
+      encode_frame(reply.data(), view);
 
       // 3) 写回整帧（部分写时等 EPOLLOUT）
       std::size_t sent_total = 0;
@@ -612,9 +621,9 @@ bool roundtrip_value(std::uint16_t port, double value) {
     std::puts("client: connect failed");
     return false;
   }
-  const frame_storage request = make_frame(value);
-  const frame_storage expected = make_frame(value + 1.0);
-  frame_storage reply{};
+  const wire_storage request = make_frame(value);
+  const wire_storage expected = make_frame(value + 1.0);
+  wire_storage reply{};
   const bool ok = write_all(fd, request.data(), request.size()) &&
                   read_all(fd, reply.data(), reply.size());
   ::close(fd);
@@ -638,9 +647,9 @@ bool concurrent_roundtrip(std::uint16_t port) {
 bool fragmented_frame(std::uint16_t port) {
   const int fd = dial(port);
   if (fd < 0) return false;
-  const frame_storage request = make_frame(7.25);
-  const frame_storage expected = make_frame(8.25);
-  frame_storage reply{};
+  const wire_storage request = make_frame(7.25);
+  const wire_storage expected = make_frame(8.25);
+  wire_storage reply{};
   const bool ok = write_all(fd, request.data(), 9) &&
                   (sleep_ms(30), true) &&
                   write_all(fd, request.data() + 9, request.size() - 9) &&
