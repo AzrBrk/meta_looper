@@ -389,6 +389,132 @@ void check_bound_entries() {
   assert(destroyed);
 }
 
+// ---- 重启：finished 的 fiber 换入口/换实参，复用同一块栈 ----
+void check_restart_with() {
+  auto memory = std::make_unique<aligned_buffer<8 * 64 * 1024 + 64>>();
+  meta_execution::stack_arena arena{memory->bytes.data(), sizeof(*memory)};
+
+  int runs = 0;
+  std::string seen;
+  plain_fiber worker{arena, [&](plain_fiber&) {
+                        ++runs;
+                        seen = "first";
+                      }};
+  std::byte* const low = worker.stack_low();
+  std::byte* const high = worker.stack_high();
+  const std::size_t after_worker = arena.used();
+  META_EXECUTION_CHECK(!worker.resume());
+  META_EXECUTION_CHECK(worker.finished() && runs == 1 && seen == "first");
+
+  // 异构入口：Fn / Args 类型与构造时完全不同，仍复用同一块栈，arena 不动
+  worker.restart_with(
+      [&](plain_fiber&, std::string tag, int value) {
+        ++runs;
+        seen = std::move(tag) + std::to_string(value);
+      },
+      std::string{"second"}, 7);
+  META_EXECUTION_CHECK(!worker.finished());
+  META_EXECUTION_CHECK(worker.stack_low() == low && worker.stack_high() == high);
+  META_EXECUTION_CHECK(arena.used() == after_worker);
+  META_EXECUTION_CHECK(!worker.resume());
+  META_EXECUTION_CHECK(runs == 2 && seen == "second7");
+
+  // 从未启动的 fiber 可以直接换入口（不能算“重启”，但同样允许）
+  int unstarted_runs = 0;
+  plain_fiber unstarted{arena, [](plain_fiber&) { assert(false); }};
+  unstarted.restart_with([&](plain_fiber&) { ++unstarted_runs; });
+  META_EXECUTION_CHECK(!unstarted.resume());
+  META_EXECUTION_CHECK(unstarted_runs == 1);
+
+  // 异常结束的 fiber：重启清掉旧异常，下一次 resume 不再重抛
+  plain_fiber failing{arena, [](plain_fiber&) {
+                        throw std::runtime_error("boom");
+                      }};
+  bool caught = false;
+  try {
+    failing.resume();
+  } catch (std::runtime_error const&) {
+    caught = true;
+  }
+  META_EXECUTION_CHECK(caught && failing.finished());
+  int recovered = 0;
+  failing.restart_with([&](plain_fiber&) { ++recovered; });
+  META_EXECUTION_CHECK(!failing.resume());
+  META_EXECUTION_CHECK(recovered == 1);
+
+  // 新入口构造抛异常：旧入口与已完成的帧保持原样（强异常保证）
+  struct throwing_entry {
+    throwing_entry() = default;
+    throwing_entry(throwing_entry const&) { throw std::runtime_error("copy"); }
+    void operator()(plain_fiber&) {}
+  };
+  bool construction_failed = false;
+  try {
+    failing.restart_with(throwing_entry{});
+  } catch (std::runtime_error const&) {
+    construction_failed = true;
+  }
+  META_EXECUTION_CHECK(construction_failed && failing.finished());
+
+  // 值 fiber：重启丢弃上一轮 final yield，新值照常交付
+  value_fiber valued{arena, [](value_fiber& self) { self.yield_final<int>(42); }};
+  META_EXECUTION_CHECK(valued.resume());
+  META_EXECUTION_CHECK(valued.finished() &&
+                       valued.yielded_value<int>() != nullptr);
+  valued.restart_with([&](value_fiber& self) {
+    ++recovered;
+    self.yield_final<int>(7);
+  });
+  META_EXECUTION_CHECK(valued.yielded_value<int>() == nullptr);
+  META_EXECUTION_CHECK(valued.resume());
+  META_EXECUTION_CHECK(valued.finished());
+  META_EXECUTION_CHECK(valued.yielded_value<int>() != nullptr &&
+                       *valued.yielded_value<int>() == 7);
+
+  // 挂起中的 fiber 拒绝重启：栈上活局部对象的析构不能跳过
+  plain_fiber suspended_worker{arena, [](plain_fiber& self) { self.yield(); }};
+  META_EXECUTION_CHECK(suspended_worker.resume());
+  bool suspended_rejected = false;
+  try {
+    suspended_worker.restart_with([](plain_fiber&) {});
+  } catch (std::logic_error const&) {
+    suspended_rejected = true;
+  }
+  META_EXECUTION_CHECK(suspended_rejected);
+  META_EXECUTION_CHECK(!suspended_worker.resume());  // 原入口仍能跑完
+
+  // 运行中的 fiber 拒绝重启（在自己的入口里调自己）
+  bool running_rejected = false;
+  plain_fiber running_worker{arena, [&](plain_fiber& self) {
+                               try {
+                                 self.restart_with([](plain_fiber&) {});
+                               } catch (std::logic_error const&) {
+                                 running_rejected = true;
+                               }
+                             }};
+  META_EXECUTION_CHECK(!running_worker.resume());
+  META_EXECUTION_CHECK(running_rejected);
+
+  // 反复重启 1000 次：栈地址、栈容量与 arena 用量都不变（每轮只换堆上的入口）
+  int churn = 0;
+  plain_fiber churner{arena, [&](plain_fiber&) { ++churn; }};
+  META_EXECUTION_CHECK(!churner.resume());
+  const std::size_t churn_baseline = arena.used();
+  std::byte* const churn_low = churner.stack_low();
+  const std::size_t churn_span =
+      static_cast<std::size_t>(churner.stack_high() - churner.stack_low());
+  for (int i = 0; i < 1000; ++i) {
+    churner.restart_with([&](plain_fiber&) { ++churn; });
+    META_EXECUTION_CHECK(!churner.resume());
+  }
+  META_EXECUTION_CHECK(churn == 1001);
+  META_EXECUTION_CHECK(churner.stack_low() == churn_low);
+  META_EXECUTION_CHECK(
+      static_cast<std::size_t>(churner.stack_high() - churner.stack_low()) ==
+      churn_span);
+  META_EXECUTION_CHECK(arena.used() == churn_baseline);
+}
+
 void check_yield_to() {
   using namespace meta_execution;
 
@@ -570,7 +696,7 @@ int main() {
 
   // ---- 6) 协程内的异常在 resumer 的栈上重抛
   plain_fiber bad{arena, entry_throws};
-  bool caught = false;
+  [[maybe_unused]] bool caught = false;
   try {
     bad.resume();
   } catch (std::runtime_error const& error) {
@@ -652,6 +778,7 @@ int main() {
   std::printf("arena used total: %zu of %zu\n", arena.used(), arena.size());
 
   check_bound_entries();
+  check_restart_with();
   check_yield_to();
   check_yield_for();
   std::puts("execution_context_smoke: ok");

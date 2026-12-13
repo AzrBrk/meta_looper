@@ -27,7 +27,7 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 | `meta_invoke_protocols.hpp` | `meta_invoke` / `invoke_if` 等调用协议 |
 | `meta_utilities.hpp` | `exp_list`、`exp_select` / `exp_select_from`、`take`、`exp_size`、`length_*`、`value_is` 等基础件 |
 | `meta_debug_type_name.hpp` | 调试用可读类型名：`type_name<T>()`（constexpr）、`META_TYPE_NAME` / `META_SHOW_TYPE` 宏、`demangle`（还原 `typeid().name()`） |
-| `meta_execution_context.hpp` | 手写换栈的运行时上下文：GCC/Clang 用 naked 内联汇编、MSVC 用 `assemble/meta_execution_context_win64.asm`；`swap_context` / `stack_arena` / `fiber`，在真正的 CPU 栈上任意点挂起；参见 [运行时执行上下文](meta_execution_context.md) |
+| `meta_execution_context.hpp` | 手写换栈的运行时上下文：GCC/Clang 用 naked 内联汇编、MSVC 用 `assemble/meta_execution_context_win64.asm`；`swap_context` / `stack_arena` / `fiber`，在真正的 CPU 栈上任意点挂起，`restart_with` 换入口复用同一块栈；参见 [运行时执行上下文](meta_execution_context.md) |
 
 `meta_stream` 的部分在本仓库里只保留管道（`meta_stream.hpp`）：它不再把
 `(To, From)` 塞进一个 meta object。管道在扁平的节点槽和模板参数之间传递状态，

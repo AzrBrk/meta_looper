@@ -1132,6 +1132,40 @@ class fiber_control {
     }
   }
 
+ protected:
+  // -------------------------------------------------------------------------
+  // Restart support (see fiber::restart_with). A finished fiber can run a new
+  // entry on the same stack, so reusing a slot does not consume the arena.
+  //
+  // rearm_stack rebuilds the frame exactly the way the constructor seeded it:
+  // the same memset, trampoline return address, initial SP and FP control
+  // words. reset_for_restart clears everything an earlier run left behind -
+  // a pending failure would otherwise be rethrown by the next resume(), and a
+  // stale yield slot would hand out a dangling pointer.
+  //
+  // The entry object itself is installed by the derived class. It travels as a
+  // type-erased pointer whose deleter was instantiated at the installing call
+  // site, so this class never needs to know the callable or argument types.
+  // -------------------------------------------------------------------------
+  template <std::size_t StorageBytes>
+  void rearm_stack() noexcept {
+    using layout_type =
+        meta_abi::meta_abi_range<StorageBytes, detail::native_abi>;
+    layout_type layout{std::span<std::byte>{stack_low(), StorageBytes}};
+    prepare_stack(layout);
+  }
+
+  void reset_for_restart() noexcept {
+    finished_ = false;
+    started_ = false;
+    failure_ = nullptr;
+    pending_error_.reset();
+    pending_yield_ = nullptr;
+    final_yield_.reset();
+    void* empty = nullptr;
+    std::memcpy(yield_slot_, &empty, sizeof(empty));
+  }
+
   detail::context caller_{};
   detail::stack_limits caller_limits_{};
   void* unused_yield_slot_storage_ = nullptr;
@@ -1180,6 +1214,49 @@ class fiber : public fiber_control {
       : fiber(arena, std::make_unique<detail::bound_fiber_entry<
                          fiber, std::decay_t<Fn>, std::decay_t<Args>...>>(
                          std::forward<Fn>(fn), std::forward<Args>(args)...)) {}
+
+  // Replace the entry callable (and its bound arguments), then rewind the stack
+  // so the fiber runs the new entry from the top. The previous entry is
+  // destroyed, arguments included; that is what lets one fixed slot reuse a
+  // single fiber (and its one stack) instead of allocating per task.
+  //
+  // Allowed only for a finished or never-started fiber. A suspended fiber would
+  // skip the destructors of its live locals, so that path raises
+  // std::logic_error; so does a running fiber or a foreign thread.
+  //
+  // The callable and arguments live in a heap entry of this call site's type;
+  // the fiber keeps a pointer plus that deleter, so restarting with a different
+  // callable/argument type is fine and the fiber object does not grow. The new
+  // entry is built before the old one is replaced: if construction throws, the
+  // fiber and its prepared frame are untouched.
+  template <class Fn, class... Args>
+    requires((!std::is_lvalue_reference_v<Args> && ...) &&
+             std::constructible_from<std::decay_t<Fn>, Fn> &&
+             (std::constructible_from<std::decay_t<Args>, Args> && ...) &&
+             std::invocable<std::decay_t<Fn>&, fiber&,
+                            decltype(detail::forward_entry_arg(
+                                std::declval<std::decay_t<Args>&>()))...>)
+  void restart_with(Fn&& fn, Args&&... args) {
+    if (!owned_by_this_thread()) {
+      raise("restart_with: fiber is not owned by the calling thread");
+    }
+    if (running()) {
+      raise("restart_with: fiber is running");
+    }
+    if (suspended()) {
+      raise("restart_with: only a finished fiber can be restarted");
+    }
+    using bound_type = detail::bound_fiber_entry<fiber, std::decay_t<Fn>,
+                                                 std::decay_t<Args>...>;
+    auto next = std::make_unique<bound_type>(std::forward<Fn>(fn),
+                                             std::forward<Args>(args)...);
+    fiber_control::entry_ = &invoke_bound<bound_type>;
+    bound_ = {next.release(), [](void* object) {
+                delete static_cast<bound_type*>(object);
+              }};
+    reset_for_restart();
+    rearm_stack<StackBytes + (HasYieldValue ? sizeof(void*) : 0)>();
+  }
 
   void yield() { suspend(); }
 

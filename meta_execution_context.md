@@ -54,7 +54,8 @@ MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(n
    Win64 和 Linux 的自有 arena 在每块栈下方留保护页。
 3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
    配置：一块栈 + 一个保存点。`resume()` 进入/恢复，`yield()` 从任意深度挂起，
-   `finished()` 判断是否结束；是否保留值 yield 指针槽由模板参数决定。
+   `finished()` 判断是否结束，`restart_with()` 换入口在同一块栈上重跑；
+   是否保留值 yield 指针槽由模板参数决定。
 
 新栈的固定帧由 `meta_abi_range` 给出，工作栈在低地址方向增长。汇编直接按固定帧
 槽位读写，不再另造 push/pop 布局：
@@ -132,6 +133,37 @@ worker.resume();  // 从 yield 返回，随后结束
 - callable 和实参使用一块独立于 ABI 栈帧的对齐存储，由 fiber 持有并在销毁时释放。
   绑定入口需要一次额外分配；原来的 `void(fiber&)` 函数指针入口不分配参数块。
   销毁尚未启动的 fiber 会析构参数块，但销毁已挂起的 fiber 不会展开协程栈。
+
+## 重启：`restart_with`
+
+finished（或从未启动）的 fiber 可以换一个入口和实参，在**同一块栈**上重新跑：
+`restart_with(fn, args...)` 重建构造时的那一份初始帧，并清掉上一轮留下的状态。
+一个固定槽位因此可以一直复用同一个 fiber，而不是每次任务都从 arena 里再切一块栈。
+
+```cpp
+using worker_fiber = meta_execution::fiber<64 * 1024>;
+worker_fiber worker{arena, [](worker_fiber&) { /* 第一轮 */ }};
+worker.resume();                       // 跑完，finished() == true
+worker.restart_with([](worker_fiber& self, int value) {
+    // 新 callable + 新实参，类型可以与第一轮完全不同
+});
+worker.resume();                       // 从栈顶重新开始
+```
+
+- **允许的时机**：`finished()` 为真，或 fiber 尚未启动。挂起中（`suspended()`）重启会
+  跳过栈上活局部对象的析构，运行中、非属主线程调用同理——这三种情况抛
+  `std::logic_error`。
+- **重建的帧**与构造函数完全一致：固定帧 `memset` 清零、trampoline 返回地址、初始 SP、
+  当前线程的 FP 控制字；栈地址、栈容量、arena 用量都不变。
+- **丢弃的旧状态**：上一轮的异常（不会在下一次 `resume()` 重抛）、final yield 值、
+  未决的 `yield_for` 请求、yield 指针槽。
+- **入口存储**：新 callable 与实参放在**堆上**的对齐存储里，fiber 只保留指针和调用点
+  实例化出的删除器；旧入口（含其实参）在替换时析构并整块释放。fiber 对象大小不随
+  callable/实参类型变化，异构入口也能反复切换。
+- **异常安全**：先构造成功新入口，才替换旧入口并重建帧；构造抛异常时 fiber 和它的帧
+  保持不变。
+- 实参由**重启调用点**提供，入口函数内不能决定下一轮的实参；需要“入口自取参数”的
+  形态，用 `std::ref` 绑定一个外部上下文对象。
 
 ## 显式配置的值 yield
 

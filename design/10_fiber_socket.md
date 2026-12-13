@@ -176,6 +176,9 @@ void reactor::retire(std::uint32_t slot) {     // finished() 之后才走到这�
 - 复用时 `allocate` 已有的 marker 清零逻辑照旧执行；值 yield 槽仍在 `bounds` 内。
 - 被否：`reset()` 周期重建（打断所有活连接）；每连接独立 `mmap`（管理成本、碎片、
   与现有保护页布局重复）——见 `08_decisions.md` D22。
+- **`fiber::restart_with` 落地后，这条路可以降级为可选**：reactor 槽位构造一次 fiber，
+  每条连接用 `restart_with` 换入口（D23），栈地址和 arena 用量都不变，不需要动
+  `stack_arena`。只有“动态并发数超过固定槽位数、需要真正归还栈”的场景才值得做栈池。
 - ⚠️ **动手前需要明确同意**：`stack_arena` 在 `meta_execution_context.hpp` 里，属于
   运行时基础件。按 `AGENTS.md` 规则 2 的要求（说明原因、影响和替代方案，得到同意后
   再动），阶段 2 开始前单独过一遍这个改动，不在阶段 1 顺手改。
@@ -220,7 +223,7 @@ void reactor::retire(std::uint32_t slot) {     // finished() 之后才走到这�
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | 1 | 示例：accept + 回环 echo + `meta_wire_iterator` 解 32B 帧 + 超时 + 异常隔离；固定并发上限、不做栈复用 | 本机 aarch64 跑通，x86-64 编译通过 |
-| 2 | `stack_arena` 栈复用（`release` + LIFO 空闲链）；连接反复建销 | 1000 次建销后 `arena.used()` 有界、fd 数不增长 |
+| 2 | 连接槽位复用 `fiber::restart_with`（栈池是可选优化，见 §6） | 1000 次建销后 `arena.used()` 有界、fd 数不增长 |
 | 3 | 多 reactor / 线程、Windows 后端（WSAPoll/IOCP）、socket 选项（NODELAY/keepalive） | 另行设计 |
 
 ## 验证计划
@@ -255,5 +258,5 @@ void reactor::retire(std::uint32_t slot) {     // finished() 之后才走到这�
 - [meta_execution_context.md](../meta_execution_context.md)：fiber 语义、异常、跨线程交接、栈区间
 - [examples/execution_context_smoke.cpp](../examples/execution_context_smoke.cpp)：fiber 用法与 AArch64 实测
 - [examples/wire_socket_smoke.cpp](../examples/wire_socket_smoke.cpp)：32 字节大端帧与 Asio 回环
-- [design/08_decisions.md](08_decisions.md)：D20–D22 对应本设计的三条取舍
+- [design/08_decisions.md](08_decisions.md)：D20–D23 对应本设计的取舍与复用方案
 - [design/07_plan.md](07_plan.md)：施工顺序与验收清单的既有口径

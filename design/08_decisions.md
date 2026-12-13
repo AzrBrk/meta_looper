@@ -178,6 +178,21 @@
 - **前置**：`meta_execution_context.hpp` 是运行时基础件，按规则 2 先说明影响、取得同意
   再动手。
 
+### D23 fiber 复用用 restart_with + 类型擦除堆入口
+
+- **决策**：新增 `fiber::restart_with(Fn&&, Args&&...)`：在堆上重建一份 callable+实参的
+  对齐存储，销毁旧入口后重装初始帧；实参**不内联进 fiber**，也不提供无参 `restart()`。
+- **理由**：fiber 对象固定 400 B（本机 aarch64 / GCC 16.2.0 实测 `sizeof(fiber<64 KiB>)`），
+  实参本来就在堆上的绑定入口里；内联 TSAR 会让每个 fiber 按最大参数集变大，还把
+  callable/实参类型参数化进 fiber 模板。无参 `restart()` 对非引用实参不安全（入口转发用
+  `std::move`，第一轮后是 moved-from 对象），与其在运行期判断可重启性，不如不提供。
+- **被否**：内联 TSAR（小 ctx 12 B / 大 ctx 257 B 每 fiber，64 连接到 16 KiB 级，且模板
+  膨胀）；无参 `restart()` + “实参请用 `std::ref`”的文档约定（需要静态判定可重启性，
+  接口易误用）；同类型原地复用缓冲（类型擦除后无法在编译期判定，需要运行期类型 token）。
+- **验证**：`examples/execution_context_smoke.cpp` 的 `check_restart_with()`：异构入口、
+  未启动 fiber、异常结束清除、final yield 丢弃、构造抛异常强保证、挂起/运行中拒绝、
+  1000 次重启后栈地址与 arena 用量不变。
+
 ## 待定
 
 - 是否把 D11 写进 `AGENTS.md`（重构期约定）。
