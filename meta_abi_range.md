@@ -266,8 +266,11 @@ S0/S1 为 X8/X9，S2–S11 为 X18–X27；FS0/FS1 为 F8/F9，FS2–FS11 为 F1
 `examples/meta_abi_range_smoke.cpp` 同时实例化所有布局，检查容量、尾部余量、
 对齐、SP/PC 槽、shadow space、red zone、清零边界及底层 range 写回。
 在 x86-64 ELF 主机上额外运行一个**仅测试使用**的 SysV 切换器，实际换栈、
-yield、恢复局部变量并通过退出 trampoline 回到调度器；库头文件不提供切换函数。
-其它 ABI 的布局检查不等于在目标硬件上验证了切换指令。
+yield、恢复局部变量并通过退出 trampoline 回到调度器；`meta_abi_range.hpp` 本身
+不提供切换函数，运行时换栈由 `meta_execution_context.hpp` 在 x86-64 Win64/SysV
+与 AArch64 AAPCS64 上提供（AArch64 的切换器按本文件的槽位布局写成文件级汇编，
+见 `meta_execution_context.md`）。其它 ABI 的布局检查不等于在目标硬件上验证了
+切换指令。
 
 Windows x64 这一侧由 `examples/abi_switch_smoke.cpp` 配
 `assemble/abi_switch_win64.s`（手写汇编的 Win64 切换器，带 COFF 的

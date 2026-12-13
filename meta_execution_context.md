@@ -12,7 +12,7 @@
 |---|---|---|
 | x86-64 SysV：手写 `swap_context` + 普通 C++ trampoline，arena 当栈 | 可行 | ABI 锁定；不能跨栈抛异常；调试器/栈回溯看不到协程栈 |
 | x86-64 Win64：同上 | 可行，本仓库已跑通 | 必须保存 XMM6..15；SEH 没有换栈帧的 unwind 信息，协程栈上的 `throw` 依赖 TEB 栈界限同步（见「Win64 的 TEB 栈界限」），且分发器要在这块栈上用掉 8–18 KiB —— 栈小于 24 KiB 时抛异常可能直接崩，见「栈大小与异常」 |
-| AArch64 | 原理相同（x19–x28 / d8–d15 / fp/lr） | 本仓库只提供帧布局，不提供切换实现 |
+| AArch64 | 可行，本仓库已跑通（GCC/Clang） | 保存 x19–x29 / d8–d15 / FPCR / FPSR；x18 是平台寄存器，不跨协程覆盖；入口 SP 16 字节对齐；GCC 的 AArch64 后端不支持 `naked`，切换器用头文件里的文件级汇编（`weak` 符号，仍 header-only） |
 | 库级可移植 | 不可行 | 等于重写 Boost.Context 的 ABI 与 OS 层 |
 | C++20 无栈协程 | 可行但语义不同 | 只能在 `co_await` 点挂起，且默认一帧一次堆分配 |
 
@@ -39,9 +39,17 @@ MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(n
    - Win64：保存 `rbp`/`rbx`/`rsi`/`rdi`/`r12..r15` 和 `xmm6..xmm15`（XMM 在
      Win64 上是非易失的，漏了就是两台协程互相踩浮点寄存器）；
    - SysV：只有 `rbp`/`rbx`/`r12..r15` 六个，没有非易失 XMM。
+   - AArch64（AAPCS64）：GCC 会忽略 `__attribute__((naked))`（只给一条告警，照常
+     生成 prologue），所以这里的切换器是头文件内的文件级 `__asm__` 块，符号是
+     `weak` 的，多个 TU 各自包含互不冲突。保存 `x19..x29`、`d8..d15`、
+     `FPCR`/`FPSR` 和 SP，把调用的 LR 写进独立的 resume-PC 槽；恢复时用 `br` 跳该槽，
+     初始 trampoline 与普通 resume 走同一条路径。`x18` 是平台寄存器：槽存在，但
+     既不保存也不恢复。
    - 同一份汇编文件还提供协作入口：`meta_execution_context_stack_pointer`（采样本调用
      点 rsp）和 `meta_execution_context_read/write_mxcsr`、
-     `meta_execution_context_read/write_fpucw`（MXCSR / x87 控制字读写）。
+     `meta_execution_context_read/write_fpucw`（MXCSR / x87 控制字读写）。AArch64
+     没有这两个寄存器：同一组函数映射到 `FPCR`（取整模式、flush-to-zero）与 `FPSR`，
+     帧里的槽位不变。
 2. **`stack_arena`** —— 从一整块内存里 bump 出协程栈，不逐栈回收。
    Win64 和 Linux 的自有 arena 在每块栈下方留保护页。
 3. **`fiber_control` / `fiber<StackBytes, HasYieldValue>`** —— 公共运行时控制与编译期
@@ -57,16 +65,22 @@ Win64（相对于 frame）
 
 SysV
 +0 resume_pc  +8 exit_pc  +16 FP[16]  +32 GPR[48]  +80 SP
+
+AArch64（link-register ABI）
++0 GPR[104: x18..x30]  +112 FP[80: d8..d15, FPCR, FPSR]  +192 saved SP  +200 resume PC
 ```
 
 初次恢复时，SP 槽指向 `resume_pc`，`ret` 跳入 trampoline 后 RSP 指向 `exit_pc`，
 因此 `rsp % 16 == 8`。`exit_pc` 同时提供入口返回地址占位；Win64 的 shadow space
 也由布局预留。trampoline 必须不返回。
 
+AArch64 没有“ret 消费返回地址”这层栈帧：初始 SP 就是 `frame()`（16 字节对齐），
+恢复 PC 来自独立的 PC 槽，切换器用 `br` 跳过去；`x18` 槽只是布局占位。
+
 ## ABI 栈区间：`meta_abi_range.hpp`
 
 协程的实际栈区间直接使用 `meta_abi_range<N, Abi>`：`N` 是编译期栈容量，
-`Abi` 按当前目标选择 Win64 或 SysV。`fiber<StackBytes>` 以类型参数指定编译期容量；
+`Abi` 按当前目标选择 Win64、SysV 或 AArch64（AAPCS64）。`fiber<StackBytes>` 以类型参数指定编译期容量；
 这样帧槽位、启动返回帧（包括 Win64 shadow space）与 `swap_context` 共享同一份
 编译期布局，不需要在运行时重新推算偏移。
 
@@ -168,7 +182,8 @@ worker.resume();  // 恢复后 yield 参数结束生命周期，槽位被清空
   交给 arena 不再使用。
 - **调试与栈回溯看不到跨协程的调用链。** 每个协程是独立栈，`backtrace` 只看
   得到当前这一条。
-- **只在 x86-64 上实现。** Win64 和 Linux 分别使用 Win64 和 SysV ABI。
+- **只在 x86-64 Win64/SysV 与 AArch64 AAPCS64 上实现。** Linux 的 x86-64 用 SysV ABI，
+  ARM64 用 AAPCS64；其它目标在编译期 `#error`，不会静默退化。
 - **跨线程交接走属主协议。** 见下一节：任一时刻只有一个属主线程能恢复、读取、
   交接或销毁 fiber；交接用 `release()` / `handoff_to()` / `claim()`，fiber 和它依赖的
   arena 必须在整个交接期间保持有效。
@@ -503,6 +518,41 @@ link /nologo /SUBSYSTEM:CONSOLE /OUT:execution_context_smoke.exe ^
      execution_context_smoke.obj execution_context_ctx.obj
 execution_context_smoke.exe
 ```
+
+AArch64（AAPCS64）用同一组命令编译，头文件会按 `__aarch64__` 选中文件级汇编块；
+GCC 的 AArch64 后端没有可用的 `naked`，但切换器仍是 header-only：
+
+```sh
+g++-16 -std=c++23 -Wall -Wextra -pedantic-errors -O2 -I. \
+    examples/execution_context_smoke.cpp -o output/execution_context_smoke && \
+    ./output/execution_context_smoke
+```
+
+本机（Ubuntu 24.04 proot / aarch64 / GCC 16.2.0）实测输出：
+
+```
+arena: 524352 bytes
+fiber a sp=...  in [...)
+fiber b sp=...  in [...)
+arena used after two stacks: 131072
+nested: local 7 -> 7, simd 3.5 -> 3.5
+fiber a after resume sp=... (still in its own stack)
+series: 3, 12, "12"
+ping: 1000 yields, 1000 resumes
+fiber exception rethrown on the caller stack
+fp: main rc=0 pc=0 | fiber rc=0xc00000->0xc00000 pc=0x1000000->0x1000000
+value yield: address stayed live while suspended
+arena used total: 524296 of 524352
+execution_context_smoke: ok
+```
+
+`examples/tiny_stack_overflow_smoke.cpp` 在同一个 AArch64 环境也实测通过：两块
+4 KiB 栈真的各自爆掉，SIGSEGV 的 `si_addr` 落在自己的保护页内，没有穿进相邻栈。
+
+另用一个汇编驱动（`bl` 进入 yield，绕过编译器的寄存器分配）核对过非易失寄存器：
+`x19..x28` 与 `d8..d15` 在挂起/恢复后原样回来，主线程在两次 `resume()` 之间把
+这两组寄存器写成垃圾值也不会污染协程——只测 C++ 局部变量不可靠，编译器会把它们
+溢出到协程栈上。
 
 ABI 帧布局：
 

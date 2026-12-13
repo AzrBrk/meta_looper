@@ -11,7 +11,20 @@
 //   6. 协程内异常在 resumer 的栈上重抛，不穿过裸换栈帧。
 #include "meta_execution_context.hpp"
 
+#if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#define META_SMOKE_HAS_SSE2 1
+#else
+#define META_SMOKE_HAS_SSE2 0
+#endif
+
+// AArch64（AAPCS64）分支只在本宏为真时参与编译；GCC 的 AArch64 后端不支持
+// __attribute__((naked))，换栈实现走 meta_execution 的独立汇编块。
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define META_SMOKE_AAPCS64 1
+#else
+#define META_SMOKE_AAPCS64 0
+#endif
 
 #include <array>
 #include <cassert>
@@ -160,8 +173,8 @@ void entry_a(plain_fiber& self) {
                                      : std::size_t{0};
   const auto headroom =
       static_cast<std::size_t>(g_stack_a - self.stack_low());
-#if defined(_WIN64)
-  constexpr std::size_t red_zone = 0;
+#if defined(_WIN64) || META_SMOKE_AAPCS64
+  constexpr std::size_t red_zone = 0;  // Win64 没有 red zone；AAPCS64 也没有
 #else
   constexpr std::size_t red_zone = 128;
 #endif
@@ -194,12 +207,22 @@ double g_simd_after = 0;
 
 void stage3() {
   int local = 7;
+#if META_SMOKE_HAS_SSE2
   __m128d keep = _mm_set1_pd(3.5);  // 跨挂起点必须是活的
   g_depth3_local_before = local;
   g_simd_before = _mm_cvtsd_f64(keep);
   meta_execution::yield();          // 在最深的一层挂起
   g_depth3_local_after = local;
   g_simd_after = _mm_cvtsd_f64(keep);
+#else
+  // AArch64：D8–D15 是 AAPCS64 的非易失浮点寄存器，用普通 double 覆盖同一路径。
+  double keep = 3.5;
+  g_depth3_local_before = local;
+  g_simd_before = keep;
+  meta_execution::yield();          // 在最深的一层挂起
+  g_depth3_local_after = local;
+  g_simd_after = keep;
+#endif
 }
 
 void stage2([[maybe_unused]] int a) {
@@ -255,8 +278,14 @@ void entry_throws(plain_fiber&) {
 // ------------------------- 7) FP 控制状态：MXCSR 控制位 + x87 CW 的协程隔离
 // 两套 x86-64 ABI 都规定 MXCSR 控制位与 x87 控制字是 callee-saved（非易失），
 // 所以换栈时必须整组换掉，不能让两个协程互相污染取整/精度模式。
+// AAPCS64 的对应物是 FPCR：RMode（取整）与 FZ（flush-to-zero）。
+#if META_SMOKE_AAPCS64
+constexpr std::uint32_t kMxcsrRcMask = 0x00c00000;  // FPCR bits 22:23 = RMode
+constexpr std::uint32_t kX87PcMask = 0x01000000;    // FPCR bit 24 = FZ
+#else
 constexpr std::uint32_t kMxcsrRcMask = 0x6000;  // bits 13:14 = 取整模式
 constexpr std::uint16_t kX87PcMask = 0x0300;    // bits 8:9   = 精度控制
+#endif
 
 // FP 控制字读写统一走 header 的可移植入口：GNU 构建是内联汇编，MSVC 构建在
 // assemble/meta_execution_context_win64.{s,asm} 里实现。
@@ -264,17 +293,27 @@ std::uint32_t read_mxcsr() { return meta_execution::detail::read_mxcsr(); }
 void write_mxcsr(std::uint32_t value) {
   meta_execution::detail::write_mxcsr(value);
 }
+#if META_SMOKE_AAPCS64
+std::uint32_t read_x87_cw() {
+  return meta_execution::detail::read_fpcr() & kX87PcMask;
+}
+void write_x87_cw(std::uint32_t value) {
+  const std::uint32_t fpcr = meta_execution::detail::read_fpcr();
+  meta_execution::detail::write_fpcr((fpcr & ~kX87PcMask) | value);
+}
+#else
 std::uint16_t read_x87_cw() { return meta_execution::detail::read_fpucw(); }
 void write_x87_cw(std::uint16_t value) {
   meta_execution::detail::write_fpucw(value);
 }
+#endif
 
 std::uint32_t g_main_mxcsr_rc = 0;
 std::uint32_t g_fiber_mxcsr_set = 0;
 std::uint32_t g_fiber_mxcsr_rc = 0;
-std::uint16_t g_main_x87_pc = 0;
-std::uint16_t g_fiber_x87_set = 0;
-std::uint16_t g_fiber_x87_pc = 0;
+std::uint32_t g_main_x87_pc = 0;
+std::uint32_t g_fiber_x87_set = 0;
+std::uint32_t g_fiber_x87_pc = 0;
 
 void entry_fp(plain_fiber&) {
   // 改成与创建者不同的一种模式，挂起，让主线程验证自己的状态没被污染。
@@ -283,8 +322,8 @@ void entry_fp(plain_fiber&) {
       (mxcsr & kMxcsrRcMask) == kMxcsrRcMask ? 0x0000 : kMxcsrRcMask;
   write_mxcsr((mxcsr & ~kMxcsrRcMask) | g_fiber_mxcsr_set);
 
-  std::uint16_t cw = read_x87_cw();
-  g_fiber_x87_set = (cw & kX87PcMask) == kX87PcMask ? 0x0200 : kX87PcMask;
+  std::uint32_t cw = read_x87_cw();
+  g_fiber_x87_set = (cw & kX87PcMask) == kX87PcMask ? 0 : kX87PcMask;
   write_x87_cw((cw & ~kX87PcMask) | g_fiber_x87_set);
 
   meta_execution::yield();
@@ -441,6 +480,8 @@ int main() {
 
 #if defined(_WIN64)
   using stack_layout = meta_abi::meta_abi_range<64 * 1024, meta_abi::win_x64>;
+#elif META_SMOKE_AAPCS64
+  using stack_layout = meta_abi::meta_abi_range<64 * 1024, meta_abi::aapcs64>;
 #else
   using stack_layout =
       meta_abi::meta_abi_range<64 * 1024, meta_abi::sysv_x64>;
@@ -451,12 +492,22 @@ int main() {
   std::memcpy(&target, launch_slot, sizeof(target));
   assert(target == reinterpret_cast<void*>(&detail::fiber_trampoline));
   auto* entry_sp = a_layout.stack_top();
+#if META_SMOKE_AAPCS64
+  // link-register ABI：stack_top() 就是固定寄存器帧的低端，入口 SP 16 字节对齐；
+  // 恢复 PC 在独立的 PC 槽，LR 槽不是入口的返回位置。
+  assert(entry_sp == a_layout.frame());
+  assert(reinterpret_cast<std::uintptr_t>(entry_sp) % 16 == 0);
+  assert(static_cast<std::size_t>(a.stack_high() - entry_sp) >=
+         stack_layout::frame_bytes);
+  (void)entry_sp;  // NDEBUG 下断言不求值，避免 -Wunused-but-set-variable
+#else
   assert(entry_sp == a_layout.return_address());
   assert(reinterpret_cast<std::uintptr_t>(entry_sp) % 16 == 8);
   assert(static_cast<std::size_t>(a.stack_high() - entry_sp) >=
          sizeof(void*) + stack_layout::shadow_bytes);
   std::memset(entry_sp, 0xA5,
               sizeof(void*) + stack_layout::shadow_bytes);
+#endif
 
   std::printf("arena: %zu bytes\n", arena.size());
   META_EXECUTION_CHECK(a.resume());
@@ -605,3 +656,6 @@ int main() {
   check_yield_for();
   std::puts("execution_context_smoke: ok");
 }
+
+#undef META_SMOKE_AAPCS64
+#undef META_SMOKE_HAS_SSE2

@@ -4,15 +4,19 @@
 // meta_execution_context: coroutine execution contexts that switch to a real
 // function stack.
 //
-// One swap_context (callee-saved GPR/FP state + rsp), one bump-allocated stack
-// and an entry trampoline are all this needs - no Boost.Context. GCC/Clang use
-// a naked inline-asm swap_context and the header stays header-only; MSVC x64
-// has neither inline asm nor naked functions, so Win64 builds take the switch
-// from assemble/meta_execution_context_win64.{s,asm} (GNU as or MASM) and the
-// header only declares the entry points. The trade-off is that it is
-// platform-locked: frame layout, callee-saved set, entry alignment and
-// exception unwinding are all bound to the ABI. Only x86-64 Win64 and SysV are
-// implemented; every other target #errors out instead of degrading silently.
+// One swap_context (callee-saved GPR/FP state + stack pointer), one
+// bump-allocated stack and an entry trampoline are all this needs - no
+// Boost.Context. GCC/Clang use a naked inline-asm swap_context and the header
+// stays header-only; MSVC x64 has neither inline asm nor naked functions, so
+// Win64 builds take the switch from
+// assemble/meta_execution_context_win64.{s,asm} (GNU as or MASM) and the
+// header only declares the entry points. AArch64 links through a small
+// file-scope asm block (GCC ignores __attribute__((naked)) there and still
+// emits a prologue), following the same meta_abi::aapcs64 frame. The
+// trade-off is that it is platform-locked: frame layout, callee-saved set,
+// entry alignment and exception unwinding are all bound to the ABI. x86-64
+// Win64/SysV and AArch64 AAPCS64 are implemented; every other target #errors
+// out instead of degrading silently.
 //
 // Fiber frames come from stack_arena (bump, never freed, whole-arena reset).
 // A bound entry uses one separate allocation for its callable and arguments.
@@ -86,11 +90,25 @@
 #if defined(_MSC_VER) && !defined(_M_X64)
 #error "meta_execution_context: MSVC is only supported on x64"
 #endif
+#if defined(_M_ARM64)
+#error "meta_execution_context: MSVC ARM64 context switching is not implemented; use GCC or Clang"
+#endif
 
 #if defined(_MSC_VER)
 #define META_EXECUTION_ALWAYS_INLINE __forceinline
 #else
 #define META_EXECUTION_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+
+// AArch64 support is implemented for GCC and Clang only. MSVC ARM64 has no
+// GNU inline asm (and GCC's AArch64 backend ignores __attribute__((naked))),
+// so keep every AArch64 branch behind this one macro: x86-64 builds must not
+// see any of that code, and an unsupported ARM64 toolchain falls through to
+// the clear #error instead of mis-selecting a frame layout.
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define META_EXECUTION_CONTEXT_AAPCS64 1
+#else
+#define META_EXECUTION_CONTEXT_AAPCS64 0
 #endif
 
 namespace meta_execution {
@@ -99,6 +117,8 @@ namespace detail {
 
 #if defined(_WIN64)
 using native_abi = meta_abi::win_x64;
+#elif META_EXECUTION_CONTEXT_AAPCS64
+using native_abi = meta_abi::aapcs64;
 #else
 using native_abi = meta_abi::sysv_x64;
 #endif
@@ -106,14 +126,27 @@ using native_abi = meta_abi::sysv_x64;
 using context_layout = meta_abi::meta_abi_range<320, native_abi>;
 inline constexpr std::size_t stack_marker_bytes = sizeof(std::uint64_t);
 
+#if META_EXECUTION_CONTEXT_AAPCS64
+static_assert(context_layout::ret_address_offset -
+                  context_layout::frame_offset ==
+              200);
+static_assert(context_layout::return_address_offset -
+                  context_layout::frame_offset ==
+              96);
+static_assert(context_layout::fp_offset - context_layout::frame_offset == 112);
+static_assert(context_layout::gpr_offset - context_layout::frame_offset == 0);
+static_assert(context_layout::sp_offset - context_layout::frame_offset == 192);
+static_assert(offsetof(meta_abi::aapcs64_fp_state, d8_d15) == 0);
+static_assert(offsetof(meta_abi::aapcs64_fp_state, fpcr) == 64);
+static_assert(offsetof(meta_abi::aapcs64_fp_state, fpsr) == 68);
+static_assert(offsetof(meta_abi::aapcs64_gpr_state, x18_x30) == 0);
+#elif defined(_WIN64)
 static_assert(context_layout::ret_address_offset -
                   context_layout::frame_offset ==
               0);
 static_assert(context_layout::return_address_offset -
                   context_layout::frame_offset ==
               8);
-
-#if defined(_WIN64)
 static_assert(context_layout::fp_offset - context_layout::frame_offset == 48);
 static_assert(context_layout::gpr_offset - context_layout::frame_offset == 224);
 static_assert(context_layout::sp_offset - context_layout::frame_offset == 288);
@@ -254,8 +287,71 @@ __attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
       "ret\n\t");
 }
 
+#elif META_EXECUTION_CONTEXT_AAPCS64
+
+// AAPCS64: x19..x29, x30, d8..d15 and FPCR/FPSR are the callee-saved state a
+// public call boundary carries. x18 is the platform register, so its slot in
+// the frame exists (aapcs64_gpr_state starts at x18) but it is neither saved
+// nor restored. Offsets follow meta_abi::aapcs64, pinned by the static_asserts
+// above: GPR block @0 (x18..x30), FP block @112 (d8..d15 at 112..175,
+// FPCR @176, FPSR @180), saved SP @192, resume PC @200.
+//
+// GCC on AArch64 ignores __attribute__((naked)) (it warns and still emits a
+// prologue/epilogue), so the switch is a file-scope asm function marked weak
+// to keep the header usable from several TUs. Clang would accept a naked
+// function, but sharing one form avoids a second, divergent copy. The LR of
+// the call is stored in the independent resume-PC slot; restoring always
+// jumps through it with `br`, so the initial entry trampoline and every later
+// resume take the same path (meta_abi_range.md §5, ARM/RISC-V link-register
+// ABIs).
+extern "C" void swap_context(std::byte* /*from*/, std::byte* /*to*/) noexcept;
+
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".weak swap_context\n"
+    ".type swap_context, %function\n"
+    "swap_context:\n"
+    "stp x19, x20, [x0, #8]\n"
+    "stp x21, x22, [x0, #24]\n"
+    "stp x23, x24, [x0, #40]\n"
+    "stp x25, x26, [x0, #56]\n"
+    "stp x27, x28, [x0, #72]\n"
+    "str x29, [x0, #88]\n"
+    "str x30, [x0, #200]\n"
+    "stp d8, d9, [x0, #112]\n"
+    "stp d10, d11, [x0, #128]\n"
+    "stp d12, d13, [x0, #144]\n"
+    "stp d14, d15, [x0, #160]\n"
+    "mrs x2, fpcr\n"
+    "str w2, [x0, #176]\n"
+    "mrs x3, fpsr\n"
+    "str w3, [x0, #180]\n"
+    "mov x2, sp\n"
+    "str x2, [x0, #192]\n"
+    "ldr x16, [x1, #200]\n"
+    "ldp d8, d9, [x1, #112]\n"
+    "ldp d10, d11, [x1, #128]\n"
+    "ldp d12, d13, [x1, #144]\n"
+    "ldp d14, d15, [x1, #160]\n"
+    "ldr w2, [x1, #176]\n"
+    "msr fpcr, x2\n"
+    "ldr w2, [x1, #180]\n"
+    "msr fpsr, x2\n"
+    "ldp x19, x20, [x1, #8]\n"
+    "ldp x21, x22, [x1, #24]\n"
+    "ldp x23, x24, [x1, #40]\n"
+    "ldp x25, x26, [x1, #56]\n"
+    "ldp x27, x28, [x1, #72]\n"
+    "ldr x29, [x1, #88]\n"
+    "ldr x30, [x1, #96]\n"
+    "ldr x2, [x1, #192]\n"
+    "mov sp, x2\n"
+    "br x16\n"
+    ".size swap_context, .-swap_context\n");
+
 #else
-#error "meta_execution_context: only x86-64 Win64/SysV context switching is implemented"
+#error "meta_execution_context: only x86-64 Win64/SysV and AArch64 AAPCS64 context switching is implemented"
 #endif
 
 // ---------------------------------------------------------------------------
@@ -283,6 +379,46 @@ inline void write_fpucw(std::uint16_t value) noexcept {
 
 #else
 
+#if META_EXECUTION_CONTEXT_AAPCS64
+
+// AArch64 has no MXCSR/x87 control word; the equivalents that a context has to
+// carry are FPCR (rounding mode, flush-to-zero, trap enables) and FPSR
+// (cumulative exception flags). They keep the same frame slots: the FP control
+// block is FPCR followed by FPSR, so read_mxcsr/read_fpucw keep the meaning
+// "first/second control word of this ABI" for prepare_stack.
+inline std::uint32_t read_fpcr() noexcept {
+  std::uint64_t value = 0;
+  __asm__ __volatile__("mrs %0, fpcr" : "=r"(value));
+  return static_cast<std::uint32_t>(value);
+}
+inline void write_fpcr(std::uint32_t value) noexcept {
+  __asm__ __volatile__("msr fpcr, %0"
+                       :
+                       : "r"(static_cast<std::uint64_t>(value)));
+}
+inline std::uint32_t read_fpsr() noexcept {
+  std::uint64_t value = 0;
+  __asm__ __volatile__("mrs %0, fpsr" : "=r"(value));
+  return static_cast<std::uint32_t>(value);
+}
+inline void write_fpsr(std::uint32_t value) noexcept {
+  __asm__ __volatile__("msr fpsr, %0"
+                       :
+                       : "r"(static_cast<std::uint64_t>(value)));
+}
+
+inline std::uint32_t read_mxcsr() noexcept { return read_fpcr(); }
+inline void write_mxcsr(std::uint32_t value) noexcept { write_fpcr(value); }
+inline std::uint16_t read_fpucw() noexcept {
+  return static_cast<std::uint16_t>(read_fpsr() & 0xffffu);
+}
+inline void write_fpucw(std::uint16_t value) noexcept {
+  const std::uint32_t fpsr = read_fpsr();
+  write_fpsr((fpsr & 0xffff0000u) | value);
+}
+
+#else
+
 inline std::uint32_t read_mxcsr() noexcept {
   std::uint32_t value = 0;
   __asm__ __volatile__("stmxcsr %0" : "=m"(value));
@@ -300,6 +436,7 @@ inline void write_fpucw(std::uint16_t value) noexcept {
   __asm__ __volatile__("fldcw %0" : : "m"(value));
 }
 
+#endif
 #endif
 
 // ---------------------------------------------------------------------------
@@ -1131,8 +1268,12 @@ META_EXECUTION_ALWAYS_INLINE void* stack_pointer() noexcept {
   void* sp = nullptr;
   __asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
   return sp;
+#elif META_EXECUTION_CONTEXT_AAPCS64
+  void* sp = nullptr;
+  __asm__ __volatile__("mov %0, sp" : "=r"(sp));
+  return sp;
 #else
-#error "stack_pointer: only x86-64 is implemented"
+#error "stack_pointer: only x86-64 and AArch64 are implemented"
 #endif
 }
 
@@ -1171,4 +1312,5 @@ current_stack_depth() noexcept {
 
 }  // namespace meta_execution
 
+#undef META_EXECUTION_CONTEXT_AAPCS64
 #undef META_EXECUTION_ALWAYS_INLINE
