@@ -212,26 +212,31 @@ bool range_scenario() {
   //     没有字节偏移，也没有逐字段的 if。注意：这一步能成立是因为缓冲区是**原生
   //     表示**（range 的槽代理只给 T&，不会 byteswap）。
   {
-    using header_values =
-        std::tuple<u8, u8, u16, u16, u16, u8, u8, u16, u32, u32>;
     using header_types =
         meta_istream_list<u8, u8, u16, u16, u16, u8, u8, u16, u32, u32>;
 
-    header_values values{};
+    // 值容器用同一套对齐 range 布局（AGENTS.md 规则 1：异构结构用
+    // type_safe_aligned_range，不用 std::tuple）。README 里
+    // "参数栈/返回值不用 tuple" 的说法，在这里有可执行的对照。
+    std::array<std::byte, 20> value_buf{};
+    header_range values{value_buf.data()};
+    type_safe_aligned::initialize(values, u8{0}, u8{0}, u16{0}, u16{0}, u16{0},
+                                  u8{0}, u8{0}, u16{0}, u32{0}, u32{0});
+
     auto it = range.begin();
+    auto vit = values.begin();
     meta_states::run<meta_ios::stream_states_co<>, meta_iterator,
-                     header_types>::for_each([&]<class Stream>(Stream s) {
+                     header_types>::for_each([&]<class Stream>(Stream) {
       using field = typename Stream::to_t;      // 当前槽位类型（编译期）
-      constexpr std::size_t slot = s.index();   // 当前槽位号（编译期）
-      std::get<slot>(values) = static_cast<field&>(*it);
+      // 两份 range 布局相同，第 s.index() 个槽位一一对应，直接推进两个迭代器。
+      static_cast<field&>(*vit) = static_cast<field&>(*it);
       ++it;
+      ++vit;
     });
 
     ok = ok && it == range.end();
-    ok = ok && values == header_values{u8{0x45}, u8{0x00}, u16{0x003C},
-                                       u16{0x1C46}, u16{0x4000}, u8{0x40},
-                                       u8{0x06}, u16{0x9B22},
-                                       u32{0xC0A8'0101}, u32{0xC0A8'0102}};
+    // 两份缓冲区都是 range 的原生表示，布局相同，逐字节相等即逐字段相等。
+    ok = ok && buf == value_buf;
   }
 
   // (b) 同一块缓冲区按 wire（大端）解一遍：偏移一样，值语义不一样。

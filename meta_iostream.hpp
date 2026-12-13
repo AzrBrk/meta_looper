@@ -796,9 +796,17 @@ struct wire_codec {
       using underlying = std::underlying_type_t<T>;
       return static_cast<T>(std::byteswap(static_cast<underlying>(v)));
     } else if constexpr (std::is_floating_point_v<T>) {
-      using bits_t =
-          std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
-      return std::bit_cast<T>(std::byteswap(std::bit_cast<bits_t>(v)));
+      // if constexpr, not std::conditional_t (AGENTS.md rule 3): the branch not
+      // taken is never instantiated, so the bit-cast widths stay exact.
+      if constexpr (sizeof(T) == 4) {
+        return std::bit_cast<T>(
+            std::byteswap(std::bit_cast<std::uint32_t>(v)));
+      } else {
+        static_assert(sizeof(T) == 8,
+                      "only 32/64-bit floating point can be byte-swapped");
+        return std::bit_cast<T>(
+            std::byteswap(std::bit_cast<std::uint64_t>(v)));
+      }
     } else {
       return std::byteswap(v);
     }

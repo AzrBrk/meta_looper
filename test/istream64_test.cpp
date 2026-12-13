@@ -6,12 +6,17 @@
 #include "meta_states.hpp"
 #include "meta_stream_control.hpp"
 
-#include <tuple>
 #include <type_traits>
 
 using namespace meta_states;
 using namespace meta_iostream;
 using exp_utilities::exp_list;
+
+// A locally declared list template stands in for the "foreign type-list"
+// input shape: AGENTS.md rule 1 keeps std::tuple out of tests too, and this
+// proves the payload re-tag is generic rather than exp_list-specific.
+template <class...>
+struct probe_typelist {};
 
 struct A {};
 struct B {};
@@ -46,7 +51,8 @@ static_assert(std::is_same_v<
 
 // ---- any type-list shaped input still works (payload is re-tagged) ----
 static_assert(std::is_same_v<
-    typename R<meta_istream<std::tuple<A, B>>>::type::to_t, exp_list<A, B>>);
+    typename R<meta_istream<probe_typelist<A, B>>>::type::to_t,
+    exp_list<A, B>>);
 
 // ---- index() / left() through the stage view, both directions ----
 consteval bool positions() {

@@ -3,11 +3,14 @@
 #include <array>
 #include <cstddef>
 #include <limits>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
 using namespace exp_utilities;
+
+// Stand-in for a foreign type-list template (AGENTS.md rule 1: no std::tuple).
+template <class...>
+struct probe_typelist {};
 
 // ---- 基本语义：= exp_select<From + Index> ----
 using L = exp_list<int, double, char>;
@@ -63,7 +66,7 @@ static_assert(
     std::is_same_v<exp_select_from<0, 0, int&>, literal_types::no_exist_type>);
 
 // ---- 其他 type list 模板 ----
-static_assert(std::is_same_v<exp_select_from<1, 1, std::tuple<int, double, char>>,
+static_assert(std::is_same_v<exp_select_from<1, 1, probe_typelist<int, double, char>>,
                              char>);
 
 // ---- 2000 项：前缀 drop 复用，结果与 exp_select 一致 ----

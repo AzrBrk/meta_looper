@@ -159,7 +159,7 @@ int main() {
   using namespace meta_iostream;
 
   auto tp = stream_run<
-    meta_ostream<std::tuple<>>, //receiver
+    meta_ostream<>, //receiver (accumulates into exp_list, AGENTS.md rule 1)
     meta_istream_list<int, double, char, long, int*>, //generator
     ignore_for_co<1, 3, meta_core64::gates::rec>>
   ::for_each([](auto stream){

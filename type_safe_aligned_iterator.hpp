@@ -73,10 +73,21 @@ using namespace meta_ios;
 // Only the type is converted, never a value: construction and assignment still require
 // the user to write std::ref / std::cref, so "this cell holds a reference" stays
 // explicit. For non-reference types the mapping is the identity, hence idempotent.
+// Lazily evaluated thunk (same shape as select_if_t): the branch not taken is
+// never instantiated, so std::reference_wrapper is only formed for real
+// references. AGENTS.md rule 3 forbids std::conditional_t here.
 template <class T>
-using stored_type_t =
-    std::conditional_t<std::is_reference_v<T>,
-                       std::reference_wrapper<std::remove_reference_t<T>>, T>;
+consteval auto stored_type_of() {
+  if constexpr (std::is_reference_v<T>) {
+    return std::type_identity<
+        std::reference_wrapper<std::remove_reference_t<T>>>{};
+  } else {
+    return std::type_identity<T>{};
+  }
+}
+
+template <class T>
+using stored_type_t = typename decltype(stored_type_of<T>())::type;
 
 template <std::size_t Alignment, class... Ty>
 class type_safe_aligned_range;
@@ -164,13 +175,18 @@ struct logical_cursor<Seek, layout_slot<T, Align, Bytes>> {
       }
     }
 
+    // noexcept when the slot's own construction/destruction is noexcept:
+    // that makes the looper callback path provably throw-free for trivial slots,
+    // which is what a fiber body needs (a throw cannot cross swap_context).
     template <class Arg>
       requires (!range_slot<T> && std::is_constructible_v<T, Arg>)
-    void emplace(std::byte* base, Arg&& arg) const {
+    void emplace(std::byte* base, Arg&& arg) const
+        noexcept(std::is_nothrow_constructible_v<T, Arg>) {
       ::new (static_cast<void*>(this->address_of(base))) T(std::forward<Arg>(arg));
     }
 
-    void destroy(std::byte* base) const {
+    void destroy(std::byte* base) const
+        noexcept(!range_slot<T> && std::is_nothrow_destructible_v<T>) {
       if constexpr (range_slot<T>) {
         destroy_range(get(base));
       } else {
@@ -842,6 +858,36 @@ struct aligned_iterator_storage {
       typename exp_list<stored_type_t<Ty>...>::template for_each<op_set>;
   using operations = typename op_sets::template to<operation_tables>;
 
+ public:
+// Stream IO dispatch: one function per stored type, indexed by m_type_index.
+// A lambda cannot live in an array (every lambda has its own closure type), so
+// each entry is a plain static function, and the pack expansion builds the
+// array. This is the same shape as `operations` above: O(1) indirect call
+// instead of walking the type list to find the one matching index.
+  template <class T>
+  struct io_entry {
+    static void out(std::ostream& os, std::byte* p) {
+      if constexpr (layout_details::range_slot<std::remove_cvref_t<T>>) {
+        throw exception(error::unsupported_operation);
+      } else {
+        os << *std::launder(reinterpret_cast<T*>(p));
+      }
+    }
+    static void in(std::istream& is, std::byte* p) {
+      if constexpr (layout_details::range_slot<std::remove_cvref_t<T>>) {
+        throw exception(error::unsupported_operation);
+      } else {
+        is >> *std::launder(reinterpret_cast<T*>(p));
+      }
+    }
+  };
+  using out_fn = void (*)(std::ostream&, std::byte*);
+  using in_fn = void (*)(std::istream&, std::byte*);
+  inline static constexpr std::array<out_fn, sizeof...(Ty)> out_table{
+      &io_entry<stored_type_t<Ty>>::out...};
+  inline static constexpr std::array<in_fn, sizeof...(Ty)> in_table{
+      &io_entry<stored_type_t<Ty>>::in...};
+
 // All slot tests go through here: Ty... is normalized first (Ty& -> std::reference_wrapper<Ty>).
   template <class T>
   static constexpr bool slot_type_allowed() {
@@ -1448,7 +1494,9 @@ void initialize_nested(type_safe_aligned_range<Alignment, Ty...> const& range,
         constexpr auto first = end - count;
         auto construct = [&] {
           if constexpr (layout_details::range_slot<T>) {
-            [&]<class... I>(exp_list<I...>) {
+            // 子 range 的构造要把这一段参数包摊给 initialize_nested：
+            // 整包类型列表就是下游要的输入（规则 8 例外）。
+            [&]<class... I>(exp_list<I...>) {  // for-each-ok: 见上一行
               initialize_nested<Checked>(cursor{}.get(data),
                   args_at<first + I::value>(
                       std::forward<decltype(values)>(values)...)...);
@@ -1505,7 +1553,7 @@ void initialize(type_safe_aligned_range<Alignment, Ty...> const& range,
 // 6.b) Destroy every element (on exception, clean up the constructed prefix in reverse)
 // ============================================================================
 template <std::size_t Alignment, class... Ty>
-void destroy_range(type_safe_aligned_range<Alignment, Ty...>const& range){
+void destroy_range(type_safe_aligned_range<Alignment, Ty...>const& range) {
   using source = meta_iostream::meta_istream<reverse_aligned_offset_stream<Alignment, Ty...>>;
   meta_states::run<
     meta_ios::stream_states_co<>,
@@ -1536,22 +1584,14 @@ template <class... Ty>
 std::ostream& operator<<(std::ostream& os,
                          aligned_iterator_storage<Ty...> const& storage) {
   using storage_type = aligned_iterator_storage<Ty...>;
+  if (!os) return os;
   if (storage.m_type_index >= sizeof...(Ty)) {
     throw typename storage_type::exception(storage_type::error::index_exceed);
   }
-  meta_states::run<meta_ios::stream_states_co<>, meta_iterator,
-                   meta_istream_list<stored_type_t<Ty>...>>::for_each(
-      [&os, &storage]<class Stream>(Stream s) {
-        using current_type = typename Stream::to_t;
-        if (os && s.index() == storage.m_type_index &&
-            storage.template safe<current_type>()) {
-          if constexpr (layout_details::range_slot<current_type>) {
-            throw typename storage_type::exception(storage_type::error::unsupported_operation);
-          } else {
-            os << static_cast<current_type&>(storage);
-          }
-        }
-      });
+  if (storage.ptr == nullptr) {
+    throw typename storage_type::exception(storage_type::error::null_pointer);
+  }
+  storage_type::out_table[storage.m_type_index](os, storage.ptr);
   return os;
 }
 
@@ -1559,22 +1599,14 @@ template <class... Ty>
 std::istream& operator>>(std::istream& is,
                          aligned_iterator_storage<Ty...>& storage) {
   using storage_type = aligned_iterator_storage<Ty...>;
+  if (!is) return is;
   if (storage.m_type_index >= sizeof...(Ty)) {
     throw typename storage_type::exception(storage_type::error::index_exceed);
   }
-  meta_states::run<meta_ios::stream_states_co<>, meta_iterator,
-                   meta_istream_list<stored_type_t<Ty>...>>::for_each(
-      [&is, &storage]<class Stream>(Stream s) {
-        using current_type = typename Stream::to_t;
-        if (is && s.index() == storage.m_type_index &&
-            storage.template safe<current_type>()) {
-          if constexpr (layout_details::range_slot<current_type>) {
-            throw typename storage_type::exception(storage_type::error::unsupported_operation);
-          } else {
-            is >> static_cast<current_type&>(storage);
-          }
-        }
-      });
+  if (storage.ptr == nullptr) {
+    throw typename storage_type::exception(storage_type::error::null_pointer);
+  }
+  storage_type::in_table[storage.m_type_index](is, storage.ptr);
   return is;
 }
 

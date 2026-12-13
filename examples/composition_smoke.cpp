@@ -1,7 +1,6 @@
 #include "meta_ios.hpp"
 
 #include <array>
-#include <tuple>
 #include <type_traits>
 
 namespace composition_tests {
@@ -135,9 +134,9 @@ static_assert([] {
 }());
 
 using infinite_take = meta_pipe<meta_index_istream<0>>
-    ::all_to<take<3, collect<std::tuple<>>>, con<take_con<true>>>
+    ::all_to<take<3, collect<exp_list<>>>, con<take_con<true>>>
     ::run<meta_iterator>;
-static_assert(std::tuple_size_v<infinite_take::type::to_t> == 3);
+static_assert(exp_utilities::exp_size<infinite_take::type::to_t> == 3);
 
 using sparse_match = meta_pipe<index_sequence_istream<7>>
     ::all_to<filter<divisible<100>>, con<filter_con<true>>>

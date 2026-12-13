@@ -6,7 +6,6 @@
 #include <cassert>
 #include <memory>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -154,12 +153,12 @@ void check_forward_references() {
   std::integral_constant<long, 4> fifth;
   bool sixth = true;
   auto last = std::make_unique<int>(99);
-  using arguments = std::tuple<int&, const double&, char&&, std::string&&,
-      std::integral_constant<long, 4>&&, bool&&, std::unique_ptr<int>&&>;
+  using arguments = exp_utilities::exp_list<int&, const double&, char&&,
+      std::string&&, std::integral_constant<long, 4>&&, bool&&,
+      std::unique_ptr<int>&&>;
   unsigned calls = 0;
   auto callback = [&](auto stage, auto&& value) -> decltype(auto) {
-    using expected = decltype(std::get<stage.index()>(
-        std::declval<arguments&&>()));
+    using expected = exp_utilities::exp_select<stage.index(), arguments>;
     static_assert(std::is_same_v<decltype(value), expected>);
     assert(calls++ == stage.index());
     return std::forward<decltype(value)>(value);

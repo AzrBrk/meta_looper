@@ -1,11 +1,14 @@
 #include "meta_utilities.hpp"
 
 #include <cstddef>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
 using namespace exp_utilities;
+
+// Stand-in for a foreign type-list template (AGENTS.md rule 1: no std::tuple).
+template <class...>
+struct probe_typelist {};
 
 // ---- 小列表 / 空列表 / 单元素：API 与结果类型不变 ----
 static_assert(std::is_same_v<exp_list<int, double, char>::pop_back,
@@ -29,8 +32,8 @@ static_assert(
 static_assert(std::is_same_v<take<0, exp_list<int, double, char>>, exp_list<>>);
 static_assert(std::is_same_v<take<99, exp_list<int, double, char>>,
                              exp_list<int, double, char>>);
-static_assert(std::is_same_v<take<2, std::tuple<int, double, char>>,
-                             std::tuple<int, double>>);
+static_assert(std::is_same_v<take<2, probe_typelist<int, double, char>>,
+                             probe_typelist<int, double>>);
 
 // ---- 大列表：旧的逐元素累加在 ~900 层就撞深度；2000 项现在可以完整编译 ----
 inline constexpr std::size_t pop_count = 2000;
