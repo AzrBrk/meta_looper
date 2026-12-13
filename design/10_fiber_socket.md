@@ -203,12 +203,17 @@ void reactor::spawn(int fd) {
 
 ### 5. 超时
 
-- 每个等待带可选 deadline；堆元素 `(deadline_ms, slot, generation)`，固定数组 +
+- 每个等待带可选 deadline；堆元素 `(deadline_ms, slot, generation, wait_id)`，固定数组 +
   `std::push_heap` / `std::pop_heap`，不动态分配。
-- 取消不删堆，只让 `generation` 失配：连接每次 re-arm 时 `generation++`，出堆时比对，
-  不匹配直接丢。
-- `epoll_wait()` 的 timeout 取最早 deadline，毫秒精度足够；没有定时器时传 `-1`。
-- 实现里校验“堆顶 deadline 未过期但可读事件先到”的路径：事件优先，定时器下一轮再判。
+- 取消不删堆，只让 `(generation, wait_id)` 失配：连接每次 re-arm 时 `wait_id` 自增，
+  出堆时比对，不匹配直接丢。
+- **堆满时先压紧再插**：惰性取消会积压“已失效但未到期”的条目；压紧只保留
+  `waiting && generation 匹配 && wait_id 匹配` 的条目（每槽最多一条），压紧后必不满。
+  这条是 1000 次建销压测暴露出来的：首版实现在高 churn 下静默丢弃了 658 条超时，
+  压紧后 `timer_dropped = 0`（见「实施记录」）。
+- `epoll_wait()` 的 timeout 取最早 deadline，毫秒精度足够；没有定时器时传 `-1`
+  （示例里上限 20 ms，让 `stop()` 及时生效）。
+- 事件优先：可读事件先到就先 resume，下一轮循环再判定时器。
 
 ### 6. 栈内存：现状与复用方案
 
@@ -283,7 +288,7 @@ void reactor::spawn(int fd) {
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | 1 | ✅ 示例：accept + 回环 echo + `meta_wire_iterator` 解 32B 帧 + 超时；固定并发上限；连接结束后 `restart_with` 复用槽位 | 本机 aarch64 实测通过（single/concurrent/fragmented/timeout/churn），见「实施记录」 |
-| 2 | 连接槽位复用 `fiber::restart_with`（栈池是可选优化，见 §6） | 1000 次建销后 `arena.used()` 有界、fd 数不增长 |
+| 2 | ✅ 槽位复用 `restart_with` + 1000 次建销压测；修掉 timer 堆满静默丢超时的缺陷（见 §5） | 1000 次后 `arena.used()` / fd / accepted 全部稳态，`timer_dropped = 0` |
 | 3 | 多 reactor / 线程、Windows 后端（WSAPoll/IOCP）、socket 选项（NODELAY/keepalive） | 另行设计 |
 
 ## 验证计划
@@ -301,14 +306,18 @@ void reactor::spawn(int fd) {
 7. **无异常路径**：16 KiB 小栈 fiber 里只用 expected 入口（`try_initialize` / `try_at` /
    `try_destroy_range`），`throw_fits_on_this_stack()` 为 false 也照常工作、不产生异常；
    `execution_context_smoke` 的 `check_expected_path_in_fiber()` 是基线。
-8. **建销与资源**（阶段 2）：1000 次开/关，`arena.used()` 保持有界；
-   `/proc/self/fd` 计数回到基线。
+8. **建销与资源（阶段 2）✅**：32 次预热 + 1000 次建销；`arena.used()` 保持有界
+   （实测 110 592 → 110 592 字节），`/proc/self/fd` 回到基线（6 → 6），
+   `accepted` 增量 = 1000，server 析构后进程 fd 4 → 4，槽位全部归还，
+   `timer_dropped = 0`。
 9. **静态检查**：`tools/check_rules.sh` 对新增行无硬违规；`epoll_create1` 可用性已在本机
    实测（返回合法 fd）。
 
-## 实施记录（阶段 1，2026-12-13）
+## 实施记录（2026-12-13）
 
-- **代码**：`examples/fiber_socket_smoke.cpp`（722 行，零第三方依赖）。
+### 阶段 1：示例、编解码与平台隔离
+
+- **代码**：`examples/fiber_socket_smoke.cpp`（855 行，零第三方依赖）。
 - **构建/运行**：
   ```sh
   g++ -std=c++23 -O2 -I. -pthread examples/fiber_socket_smoke.cpp -o fiber_socket_smoke
@@ -343,6 +352,23 @@ void reactor::spawn(int fd) {
   clang 20 `--target=x86_64-w64-windows-gnu` 交叉编译只编出提示桩（rc=0）。
   x86-64 Linux 的**运行**未在本机验证（设备只有 aarch64），只验证了编译路径。
 - **未覆盖**：阶段 2 的 1000 次建销与 fd 计数检查、阶段 3 的多 reactor / Windows 后端。
+
+
+### 阶段 2：1000 次建销 + 资源稳态
+
+- 示例新增 `stress_churn`：32 次预热 → 记录 fd / arena / accepted 基线 → 1000 次
+  “连接 → 一帧往返 → 关闭” → 轮询到三者连续 100 ms 回到基线（5 s 超时）。
+- 实测（Ubuntu 24.04 proot / aarch64；除注明外 GCC 16.2.0 `-O2`）：
+  - 1000 次建销 **152 ms**（UBSAN `-O1` 144 ms、clang 20 `-O2` 151 ms、GCC `-O0` 160 ms）；
+  - `accepted` 增量 = 1000；`fd` 6 → 6；`arena` 110 592 → 110 592 字节
+    （= acceptor + 2 个槽位的栈，churn 期间不再增长）；settled = 1；
+  - server 析构后进程 fd 4 → 4（监听 / epoll / 连接 fd 全部归还）；槽位全部回到空闲栈；
+  - 连续 5 次运行无抖动。
+- **压测暴露并修复的缺陷**：首版 timer 堆（容量 512、惰性取消）在快速 churn 下被
+  “已失效但未到期”的条目塞满，1000 次里静默丢弃 658 条超时。修复：堆满时先压紧
+  （只保留当前有效等待，每槽 ≤ 1 条）再插入；修复后 `timer_dropped = 0`，并把它作为
+  断言加入 smoke。这是压测发现的真问题，不是可选项。
+- 仍未覆盖：阶段 3 的多 reactor / Windows 后端；x86-64 的**运行**验证（本机只有 aarch64）。
 
 
 ## 待定

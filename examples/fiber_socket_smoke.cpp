@@ -45,6 +45,7 @@
 #include <utility>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -258,6 +259,16 @@ class reactor {
   std::size_t arena_used() const noexcept {
     return arena_used_.load(std::memory_order_relaxed);
   }
+  std::uint64_t spawned() const noexcept {
+    return spawned_.load(std::memory_order_relaxed);
+  }
+  std::uint64_t timer_dropped() const noexcept {
+    return timer_dropped_.load(std::memory_order_relaxed);
+  }
+  // 只能在 run() 返回之后读：槽位表由 reactor 线程独占。
+  bool all_slots_free() const noexcept {
+    return free_count_ == kMaxConnections;
+  }
 
  private:
   static constexpr std::uint64_t kListenTag = ~std::uint64_t{0};
@@ -373,6 +384,7 @@ class reactor {
       });
     }
     arena_used_.store(arena_.used(), std::memory_order_relaxed);
+    spawned_.fetch_add(1, std::memory_order_relaxed);
     wake(tag_of(index));  // 立刻启动入口：第一次 recv 可能直接成功
   }
 
@@ -489,8 +501,33 @@ class reactor {
   }
 
   // ---------------------------------------------------------------- 定时器
+  //
+  // 惰性取消：等待结束时不动堆，靠 (generation, wait_id) 在出堆时判定是否过期。
+  // 代价是堆里会积压“已失效但未到期”的条目；一旦堆满，**先压紧再插**：每个槽位
+  // 同时最多一个有效等待，所以压紧后堆不会超过 kMaxConnections，正常不会丢超时。
+  void timer_compact() {
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < timer_count_; ++i) {
+      const timer_entry& entry = timers_[i];
+      const conn_slot& c = slots_[entry.slot];
+      if (c.state == conn_state::waiting &&
+          c.generation == entry.generation && c.wait_id == entry.wait_id) {
+        timers_[keep++] = entry;
+      }
+    }
+    timer_count_ = keep;
+    std::make_heap(timers_.begin(), timers_.begin() + timer_count_,
+                   timer_later_first{});
+  }
+
   void timer_push(timer_entry entry) {
-    if (timer_count_ == timers_.size()) return;  // 极端情况下丢弃（只是少一个超时）
+    if (timer_count_ == timers_.size()) {
+      timer_compact();
+      if (timer_count_ == timers_.size()) {  // 压紧后仍满：记账后丢弃
+        timer_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+    }
     timers_[timer_count_++] = entry;
     std::push_heap(timers_.begin(), timers_.begin() + timer_count_,
                    timer_later_first{});
@@ -544,6 +581,8 @@ class reactor {
 
   meta_execution::stack_arena arena_;
   std::atomic<std::size_t> arena_used_{0};
+  std::atomic<std::uint64_t> spawned_{0};
+  std::atomic<std::uint64_t> timer_dropped_{0};
   std::atomic<bool> stop_{false};
   int ep_ = -1;
   int listen_fd_ = -1;
@@ -674,11 +713,83 @@ bool idle_timeout(std::uint16_t port) {
   return n == 0 && elapsed >= 200 && elapsed <= 2000;
 }
 
-bool churn(std::uint16_t port, int count) {
-  for (int i = 0; i < count; ++i) {
-    if (!roundtrip_value(port, 100.5 + i)) return false;
+// 当前进程打开的 fd 数（/proc/self/fd）：监听、epoll、连接、客户端都算在内，
+// 前后用同一口径比较即可。
+std::size_t count_open_fds() {
+  DIR* dir = ::opendir("/proc/self/fd");
+  if (dir == nullptr) return 0;
+  std::size_t count = 0;
+  while (const dirent* entry = ::readdir(dir)) {
+    if (std::strcmp(entry->d_name, ".") == 0 ||
+        std::strcmp(entry->d_name, "..") == 0) {
+      continue;
+    }
+    ++count;
   }
-  return true;
+  ::closedir(dir);
+  return count;
+}
+
+// 连续 stable_ms 毫秒都满足 predicate 才算“落定”（避免恰好撞上瞬时状态）。
+template <class Predicate>
+bool wait_settled(Predicate predicate, int timeout_ms, int stable_ms = 100) {
+  int stable = 0;
+  for (int elapsed = 0; elapsed <= timeout_ms; elapsed += 10) {
+    stable = predicate() ? stable + 10 : 0;
+    if (stable >= stable_ms) return true;
+    sleep_ms(10);
+  }
+  return false;
+}
+
+// 阶段 2：反复建销，验证 fiber 栈复用后 arena 不随连接数增长、fd 回到基线、
+// 每条连接都真的被 accept 且完成一次往返。
+bool stress_churn(reactor& server, std::uint16_t port, int connections) {
+  // 预热：让槽位/栈进入稳态（前面的并发用例可能已经创建过几个 fiber）。
+  for (int i = 0; i < 32; ++i) {
+    if (!roundtrip_value(port, 500.0 + i)) return false;
+  }
+  sleep_ms(100);
+
+  const std::size_t fds_baseline = count_open_fds();
+  const std::size_t arena_baseline = server.arena_used();
+  const std::uint64_t accepted_baseline = server.spawned();
+  const std::uint64_t dropped_baseline = server.timer_dropped();
+
+  const auto start = std::chrono::steady_clock::now();
+  int failures = 0;
+  for (int i = 0; i < connections; ++i) {
+    if (!roundtrip_value(port, static_cast<double>(i))) ++failures;
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+
+  // 等 server 把所有连接 retire：fd、arena、accepted 三者都回到稳态。
+  const bool settled = wait_settled(
+      [&] {
+        return count_open_fds() == fds_baseline &&
+               server.arena_used() == arena_baseline &&
+               server.spawned() - accepted_baseline ==
+                   static_cast<std::uint64_t>(connections);
+      },
+      5000);
+
+  const std::uint64_t accepted = server.spawned() - accepted_baseline;
+  const std::size_t fds_after = count_open_fds();
+  const std::size_t arena_after = server.arena_used();
+  std::printf(
+      "churn: %d 次建销耗时 %lld ms；accepted=%llu，fd %zu -> %zu，"
+      "arena %zu -> %zu，timer_dropped=%llu（settled=%d）\n",
+      connections, static_cast<long long>(elapsed),
+      static_cast<unsigned long long>(accepted), fds_baseline, fds_after,
+      arena_baseline, arena_after,
+      static_cast<unsigned long long>(server.timer_dropped() - dropped_baseline),
+      settled ? 1 : 0);
+
+  return failures == 0 &&
+         accepted == static_cast<std::uint64_t>(connections) && settled &&
+         server.timer_dropped() == dropped_baseline;
 }
 
 }  // namespace fiber_socket
@@ -687,41 +798,51 @@ int main() {
   using namespace fiber_socket;
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 
+  const std::size_t fds_before_server = count_open_fds();
+  bool ok = true;
+  std::uint64_t accepted_total = 0;
+  std::uint64_t timer_dropped = 0;
   try {
-    reactor server{0};  // port 0 → 内核分配
-    const std::uint16_t port = server.port();
-    std::printf("server: 127.0.0.1:%u（epoll + fiber，单线程）\n",
-                static_cast<unsigned>(port));
+    {
+      reactor server{0};  // port 0 → 内核分配
+      const std::uint16_t port = server.port();
+      std::printf("server: 127.0.0.1:%u（epoll + fiber，单线程）\n",
+                  static_cast<unsigned>(port));
 
-    std::jthread server_thread{[&server] { server.run(); }};
-    bool ok = true;
+      std::jthread server_thread{[&server] { server.run(); }};
 
-    ok = single_roundtrip(port) && ok;
-    std::puts("single: value 23.5 -> 24.5 ok");
-    ok = concurrent_roundtrip(port) && ok;
-    std::puts("concurrent: 2 条连接交错 ok");
-    ok = fragmented_frame(port) && ok;
-    std::puts("fragmented: 分两段发送的帧被拼回 ok");
-    ok = idle_timeout(port) && ok;
+      ok = single_roundtrip(port) && ok;
+      std::puts("single: value 23.5 -> 24.5 ok");
+      ok = concurrent_roundtrip(port) && ok;
+      std::puts("concurrent: 2 条连接交错 ok");
+      ok = fragmented_frame(port) && ok;
+      std::puts("fragmented: 分两段发送的帧被拼回 ok");
+      ok = idle_timeout(port) && ok;
 
-    sleep_ms(50);
-    const std::size_t before = server.arena_used();
-    ok = churn(port, 20) && ok;
-    // 等 server 把 churn 的连接全部 retire（槽位复用，arena 不涨）
-    for (int i = 0; i < 300 && server.arena_used() != before; ++i) sleep_ms(10);
-    const std::size_t after = server.arena_used();
-    std::printf("churn: 20 条连接后 arena %zu -> %zu 字节（复用 fiber，不增长）\n",
-                before, after);
-    ok = (after == before) && ok;
+      // ---- 阶段 2：1000 次建销 + 资源稳态 ----
+      ok = stress_churn(server, port, 1000) && ok;
 
-    server.stop();
-    server_thread.join();
-    std::puts(ok ? "fiber_socket_smoke: ok" : "fiber_socket_smoke: FAILED");
-    return ok ? 0 : 1;
+      accepted_total = server.spawned();
+      timer_dropped = server.timer_dropped();
+      server.stop();
+      server_thread.join();
+      ok = server.all_slots_free() && ok;
+    }
   } catch (std::exception const& error) {
     std::printf("fiber_socket_smoke: error: %s\n", error.what());
     return 1;
   }
+
+  const std::size_t fds_after_server = count_open_fds();
+  std::printf("server 析构后进程 fd: %zu -> %zu；累计 accepted=%llu，"
+              "timer_dropped=%llu\n",
+              fds_before_server, fds_after_server,
+              static_cast<unsigned long long>(accepted_total),
+              static_cast<unsigned long long>(timer_dropped));
+  ok = (fds_after_server == fds_before_server) && ok;
+  ok = (timer_dropped == 0) && ok;  // 超时条目不允许被静默丢弃
+  std::puts(ok ? "fiber_socket_smoke: ok" : "fiber_socket_smoke: FAILED");
+  return ok ? 0 : 1;
 }
 
 #else  // !__linux__
