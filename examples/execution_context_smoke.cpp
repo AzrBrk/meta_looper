@@ -1,4 +1,4 @@
-// 用 naked swap_context 换出真正的函数栈，然后在里面直接套娃调用、任意点挂起。
+// 用 assemble/ 里的手写 swap_context 换出真正的函数栈，然后在里面直接套娃调用、任意点挂起。
 //
 // 验证：
 //   1. 协程真的跑在 arena 给的那块内存上（stack_pointer 落在自己那块栈里）；
@@ -18,8 +18,8 @@
 #define META_SMOKE_HAS_SSE2 0
 #endif
 
-// AArch64（AAPCS64）分支只在本宏为真时参与编译；GCC 的 AArch64 后端不支持
-// __attribute__((naked))，换栈实现走 meta_execution 的独立汇编块。
+// AArch64（AAPCS64）分支只在本宏为真时参与编译；换栈实现在
+// assemble/meta_execution_context_aapcs64.s（GCC 的 AArch64 后端会忽略 naked）。
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #define META_SMOKE_AAPCS64 1
 #else

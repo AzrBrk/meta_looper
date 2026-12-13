@@ -16,7 +16,9 @@
 // 服务器把 value + 1 后整帧回传，客户端逐字节核对。
 //
 // 构建（Linux；本机 aarch64 / GCC 16.2 已验证）：
-//   g++ -std=c++23 -O2 -I. -pthread examples/fiber_socket_smoke.cpp -o fiber_socket_smoke
+//   g++ -std=c++23 -O2 -I. -pthread examples/fiber_socket_smoke.cpp \
+//       assemble/meta_execution_context_aapcs64.s -o fiber_socket_smoke   # aarch64
+//   (x86-64 用 assemble/meta_execution_context_sysv_x64.s)
 //   ./fiber_socket_smoke
 //
 // 这个文件只用 Linux（epoll）；其它平台编译成一句提示并返回 0。

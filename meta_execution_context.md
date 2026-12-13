@@ -12,19 +12,22 @@
 |---|---|---|
 | x86-64 SysV：手写 `swap_context` + 普通 C++ trampoline，arena 当栈 | 可行 | ABI 锁定；不能跨栈抛异常；调试器/栈回溯看不到协程栈 |
 | x86-64 Win64：同上 | 可行，本仓库已跑通 | 必须保存 XMM6..15；SEH 没有换栈帧的 unwind 信息，协程栈上的 `throw` 依赖 TEB 栈界限同步（见「Win64 的 TEB 栈界限」），且分发器要在这块栈上用掉 8–18 KiB —— 栈小于 24 KiB 时抛异常可能直接崩，见「栈大小与异常」 |
-| AArch64 | 可行，本仓库已跑通（GCC/Clang） | 保存 x19–x29 / d8–d15 / FPCR / FPSR；x18 是平台寄存器，不跨协程覆盖；入口 SP 16 字节对齐；GCC 的 AArch64 后端不支持 `naked`，切换器用头文件里的文件级汇编（`weak` 符号，仍 header-only） |
+| AArch64 | 可行，本仓库已跑通（GCC/Clang） | 保存 x19–x29 / d8–d15 / FPCR / FPSR；x18 是平台寄存器，不跨协程覆盖；入口 SP 16 字节对齐；切换器在 `assemble/meta_execution_context_aapcs64.s`（GNU as），和 x86-64/Win64 一样链接一个汇编文件 |
 | 库级可移植 | 不可行 | 等于重写 Boost.Context 的 ABI 与 OS 层 |
 | C++20 无栈协程 | 可行但语义不同 | 只能在 `co_await` 点挂起，且默认一帧一次堆分配 |
 
 `naked` 本身不是难点：它只是让你拿到一个没有 prologue/epilogue 的入口，
-入口处的寄存器还是调用者传参时的样子。真正要处理的是 **ABI 契约**：
-哪些寄存器是非易失的、新栈的初始形态怎么和恢复路径逐字节对上、入口的
-`rsp % 16` 对齐、以及异常不能穿过没有 unwind 信息的帧。
+入口处的寄存器还是调用者传参时的样子。**但 `__attribute__((naked))` 不可靠**：
+GCC 只在部分目标/版本上真正支持它（AArch64 后端会告警并照常生成 prologue），
+一旦生成序言，入口就不再是“寄存器原样”的契约。所以本仓库不用 naked 函数：
+所有换栈实现都是 `assemble/` 里的手写汇编，由构建按目标链接一份。真正要处理的
+是 **ABI 契约**：哪些寄存器是非易失的、新栈的初始形态怎么和恢复路径逐字节对上、
+入口的 `rsp % 16` 对齐、以及异常不能穿过没有 unwind 信息的帧。
 
-MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(naked)` 只在 x86 上
-存在），所以 Win64 按编译器分成两条路：GCC/Clang/MinGW 用 naked 内联汇编，MSVC 用
-独立汇编文件 `assemble/meta_execution_context_win64.asm`；两条路必须逐条对应，见
-「MSVC / Visual Studio」一节。VS 2026 Insiders 的 cl 14.52 / 14.53 已实测能编本库并
+Win64 的 MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(naked)` 只在
+x86 上存在），所以 Win64 的换栈入口统一声明为 `extern "C"`、实现放在汇编里：MSVC 用
+`assemble/meta_execution_context_win64.asm`（MASM），GCC/Clang/MinGW 用同目录的 `.s`
+（GNU as）；两份必须逐条对应，见「MSVC / Visual Studio」一节。VS 2026 Insiders 的 cl 14.52 / 14.53 已实测能编本库并
 跑通这个例子（Debug 与 Release 都通过），前提是加 `/utf-8`；较早的修订会在只包本
 头文件的最小 TU 上因框架的急切实例化撞上 `C7752` 深实例化，细节见该节。
 
@@ -32,23 +35,23 @@ MSVC x64 既没有内联汇编，也没有可用的 naked 函数（`__declspec(n
 
 `meta_execution_context.hpp` 的核心由三部分组成，加上一个入口 trampoline：
 
-1. **`swap_context(from, to)`** —— 一段没有 prologue/epilogue 的汇编：
-   GCC/Clang/MinGW 下是 `naked` 内联汇编；MSVC 下 `meta_execution_context.hpp` 只声明
-   `extern "C"` 入口，实现在 `assemble/meta_execution_context_win64.asm`（MASM，ml64）
-   或 `assemble/meta_execution_context_win64.s`（GNU as，同一份语义）。
+1. **`swap_context(from, to)`** —— 一段没有 prologue/epilogue 的手写汇编，按目标
+   链接一个文件；头文件只声明入口（`meta_execution_context_swap`），不使用 naked：
+   - `assemble/meta_execution_context_sysv_x64.s`：Linux/Android x86-64（GNU as，AT&T）
+   - `assemble/meta_execution_context_aapcs64.s`：Linux/Android AArch64（GNU as，UAL）
+   - `assemble/meta_execution_context_win64.s`（GNU as）/ `.asm`（MASM）：Win64
+   各 ABI 的保存/恢复集合：
    - Win64：保存 `rbp`/`rbx`/`rsi`/`rdi`/`r12..r15` 和 `xmm6..xmm15`（XMM 在
      Win64 上是非易失的，漏了就是两台协程互相踩浮点寄存器）；
    - SysV：只有 `rbp`/`rbx`/`r12..r15` 六个，没有非易失 XMM。
-   - AArch64（AAPCS64）：GCC 会忽略 `__attribute__((naked))`（只给一条告警，照常
-     生成 prologue），所以这里的切换器是头文件内的文件级 `__asm__` 块，符号是
-     `weak` 的，多个 TU 各自包含互不冲突。保存 `x19..x29`、`d8..d15`、
-     `FPCR`/`FPSR` 和 SP，把调用的 LR 写进独立的 resume-PC 槽；恢复时用 `br` 跳该槽，
-     初始 trampoline 与普通 resume 走同一条路径。`x18` 是平台寄存器：槽存在，但
-     既不保存也不恢复。
-   - 同一份汇编文件还提供协作入口：`meta_execution_context_stack_pointer`（采样本调用
-     点 rsp）和 `meta_execution_context_read/write_mxcsr`、
-     `meta_execution_context_read/write_fpucw`（MXCSR / x87 控制字读写）。AArch64
-     没有这两个寄存器：同一组函数映射到 `FPCR`（取整模式、flush-to-zero）与 `FPSR`，
+   - AArch64（AAPCS64）：保存 `x19..x29`、`d8..d15`、`FPCR`/`FPSR` 和 SP，把调用的
+     LR 写进独立的 resume-PC 槽；恢复时用 `br` 跳该槽，初始 trampoline 与普通 resume
+     走同一条路径。`x18` 是平台寄存器：槽存在，但既不保存也不恢复。
+   - Win64 的汇编文件还提供协作入口：`meta_execution_context_stack_pointer`（采样
+     调用点 rsp）和 `meta_execution_context_read/write_mxcsr`、
+     `meta_execution_context_read/write_fpucw`（MXCSR / x87 控制字读写）。
+     SysV/AArch64 的这几个是头文件里的普通内联汇编函数，与 naked 无关；AArch64 没有
+     MXCSR/x87，同一组函数映射到 `FPCR`（取整模式、flush-to-zero）与 `FPSR`，
      帧里的槽位不变。
 2. **`stack_arena`** —— 从一整块内存里 bump 出协程栈，不逐栈回收。
    Win64 和 Linux 的自有 arena 在每块栈下方留保护页。
@@ -314,7 +317,8 @@ Win64 的 XMM6–15 也保存在同一个 FP 槽中。`swap_context` 直接使�
   `meta_abi_range` 钉在一起；变更 ABI 帧字段布局时，编译会及早失败。
 - `prepare_stack` 读创建者的 MXCSR / x87 CW、以及 smoke 测试逐项翻转 FP 模式，都走
   header 里的 `detail::read_mxcsr` / `read_fpucw` / `write_mxcsr` / `write_fpucw`：
-  GCC/Clang 是内联汇编，MSVC 落到同一汇编文件里的 `meta_execution_context_*` 入口。
+  Win64 落到汇编文件里的 `meta_execution_context_*` 入口（MSVC 与 MinGW 同一组符号），
+  SysV / AArch64 是 header 里的普通内联汇编函数（不依赖 naked）。
 
 ## stack_arena 与入口槽位
 
@@ -434,12 +438,12 @@ worker.resume();   // 跑完
 
 ## MSVC / Visual Studio
 
-MSVC x64 不支持内联汇编，`__declspec(naked)` 也只在 x86 上存在，所以头文件在
-`_MSC_VER` 下把六个底层入口声明成 `extern "C"`，实现放在
-`assemble/meta_execution_context_win64.asm`（MASM，ml64 用）。GCC/Clang/MinGW 默认
-仍走头文件里的内联版本（零依赖、header-only）；MinGW 想验证汇编文件这条路径时，
-定义 `META_EXECUTION_CONTEXT_EXTERNAL_ASM` 并一起编译
-`assemble/meta_execution_context_win64.s`（GNU as 版，与 MASM 版逐条对应）。
+MSVC x64 不支持内联汇编，`__declspec(naked)` 也只在 x86 上存在，而且 GCC 对
+`__attribute__((naked))` 的支持随目标/版本而变，所以 **所有平台的换栈入口都放在
+`assemble/` 里**：Win64 的六个底层入口声明成 `extern "C"`，MSVC 链接
+`assemble/meta_execution_context_win64.asm`（MASM，ml64 用），GCC/Clang/MinGW 链接
+同目录的 `assemble/meta_execution_context_win64.s`（GNU as，与 MASM 版逐条对应）。
+不再依赖任何编译器生成 naked 函数。
 
 **MSVC 目标必须加 `/utf-8`**：仓库源码是 UTF-8 中文注释，cl 在没有该选项时按代码页
 936 解析无 BOM 文件，会报 C4819，甚至在个别位置把紧跟注释的 `#include` 行吃掉。
@@ -528,23 +532,19 @@ MSVC 构建用 ml64。
 
 ## 验证
 
-GCC/Clang 默认走头文件内联汇编（header-only）：
+GCC/Clang（Linux/Android）构建：链接对应目标的那份 `.s`（x86-64 用
+`meta_execution_context_sysv_x64.s`，下面的 AArch64 命令用 `..._aapcs64.s`）：
 
 ```sh
 g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -O2 -I. \
-    examples/execution_context_smoke.cpp -o output/execution_context_smoke && \
+    examples/execution_context_smoke.cpp assemble/meta_execution_context_sysv_x64.s \
+    -o output/execution_context_smoke && \
     ./output/execution_context_smoke
 ```
 
-强制走外部汇编（同一份 `.s`；MSVC 构建走的就是这条路径）：
-
-```sh
-g++ -std=c++23 -Wall -Wextra -Werror -pedantic-errors -O2 -I. \
-    -DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM \
-    examples/execution_context_smoke.cpp assemble/meta_execution_context_win64.s \
-    -o output/execution_context_smoke_ext && \
-    ./output/execution_context_smoke_ext
-```
+Win64 的 GNU as 版 `.s` 与 MASM 版 `.asm` 逐条对应，构建方式见下一小节；下面 MSVC
+例子里也给出了用 clang 集成汇编器汇编 `.s` 的等价命令。外部汇编已经不是可选路径，
+而是所有平台的唯一路径。
 
 MSVC 工具集（cl + ml64；本机已实测，需先 `vcvars64.bat` 进入 VS 环境；clang-cl 的
 命令行见「MSVC / Visual Studio」）：
@@ -558,12 +558,13 @@ link /nologo /SUBSYSTEM:CONSOLE /OUT:execution_context_smoke.exe ^
 execution_context_smoke.exe
 ```
 
-AArch64（AAPCS64）用同一组命令编译，头文件会按 `__aarch64__` 选中文件级汇编块；
-GCC 的 AArch64 后端没有可用的 `naked`，但切换器仍是 header-only：
+AArch64（AAPCS64）用同一组命令编译，把汇编换成
+`assemble/meta_execution_context_aapcs64.s`：
 
 ```sh
 g++-16 -std=c++23 -Wall -Wextra -pedantic-errors -O2 -I. \
-    examples/execution_context_smoke.cpp -o output/execution_context_smoke && \
+    examples/execution_context_smoke.cpp assemble/meta_execution_context_aapcs64.s \
+    -o output/execution_context_smoke && \
     ./output/execution_context_smoke
 ```
 
@@ -601,7 +602,8 @@ g++ -std=c++23 -Wall -Wextra -pedantic-errors -O2 -I. \
     ./output/meta_abi_range_smoke
 ```
 
-本机（MinGW g++ 16.2 / clang++ llvm-mingw）实测输出：
+Win64 侧的历史实测数据（MinGW g++ 16.2 / clang++ llvm-mingw；当时走的是头文件内联
+版本，现在同一份语义由 `assemble/meta_execution_context_win64.s` 提供，构建时一起链接）：
 
 ```
 arena: 524352 bytes
@@ -624,9 +626,9 @@ execution_context_smoke: ok
 `meta_core64.hpp` 里既有的按位运算报 `-Wbitwise-instead-of-logical`，一并加
 `-Wno-bitwise-instead-of-logical` 即可通过。
 
-外部汇编路径（`-DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM` + `.s`）实测输出与上表一致，
-最后一行同样是 `execution_context_smoke: ok`。MSVC 侧（VS 2026 Insiders 环境）实测两
-条路：cl 14.53 + ml64（Debug 与 Release 都 ok），以及 clang 23.1.4 +
+上面三条命令各自链接对应目标的 `.s`；本机 aarch64 的实测输出与上表一致，最后一行
+同样是 `execution_context_smoke: ok`。MSVC 侧（VS 2026 Insiders 环境）实测
+cl 14.53 + ml64（Debug 与 Release 都 ok），以及 clang 23.1.4 +
 `--target=x86_64-pc-windows-msvc` 分别链接 ml64 汇编的 `.asm` 和 clang 集成汇编器
 汇编的 `.s`；`ml64` 对本仓库 `.asm` 的汇编本身也已实测通过。VS 工程本身也验证过：
 MASM 项 + C++ 一起构建，Debug 与 Release 跑出同样的 `execution_context_smoke: ok`。

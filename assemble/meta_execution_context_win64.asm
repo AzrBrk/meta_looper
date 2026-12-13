@@ -1,9 +1,9 @@
 ; assemble/meta_execution_context_win64.asm —— meta_execution_context 的 Win64 汇编（MASM / ml64）
 ;
 ; 为什么需要这个文件：MSVC x64 没有内联汇编，也没有可用的 naked 函数（__declspec(naked)
-; 只在 x86 上支持），所以 meta_execution_context.hpp 在 _MSC_VER 下把这些内联汇编
-; 声明成 extern "C"、实现放在这里。GCC/Clang 仍走头文件里的内联版本，两边逐条对应，
-; 语义必须完全一致：
+; 只在 x86 上支持），而且 GCC 对 __attribute__((naked)) 的支持随目标/版本而变。所以
+; Win64 的换栈/采样入口都声明成 extern "C"、实现放在汇编里：MSVC 用本文件（MASM），
+; MinGW/Clang 用同目录的 .s（GNU as）。两份逐条对应，语义必须完全一致：
 ;
 ;   * meta_execution_context_swap           —— 换栈（保存/恢复非易失状态 + rsp）
 ;   * meta_execution_context_stack_pointer  —— 读“调用点处”的 rsp（栈余量检查用）

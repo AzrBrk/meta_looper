@@ -268,8 +268,9 @@ S0/S1 为 X8/X9，S2–S11 为 X18–X27；FS0/FS1 为 F8/F9，FS2–FS11 为 F1
 在 x86-64 ELF 主机上额外运行一个**仅测试使用**的 SysV 切换器，实际换栈、
 yield、恢复局部变量并通过退出 trampoline 回到调度器；`meta_abi_range.hpp` 本身
 不提供切换函数，运行时换栈由 `meta_execution_context.hpp` 在 x86-64 Win64/SysV
-与 AArch64 AAPCS64 上提供（AArch64 的切换器按本文件的槽位布局写成文件级汇编，
-见 `meta_execution_context.md`）。其它 ABI 的布局检查不等于在目标硬件上验证了
+与 AArch64 AAPCS64 上提供；实际切换器按本文件的槽位布局写在各目标的
+`assemble/meta_execution_context_{sysv_x64,aapcs64,win64}.s`（Win64 MSVC 另有 `.asm`），
+见 `meta_execution_context.md`。其它 ABI 的布局检查不等于在目标硬件上验证了
 切换指令。
 
 Windows x64 这一侧由 `examples/abi_switch_smoke.cpp` 配

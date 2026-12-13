@@ -11,8 +11,8 @@
 #   * meta_execution_context_read_fpucw     fnstcw
 #   * meta_execution_context_write_fpucw    fldcw
 #
-# 语义与头文件里的内联版本逐条对应；GCC/Clang/MinGW 默认仍走内联（零成本），
-# 定义 META_EXECUTION_CONTEXT_EXTERNAL_ASM 时改成本文件，两边必须保持同步。
+# 语义与 SysV/AArch64 的 .s 文件逐条对应；Win64 的 GCC/Clang/MinGW 与 MSVC 都走
+# 外部汇编（MinGW 用本文件，MSVC 用同目录的 .asm），两边必须保持同步。
 #
 # 汇编器：GNU as（MinGW-W64 / clang 的 integrated assembler，COFF 目标）。
 # 符号属性用 COFF 的 .def <name>; .scl 2; .type 32; .endef（同 abi_switch_win64.s）。

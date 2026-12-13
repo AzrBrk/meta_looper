@@ -6,17 +6,21 @@
 //
 // One swap_context (callee-saved GPR/FP state + stack pointer), one
 // bump-allocated stack and an entry trampoline are all this needs - no
-// Boost.Context. GCC/Clang use a naked inline-asm swap_context and the header
-// stays header-only; MSVC x64 has neither inline asm nor naked functions, so
-// Win64 builds take the switch from
-// assemble/meta_execution_context_win64.{s,asm} (GNU as or MASM) and the
-// header only declares the entry points. AArch64 links through a small
-// file-scope asm block (GCC ignores __attribute__((naked)) there and still
-// emits a prologue), following the same meta_abi::aapcs64 frame. The
-// trade-off is that it is platform-locked: frame layout, callee-saved set,
-// entry alignment and exception unwinding are all bound to the ABI. x86-64
-// Win64/SysV and AArch64 AAPCS64 are implemented; every other target #errors
-// out instead of degrading silently.
+// Boost.Context. The context switch itself is hand-written assembly in
+// assemble/ - one file per ABI and never a naked function in this header,
+// because GCC honours __attribute__((naked)) on some targets and silently
+// ignores it on others (its AArch64 backend warns and still emits a prologue):
+//
+//   * x86-64 SysV  : assemble/meta_execution_context_sysv_x64.s
+//   * AArch64      : assemble/meta_execution_context_aapcs64.s
+//   * Win64 GNU as : assemble/meta_execution_context_win64.s
+//   * Win64 MASM   : assemble/meta_execution_context_win64.asm
+//
+// A build links exactly one of them for its target; the header only declares
+// the entry point. The trade-off is that it is platform-locked: frame layout,
+// callee-saved set, entry alignment and exception unwinding are all bound to
+// the ABI. x86-64 Win64/SysV and AArch64 AAPCS64 are implemented; every other
+// target #errors out instead of degrading silently.
 //
 // Fiber frames come from stack_arena (bump, never freed, whole-arena reset).
 // A bound entry uses one separate allocation for its callable and arguments.
@@ -78,15 +82,10 @@
 #include <unistd.h>
 #endif
 
-// MSVC has no GNU inline asm and no naked function on x64. When this macro is
-// defined (and whenever MSVC is used) the six low-level entry points below are
-// declared extern "C" and implemented in assemble/meta_execution_context_win64.s
-// (GNU as, AT&T) or assemble/meta_execution_context_win64.asm (MASM, for the
-// MSVC toolset). A build links exactly one of the two. GCC/Clang keep the
-// inline versions and stay header-only.
-#if defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && !defined(_WIN64)
-#error "meta_execution_context: external asm is only implemented for Win64"
-#endif
+// The switch is implemented in assemble/ (see the swap_context section below);
+// this header only declares the entry point and owns the ABI layout, the arena
+// and the fiber state machine. It never relies on a compiler-generated naked
+// function.
 #if defined(_MSC_VER) && !defined(_M_X64)
 #error "meta_execution_context: MSVC is only supported on x64"
 #endif
@@ -101,10 +100,11 @@
 #endif
 
 // AArch64 support is implemented for GCC and Clang only. MSVC ARM64 has no
-// GNU inline asm (and GCC's AArch64 backend ignores __attribute__((naked))),
-// so keep every AArch64 branch behind this one macro: x86-64 builds must not
-// see any of that code, and an unsupported ARM64 toolchain falls through to
-// the clear #error instead of mis-selecting a frame layout.
+// GNU inline asm (and GCC's AArch64 backend ignores __attribute__((naked)),
+// which is exactly why the switch lives in assemble/), so keep every AArch64
+// branch behind this one macro: x86-64 builds must not see any of that code,
+// and an unsupported ARM64 toolchain falls through to the clear #error instead
+// of mis-selecting a frame layout.
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #define META_EXECUTION_CONTEXT_AAPCS64 1
 #else
@@ -184,15 +184,25 @@ struct context {
 // The arguments are frame bases using meta_abi_range's fixed layout. The
 // current RSP is saved in the frame's SP slot; restoring a context loads its
 // nonvolatile registers and then returns through the saved stack address.
+//
+// The implementation lives in assemble/, never as a naked function in this
+// header: GCC honours __attribute__((naked)) on some targets/versions and
+// silently ignores it on others (AArch64 GCC warns and still emits a prologue),
+// so a compiler-generated prologue/epilogue would corrupt the switch.
+//
+//   * x86-64 SysV  : assemble/meta_execution_context_sysv_x64.s  (GNU as, AT&T)
+//   * AArch64      : assemble/meta_execution_context_aapcs64.s   (GNU as, UAL)
+//   * Win64 GNU as : assemble/meta_execution_context_win64.s
+//   * Win64 MASM   : assemble/meta_execution_context_win64.asm
+//
+// A build links exactly one of them for its target. Frame offsets are pinned by
+// the static_asserts above and in meta_abi_range; the call sites, the ABI
+// contract and the "exceptions never cross swap_context" rule are unchanged.
 // ---------------------------------------------------------------------------
-#if defined(_MSC_VER) || (defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && defined(_WIN64))
+#if defined(_WIN64)
 
-// MSVC x64 has neither GNU inline asm nor a naked function, so Win64 builds
-// take the switch from assemble/meta_execution_context_win64.s (GNU as, AT&T)
-// or assemble/meta_execution_context_win64.asm (MASM, ml64): only the entry
-// points are declared here with C linkage, the call sites stay the same.
-// Both files implement the identical contract - offsets are pinned by the
-// static_asserts above and in meta_abi_range.
+// Win64 also takes FP control access and stack sampling from the assembly file
+// (MSVC has no GNU inline asm; MinGW/Clang builds link win64.s).
 extern "C" {
 void meta_execution_context_swap(std::byte* from, std::byte* to) noexcept;
 void* meta_execution_context_stack_pointer() noexcept;
@@ -202,167 +212,27 @@ std::uint16_t meta_execution_context_read_fpucw() noexcept;
 void meta_execution_context_write_fpucw(std::uint16_t value) noexcept;
 }
 
+#else
+
+extern "C" void meta_execution_context_swap(std::byte* from,
+                                            std::byte* to) noexcept;
+
+#endif
+
 inline void swap_context(std::byte* from, std::byte* to) noexcept {
   meta_execution_context_swap(from, to);
 }
-
-#elif defined(_WIN64) && (defined(__GNUC__) || defined(__clang__))
-
-// Win64: xmm6..xmm15 are callee-saved. These offsets are pinned to win_x64.
-__attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
-                                                          std::byte* /*to*/) {
-  __asm__ volatile(
-      "movq %rbx, 224(%rcx)\n\t"
-      "movq %rbp, 232(%rcx)\n\t"
-      "movq %rdi, 240(%rcx)\n\t"
-      "movq %rsi, 248(%rcx)\n\t"
-      "movq %r12, 256(%rcx)\n\t"
-      "movq %r13, 264(%rcx)\n\t"
-      "movq %r14, 272(%rcx)\n\t"
-      "movq %r15, 280(%rcx)\n\t"
-      "movups %xmm6, 48(%rcx)\n\t"
-      "movups %xmm7, 64(%rcx)\n\t"
-      "movups %xmm8, 80(%rcx)\n\t"
-      "movups %xmm9, 96(%rcx)\n\t"
-      "movups %xmm10, 112(%rcx)\n\t"
-      "movups %xmm11, 128(%rcx)\n\t"
-      "movups %xmm12, 144(%rcx)\n\t"
-      "movups %xmm13, 160(%rcx)\n\t"
-      "movups %xmm14, 176(%rcx)\n\t"
-      "movups %xmm15, 192(%rcx)\n\t"
-      "stmxcsr 208(%rcx)\n\t"
-      "fnstcw 212(%rcx)\n\t"
-      "movq %rsp, 288(%rcx)\n\t"
-      "movq 288(%rdx), %rax\n\t"
-      "ldmxcsr 208(%rdx)\n\t"
-      "fldcw 212(%rdx)\n\t"
-      "movups 48(%rdx), %xmm6\n\t"
-      "movups 64(%rdx), %xmm7\n\t"
-      "movups 80(%rdx), %xmm8\n\t"
-      "movups 96(%rdx), %xmm9\n\t"
-      "movups 112(%rdx), %xmm10\n\t"
-      "movups 128(%rdx), %xmm11\n\t"
-      "movups 144(%rdx), %xmm12\n\t"
-      "movups 160(%rdx), %xmm13\n\t"
-      "movups 176(%rdx), %xmm14\n\t"
-      "movups 192(%rdx), %xmm15\n\t"
-      "movq 224(%rdx), %rbx\n\t"
-      "movq 232(%rdx), %rbp\n\t"
-      "movq 240(%rdx), %rdi\n\t"
-      "movq 248(%rdx), %rsi\n\t"
-      "movq 256(%rdx), %r12\n\t"
-      "movq 264(%rdx), %r13\n\t"
-      "movq 272(%rdx), %r14\n\t"
-      "movq 280(%rdx), %r15\n\t"
-      "movq %rax, %rsp\n\t"
-      "ret\n\t");
-}
-
-#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-
-// SysV AMD64: rdi = from, rsi = to; six callee-saved GPRs and no callee-saved
-// XMM. MXCSR control bits and the x87 control word are callee-saved as well.
-__attribute__((naked, noinline, used)) void swap_context(std::byte* /*from*/,
-                                                          std::byte* /*to*/) {
-  __asm__ volatile(
-      "movq %rbx, 32(%rdi)\n\t"
-      "movq %rbp, 40(%rdi)\n\t"
-      "movq %r12, 48(%rdi)\n\t"
-      "movq %r13, 56(%rdi)\n\t"
-      "movq %r14, 64(%rdi)\n\t"
-      "movq %r15, 72(%rdi)\n\t"
-      "stmxcsr 16(%rdi)\n\t"
-      "fnstcw 20(%rdi)\n\t"
-      "movq %rsp, 80(%rdi)\n\t"
-      "movq 80(%rsi), %rax\n\t"
-      "ldmxcsr 16(%rsi)\n\t"
-      "fldcw 20(%rsi)\n\t"
-      "movq 32(%rsi), %rbx\n\t"
-      "movq 40(%rsi), %rbp\n\t"
-      "movq 48(%rsi), %r12\n\t"
-      "movq 56(%rsi), %r13\n\t"
-      "movq 64(%rsi), %r14\n\t"
-      "movq 72(%rsi), %r15\n\t"
-      "movq %rax, %rsp\n\t"
-      "ret\n\t");
-}
-
-#elif META_EXECUTION_CONTEXT_AAPCS64
-
-// AAPCS64: x19..x29, x30, d8..d15 and FPCR/FPSR are the callee-saved state a
-// public call boundary carries. x18 is the platform register, so its slot in
-// the frame exists (aapcs64_gpr_state starts at x18) but it is neither saved
-// nor restored. Offsets follow meta_abi::aapcs64, pinned by the static_asserts
-// above: GPR block @0 (x18..x30), FP block @112 (d8..d15 at 112..175,
-// FPCR @176, FPSR @180), saved SP @192, resume PC @200.
-//
-// GCC on AArch64 ignores __attribute__((naked)) (it warns and still emits a
-// prologue/epilogue), so the switch is a file-scope asm function marked weak
-// to keep the header usable from several TUs. Clang would accept a naked
-// function, but sharing one form avoids a second, divergent copy. The LR of
-// the call is stored in the independent resume-PC slot; restoring always
-// jumps through it with `br`, so the initial entry trampoline and every later
-// resume take the same path (meta_abi_range.md §5, ARM/RISC-V link-register
-// ABIs).
-extern "C" void swap_context(std::byte* /*from*/, std::byte* /*to*/) noexcept;
-
-__asm__(
-    ".text\n"
-    ".p2align 2\n"
-    ".weak swap_context\n"
-    ".type swap_context, %function\n"
-    "swap_context:\n"
-    "stp x19, x20, [x0, #8]\n"
-    "stp x21, x22, [x0, #24]\n"
-    "stp x23, x24, [x0, #40]\n"
-    "stp x25, x26, [x0, #56]\n"
-    "stp x27, x28, [x0, #72]\n"
-    "str x29, [x0, #88]\n"
-    "str x30, [x0, #200]\n"
-    "stp d8, d9, [x0, #112]\n"
-    "stp d10, d11, [x0, #128]\n"
-    "stp d12, d13, [x0, #144]\n"
-    "stp d14, d15, [x0, #160]\n"
-    "mrs x2, fpcr\n"
-    "str w2, [x0, #176]\n"
-    "mrs x3, fpsr\n"
-    "str w3, [x0, #180]\n"
-    "mov x2, sp\n"
-    "str x2, [x0, #192]\n"
-    "ldr x16, [x1, #200]\n"
-    "ldp d8, d9, [x1, #112]\n"
-    "ldp d10, d11, [x1, #128]\n"
-    "ldp d12, d13, [x1, #144]\n"
-    "ldp d14, d15, [x1, #160]\n"
-    "ldr w2, [x1, #176]\n"
-    "msr fpcr, x2\n"
-    "ldr w2, [x1, #180]\n"
-    "msr fpsr, x2\n"
-    "ldp x19, x20, [x1, #8]\n"
-    "ldp x21, x22, [x1, #24]\n"
-    "ldp x23, x24, [x1, #40]\n"
-    "ldp x25, x26, [x1, #56]\n"
-    "ldp x27, x28, [x1, #72]\n"
-    "ldr x29, [x1, #88]\n"
-    "ldr x30, [x1, #96]\n"
-    "ldr x2, [x1, #192]\n"
-    "mov sp, x2\n"
-    "br x16\n"
-    ".size swap_context, .-swap_context\n");
-
-#else
-#error "meta_execution_context: only x86-64 Win64/SysV and AArch64 AAPCS64 context switching is implemented"
-#endif
 
 // ---------------------------------------------------------------------------
 // MXCSR / x87 control word access.
 //
 // prepare_stack seeds a fresh stack from the creator's FP control state, and
-// the smoke test flips FP modes per fiber. MSVC (and any external-asm build)
-// gets these from the assembly file; GNU builds keep the inline version and
-// stay header-only.
+// the smoke test flips FP modes per fiber. Win64 takes these from the assembly
+// file too (MSVC has no GNU inline asm; MinGW/Clang link win64.s); non-Win64
+// builds keep the inline asm below - ordinary functions that do not depend on
+// the naked attribute.
 // ---------------------------------------------------------------------------
-#if defined(_MSC_VER) || (defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && defined(_WIN64))
+#if defined(_WIN64)
 
 inline std::uint32_t read_mxcsr() noexcept {
   return meta_execution_context_read_mxcsr();
@@ -1337,7 +1207,7 @@ inline fiber_control* current_fiber() noexcept { return running_fiber; }
 // Current rsp. With always_inline this reads the caller's stack pointer,
 // which is how the smoke test proves a fiber really runs on its own stack.
 META_EXECUTION_ALWAYS_INLINE void* stack_pointer() noexcept {
-#if defined(_MSC_VER) || (defined(META_EXECUTION_CONTEXT_EXTERNAL_ASM) && defined(_WIN64))
+#if defined(_WIN64)
   // The asm entry point returns its caller's rsp: leaq 8(%rsp) at function
   // entry. With __forceinline / always_inline that is this inline site.
   return detail::meta_execution_context_stack_pointer();

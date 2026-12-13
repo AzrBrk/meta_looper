@@ -267,12 +267,15 @@
   `examples/window_series_smoke.cpp`、`examples/winapi_ui_smoke.cpp`、
   `examples/meta_abi_range_smoke.cpp`、`examples/abi_switch_smoke.cpp`、`examples/execution_context_smoke.cpp`、
   `examples/type_name_smoke.cpp`、`examples/pipe_smoke.cpp`、
-  `examples/fiber_socket_smoke.cpp`（Linux epoll，构建带 `-pthread`；其它平台编译为提示桩）。
+  `examples/fiber_socket_smoke.cpp`（Linux epoll，构建带 `-pthread`，并链接目标对应的
+  `assemble/meta_execution_context_*.s`；其它平台编译为提示桩）。
   `examples/abi_switch_smoke.cpp` 只在 Windows x64 上能编，且要一起链接
   `assemble/abi_switch_win64.s`（换栈器）与 `assemble/abi_switch_probe_win64.s`（测试探针）。
-  `examples/execution_context_smoke.cpp` 在 GCC/Clang 上零依赖；MSVC ABI 构建要把
-  `assemble/meta_execution_context_win64.asm` 按 MASM 项一起编译（GNU as 版是同目录的
-  `.s`，可用 `-DMETA_EXECUTION_CONTEXT_EXTERNAL_ASM` 在 MinGW 上验证同一条路径）。
+  `examples/execution_context_smoke.cpp` 的换栈实现在 `assemble/`：Linux/Android 构建
+  要一起编译 `assemble/meta_execution_context_sysv_x64.s`（x86-64）或
+  `assemble/meta_execution_context_aapcs64.s`（AArch64）；Win64 用
+  `assemble/meta_execution_context_win64.s`（GNU as）或 `.asm`（MASM）。头文件不再
+  使用 naked 函数。
   VS 2026 的 cl 14.52 / 14.53 已实测能编本库（`/std:c++latest` + `/utf-8`，Debug 与
   Release 都跑通；clang-cl 需 clang ≥ 22）；若换成旧修订再撞 `C7752` 深实例化，先查
   框架里是否又出现会被提前求值的 `static constexpr` 成员，不要靠加大 `/templateDepth`。
