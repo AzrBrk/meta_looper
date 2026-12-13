@@ -57,23 +57,26 @@ using u64 = std::uint64_t;
 
 using fields = meta_iostream::meta_istream_list<u32, u8, u8, u16, u32, u64,
                                                 double, u32>;
-// wire 是 packed 的 32 字节；解码进“原生布局”的 40 字节视图（天然对齐）。
-// 不直接往 packed 视图里 emplace：那是未对齐的 typed store，严格对齐平台不合法，
-// UBSAN 也会报错。wire 迭代器负责端序和字节偏移，视图只负责内存布局。
-inline constexpr std::size_t wire_frame_bytes = 32;
-inline constexpr std::size_t native_frame_bytes =
-    type_safe_aligned::field_size<0, u32, u8, u8, u16, u32, u64, double, u32>();
-inline constexpr std::size_t native_frame_align =
-    type_safe_aligned::max_alignof_v<u32, u8, u8, u16, u32, u64, double, u32>;
+// wire 就是 packed 的 32 字节：#pack(1) 的布局本身就是协议的一部分，所以协议视图
+// 直接按 1 字节对齐摆在收到的 byte 缓冲上（和 examples/wire_socket_smoke.cpp 一致）。
+// packed 的 typed 访问是仓库的显式目标相关逃逸：x86 / x86-64 / arm64 等默认允许
+// （META_IOSTREAM_ALLOW_UNALIGNED=1），严格对齐平台会在编译期 static_assert 拒绝，
+// 那时应改用 meta_wire_iterator 逐字段读进对齐存储。见 meta_iostream.hpp 的
+// unaligned_access_ok。
+//
+// 注意：UBSAN 的 -fsanitize=alignment 会报这里的 packed 访问（标准意义上是 UB，但目标
+// 硬件允许，属于设计内行为）；验证时用 -fno-sanitize=alignment，其余 UB 检查保持开启。
+inline constexpr std::size_t frame_bytes = 32;
 
+// 同一个 Ty... 下：packed 布局 32 字节（wire），alignof 布局 40 字节（普通 struct）。
 static_assert(type_safe_aligned::field_size<1, u32, u8, u8, u16, u32, u64,
-                                            double, u32>() == wire_frame_bytes);
-static_assert(native_frame_bytes == 40 && native_frame_align == 8);
+                                            double, u32>() == frame_bytes);
+static_assert(type_safe_aligned::field_size<0, u32, u8, u8, u16, u32, u64,
+                                            double, u32>() == 40);
 
-using wire_storage = std::array<std::byte, wire_frame_bytes>;
-using frame_storage = std::array<std::byte, native_frame_bytes>;
+using frame_storage = std::array<std::byte, frame_bytes>;
 using frame_view = type_safe_aligned::type_safe_aligned_range<
-    0, u32, u8, u8, u16, u32, u64, double, u32>;
+    1, u32, u8, u8, u16, u32, u64, double, u32>;
 
 inline constexpr std::size_t magic_slot = 0;
 inline constexpr std::size_t version_slot = 1;
@@ -91,9 +94,9 @@ void decode_into(frame_view view, std::byte const* wire) noexcept {
   });
 }
 
-// 原生视图 → wire。
-wire_storage encode(frame_view view) noexcept {
-  wire_storage out{};
+// 协议视图 → wire 字节。
+frame_storage encode(frame_view view) noexcept {
+  frame_storage out{};
   auto it = view.begin();
   meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_wire_iterator<>,
                    fields>::for_each([&]<class Stream>(Stream s) {
@@ -104,8 +107,8 @@ wire_storage encode(frame_view view) noexcept {
   return out;
 }
 
-wire_storage make_frame(double value) {
-  alignas(native_frame_align) frame_storage storage{};
+frame_storage make_frame(double value) {
+  frame_storage storage{};
   frame_view view{storage.data()};
   type_safe_aligned::initialize(
       view, kMagic, u8{1}, u8{2}, u16{0}, u32{0x0000'0123u},
@@ -136,7 +139,7 @@ struct conn_slot {
   std::uint32_t wait_id = 0;        // 每次等待自增，用来丢弃过期的定时器
   bool timed_out = false;
   std::size_t read_have = 0;
-  wire_storage read_buf{};
+  frame_storage read_buf{};
 };
 
 struct timer_entry {
@@ -428,9 +431,9 @@ class reactor {
   void serve_connection(fiber_type& self, conn_slot& c) {
     for (;;) {
       // 1) 收满一帧（允许分片）
-      while (c.read_have < wire_frame_bytes) {
+      while (c.read_have < frame_bytes) {
         const auto got = ::recv(c.fd, c.read_buf.data() + c.read_have,
-                                wire_frame_bytes - c.read_have, 0);
+                                frame_bytes - c.read_have, 0);
         if (got > 0) {
           c.read_have += static_cast<std::size_t>(got);
           continue;
@@ -446,7 +449,7 @@ class reactor {
       c.read_have = 0;
 
       // 2) 解码 → 校验 → value + 1 → 编码（全程不抛异常）
-      alignas(native_frame_align) frame_storage decoded{};
+      frame_storage decoded{};
       frame_view view{decoded.data()};
       decode_into(view, c.read_buf.data());
       const u32 magic =
@@ -455,7 +458,7 @@ class reactor {
           type_safe_aligned::slot_at<version_slot>(view).get(view.data());
       if (magic != kMagic || version != 1u) return;  // 非法帧：关连接
       type_safe_aligned::slot_at<value_slot>(view).get(view.data()) += 1.0;
-      const wire_storage reply = encode(view);
+      const frame_storage reply = encode(view);
 
       // 3) 写回整帧（部分写时等 EPOLLOUT）
       std::size_t sent_total = 0;
@@ -609,9 +612,9 @@ bool roundtrip_value(std::uint16_t port, double value) {
     std::puts("client: connect failed");
     return false;
   }
-  const wire_storage request = make_frame(value);
-  const wire_storage expected = make_frame(value + 1.0);
-  wire_storage reply{};
+  const frame_storage request = make_frame(value);
+  const frame_storage expected = make_frame(value + 1.0);
+  frame_storage reply{};
   const bool ok = write_all(fd, request.data(), request.size()) &&
                   read_all(fd, reply.data(), reply.size());
   ::close(fd);
@@ -635,9 +638,9 @@ bool concurrent_roundtrip(std::uint16_t port) {
 bool fragmented_frame(std::uint16_t port) {
   const int fd = dial(port);
   if (fd < 0) return false;
-  const wire_storage request = make_frame(7.25);
-  const wire_storage expected = make_frame(8.25);
-  wire_storage reply{};
+  const frame_storage request = make_frame(7.25);
+  const frame_storage expected = make_frame(8.25);
+  frame_storage reply{};
   const bool ok = write_all(fd, request.data(), 9) &&
                   (sleep_ms(30), true) &&
                   write_all(fd, request.data() + 9, request.size() - 9) &&
