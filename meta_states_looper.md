@@ -40,7 +40,7 @@
 | 2 | `G_CALL_GENERATOR` | 在窗口①之后推进 |
 | 3 | `G_NOT_SKIP` | `OBS`，允许观察回调 |
 | 4 | `G_FINISH` | 截断本轮后续窗口，不等于停止循环 |
-| 5 | `G_FORWARD` | 保持生成器到接收器的方向；窗口③清掉且继续时，下一轮交换两者 |
+| 5 | `G_FORWARD` | 提交本窗口观察对象的产物，供 `for_each` / `for_each_void` 累积；不交换对象 |
 | 6 | `G_INITIALIZE` | 在执行点用初始化替代推进或接收 |
 | 7 | `G_CONSUME` | `for_each_forward` 本轮是否消耗当前参数 |
 
@@ -55,7 +55,7 @@
 ## 4. 默认条件种子
 
 引擎从 `POS = 0`、窗口 0、双空计时器和 `meta_core64::gates::defaults` 开始。
-默认门位为 `CONT | REC | GEN | OBS | FWD | CONSUME`，没有 `FINISH` 或 `INIT`。
+默认门位为 `CONT | REC | GEN | OBS | CONSUME`，没有 `FWD`、`FINISH` 或 `INIT`。
 条件的 `Seed` 只初始化 `U`；正常窗口的 `MAIL` 从 `NOP` 开始，除非本轮有预置门位。
 默认流条件的种子为 `u64{0}`。
 
@@ -143,6 +143,13 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
   打开时即使该轮不回调也消耗实参；关闭时下一轮继续使用同一实参。
   不握手的窗口仍使用预置指令结算出的有效门位，跨 chunk 不会额外改变这些位。
   实参耗尽会截断转发回调，不是无限生成器的终止条件。
+- `G_FORWARD` 不改变回调是否执行。每轮最多提交一个产物，取最后一个有效门位含 `FWD` 的窗口
+  对象 `Obj`（见 §1）；握手中先开后清不算，未执行的窗口不参与。门位不延续，提交的产物
+  类型在这次遍历中持续累积，包括未触发回调的轮次和跨 chunk 的情况。
+- `for_each` / `for_each_void` 的每次实际回调都在原有实参之后，按提交顺序追加截至本轮的
+  所有 `meta_produce_t<Obj>{}`。第一次提交前不追加；每次回调重新构造这些实参，不保留
+  运行期实例。每次独立遍历从空开始。`for_each_forward` / `for_each_forward_void` 和 pipe
+  回调不追加这些参数。
 
 两种入口均用 `decltype(auto)` 返回最后一次实际回调的结果；没有回调时返回 `void`。
 `for_each_void` / `for_each_forward_void` 要求回调返回 `void`，无需为定位最后一个回调而前瞻。
@@ -198,7 +205,7 @@ pipe 的观察和参数消费另见 §18。
 
 `G_FINISH` 截断后续窗口的握手，而不是直接结束整个循环。窗口①置位也会阻止本轮
 推进或初始化生成器；窗口②置位会跳过接收；窗口③置位仍可接收，但跳过窗口④。
-回调和参数消费仍按 §9，轮尾依旧记账一次并清掉 `FINISH` 与 `FWD`。
+回调和参数消费仍按 §9，截断窗口也可以置 `FWD`。轮尾依旧记账一次并清掉一次性门位。
 如果只清 `CONT`，引擎会锁存停止决定，但不等于立即截断后续条件握手。
 
 ## 12.5 f_delay_gates：把门位脉冲预置到指定窗口
@@ -236,7 +243,8 @@ A12    next_round     0 = 本轮；1 = 下一轮
 | 之后又发一条 | 覆盖待用槽里那条（一轮只保留一条） |
 
 `keep = 0` 时，待用指令在"首次生效的那个窗口"之后立即清掉；`keep = 1` 时一直覆盖到
-窗口 3。这个待用槽不跨轮。
+窗口 3，但 `FWD` 只在首次生效的窗口应用；之后保留的预置门位不再包含 `FWD`。
+这个待用槽不跨轮。
 
 跨轮指令不改变发出窗口的门位，也不覆盖本轮的待用槽。若本轮继续，最后一条接受的
 跨轮指令经 `U.MAIL` 带到下一轮，届时按本轮指令解释；不自动续到第三轮。
@@ -272,8 +280,7 @@ A12    next_round     0 = 本轮；1 = 下一轮
 - `communicate = 0` 跳过的不只是用户 Fn，还有**该窗口的流规则**：`stream_cond64` 在
   `post_gen` 判 `eol`、在窗口 3 判停流，被预置关掉就都不会跑。需要这些规则时留
   `communicate = 1`。
-- 门位是**完整脉冲**：`FWD` 在轮尾一次性消费、`CONT` 是总闸，不会因为"上一窗口是它们"
-  就自动保留。和 `ops::skip()` 必须显式重发 `FWD` 是同一个道理。
+- `FWD` 是一次性脉冲。若要在后续窗口选取新的产物，必须在该窗口重新置位。
 - 先前的 halt（窗口 0/1 清了 `CONT`）仍然优先：预置的门位同样要过 `mask1`/`mask2`。
 - 条件要发出**一致**的 delay 字：`communicate` 靠"同一条请求重复"（`isa::key_of`）
   收敛，每轮都产生同一条指令就不会多花往返。
@@ -291,7 +298,7 @@ struct no_receive_this_round {
       ? meta_stream64::ops::delay_gates(
             U, meta_states::pre_rec_exec,
             static_cast<u8>(G_CONTINUE | G_CALL_GENERATOR | G_NOT_SKIP |
-                            G_FORWARD | G_CONSUME),
+                            G_CONSUME),
             /*keep=*/false, /*communicate=*/false)
       : U;   // 其它窗口没有新指令（返回原字即收敛）
 };
@@ -340,6 +347,26 @@ int main() {
 检查耗尽（包括 `meta_break_signal`），而不是再推进已经耗尽的对象。
 
 `USER` 的相对 bits 32..39（`U` 的 bits 48..55）由流包装器保留；用户 Fn 写入会被恢复。
+为窗口条件分配自己的字段时，可用 `meta_stream64::balloc<T>(occupied_bits_mask, scope)`：
+
+```cpp
+#include "meta_stream64.hpp"
+#include <bit>
+
+using namespace meta_stream64;
+constexpr u64 count_mask = balloc<u8>(0, bit_scope::pipe);
+constexpr u64 ready_mask = balloc<bool>(count_mask, bit_scope::pipe);
+constexpr auto count_shift = std::countr_zero(count_mask);
+```
+
+掩码及 `count_shift` 都使用**完整 U 字**的位号。`balloc` 在编译期从低位开始寻找一段连续
+空位，宽度为无符号整数 `T` 的值位数（`bool` 为 1 位），返回字段掩码。每次分配应把之前的
+所有字段掩码 OR 后传为 `occupied_bits_mask`。MAIL 和 stream 保留位自动排除；
+默认 `bit_scope::stream` 可使用 pipe 专用位，`bit_scope::pipe` 则额外排除 pipe 的
+upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效时编译报错。
+
+此接口针对用户窗口 Fn。`stream_cond64<unchanged>` 的整轮快路径可能使用 `USER` 相对
+bits 0..31 保存结束位置，不能用默认条件的快路径长期保存这些位置中的自定义状态。
 省略条件的 `stream_run` 预先放入下表的类型事实，`run<stream_states_co<>, ...>` 默认不预填，
 窗口①可补记无源位：
 

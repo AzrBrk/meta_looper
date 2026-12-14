@@ -4,6 +4,7 @@
 #include "meta_ios.hpp"
 #include "type_safe_aligned_iterator.hpp"
 
+#include <array>
 #include <type_traits>
 
 using namespace meta_core64;
@@ -11,34 +12,87 @@ using namespace meta_loop64;
 using namespace meta_iostream;
 using namespace meta_stream64;
 
-// ---------- G_FORWARD：pre_rec 关掉方向位，下一轮 Gen/Rec 角色互换 ----------
-struct no_fwd {
+using gen2 = index_sequence_istream<2>;
+
+template <int N>
+using number = std::integral_constant<int, N>;
+
+struct increment {
+  template <class T, class...>
+  using apply = number<T::value + 1>;
+};
+
+struct receiver_product {
+  template <class T>
+  using apply = number<T::value + 100>;
+};
+
+struct forward_windows {
   template <u8 W, u64 L, u64 U, class Obj>
   static constexpr u64 value = [] {
-    u64 w = ops::yield(U);
-    if constexpr (W == 2) w = ops::set_gates(w, 0, gates::fwd);
-    return w;
+    constexpr auto pos = lw::pos_v(L);
+    if constexpr (pos == 10)
+      return ops::stop(U);
+    else if constexpr (pos == 8 && W == 0)
+      return ops::set_gates(U, gates::fwd, 0);
+    else if constexpr (pos == 8 && W == 3)
+      return ops::with_obs(U, false);
+    else if constexpr (pos == 6 && W == 0)
+      return ops::delay_gates(U, 1, gates::defaults | gates::fwd, false, true);
+    else if constexpr (pos == 6 && W == 1)
+      return (isa::ack_mirror(uw::mail_v(U)) & gates::fwd) ? ops::yield(U) : U;
+    else if constexpr (pos == 7 && W == 1)
+      return ops::set_gates(U, gates::fwd | gates::finish, 0);
+    else if constexpr (pos == 7 && W > 1)
+      static_assert(W < 2, "FINISH must truncate the later windows");
+    else if constexpr (pos == 1 && W == 1)
+      return ops::timer(U, 1, 6); // Timer-only requests must not inherit FWD.
+    else if constexpr (pos == u32{W} + 1 || (pos == 5 && (W == 0 || W == 2)))
+      return ops::set_gates(U, gates::fwd, 0);
+    else
+      return U;
   }();
 };
 
-using gen2 = index_sequence_istream<2>;
-using S_fwd = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
-                    gen2, stream_cond64<no_fwd>>;
+consteval bool forward_products() {
+  using receiver = meta_objects::meta_ret_object<number<20>, increment, receiver_product>;
+  using generator = meta_objects::meta_object<number<10>, increment>;
+  using R = meta_states::run<window_condition<0, forward_windows>, receiver, generator>;
+  int calls = 0;
+  auto check = [&]<class Stream, class... Products>(Stream, int& sum, int scale,
+                                                   Products&&...) -> int& {
+    constexpr auto pos = Stream{}.index();
+    static_assert(pos != 8, "G_FORWARD must not enable observation");
+    constexpr std::size_t counts[] = {0, 1, 2, 3, 4, 5, 5, 6, 0, 7};
+    constexpr int submitted[] = {0, 11, 13, 123, 125, 125, 18, 18};
+    static_assert(sizeof...(Products) == counts[pos]);
+    constexpr std::array actual{0, Products::value...};
+    static_assert([](auto values, const auto& expected) {
+      for (std::size_t i = 0; i < values.size(); ++i)
+        if (values[i] != expected[i]) return false;
+      return true;
+    }(actual, submitted));
+    ((sum += Products::value * scale), ...);
+    static_assert((lw::gates_v(Stream::states::L) & gates::fwd) == 0);
+    ++calls;
+    return sum;
+  };
+  int sum = 0;
+  auto& result = R::for_each(check, sum, 2);
+  if (&result != &sum || calls != 9 || sum != 4192) return false;
+  R::for_each_void([&](auto stage, int& sum, int scale, auto&&... products) {
+    (void)check(stage, sum, scale, std::forward<decltype(products)>(products)...);
+  }, sum, 1);
+  if (calls != 18 || sum != 6288) return false;
 
-// gen 推进后的类型
-using gen_advanced = meta_invoke<gen2>;
-
-// 这个条件每轮都清 fwd，所以第 0 轮就互换：
-//   next::rec = 本轮的 gen，next::gen = 本轮的 rec
-// 第 0 轮是 generator delay（GEN 不推进），所以 gen1 仍是 gen2 本身。
-using st0 = step<S_fwd>;
-static_assert(st0::swap_);   // fwd 被清，且本轮继续
-static_assert(std::is_same_v<typename st0::next::rec, typename st0::gen1>);
-static_assert(std::is_same_v<typename st0::next::gen, typename st0::rec1>);
-static_assert(std::is_same_v<typename st0::gen1, gen2>);
-
-// ---------- G_FORWARD 一次性：下一轮状态里方向位被清掉 ----------
-static_assert((lw::gates_v(st0::next::L) & gates::fwd) == 0);
+  auto forward_result = R::for_each_forward([](auto, int value) { return value; },
+                                            1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+  int consumed = 0;
+  R::for_each_forward_void([&](auto, int value) { consumed += value; },
+                           1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+  return forward_result == 10 && consumed == 46;
+}
+static_assert(forward_products());
 
 // ---------- G_FINISH：pre_gen 置位，本轮到此为止 ----------
 struct finish_at_pre_gen {

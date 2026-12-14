@@ -210,22 +210,21 @@ runtime wrapper around it.
   position. Extra gates belong in `stream_states_co<Fn>` (see
   `examples/print.hpp`); do not wrap this in another runtime helper.
 
-The call path is driven by the layout the iteration produces:
+The call path calculates the complete layout incrementally up to the selected
+stage's last argument:
 
-- Every cell address is already the aligned iterator's product
-  (`seek_to<offset, slot>`), so no `slot<I>` lookup is regenerated. The iterator
-  resumes from the cell before the stage, advances to the stage start and then
-  walks cell by cell.
-- The receiver collects one seek (offset + slot type) per round into an
-  `exp_list`.
-- `this_list::length` is the position of the current parameter inside the
-  stage: it selects the declared `Parameter` and pairs it with the cursor into
-  a `call_slot`.
-- The collected `exp_list<call_slot<...>...>` is spread to `std::invoke` in one
-  go.
+- A `meta_aligned_iterator<>` receives the flattened slot types one at a time,
+  calculating each cursor from the preceding slot without a nested offset
+  stream or a separate cursor lookup.
+- The condition uses the stage's fixed start and end positions to submit only
+  its cursors via `G_FORWARD`. The looper retains them in order, including
+  across chunk boundaries, and opens `OBS` only on the last slot.
+- The final `for_each` callback pairs the accumulated cursors with the declared
+  parameter pack, reads each slot with `call_argument`, and calls `std::invoke`
+  directly. Reference and move-only parameter behavior stays unchanged.
+- A stage without parameters calls its function directly.
 
-No `starts[Index] + k` arithmetic and no `std::index_sequence` appear anywhere,
-so the `series<...>` class name carries no `index_sequence<Stage...>` and only
+The `series<...>` class name carries no `std::index_sequence` and only
 instantiates on `Storage`, the parameter list and the function list.
 
 ## Importing Bound Components

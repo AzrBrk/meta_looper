@@ -210,7 +210,7 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
 | A2 | `GEN` | 生成器推进 | `G_CALL_GENERATOR` |
 | A3 | `OBS` | 本轮可观察（`for_each` 回调） | **`G_NOT_SKIP` 取反** |
 | A4 | `FINISH` | 本轮提前收尾 | `G_FINISH` |
-| A5 | `FWD` | 交换方向 | `G_FORWARD` |
+| A5 | `FWD` | 一次性提交窗口对象产物，供普通观察回调累积 | `G_FORWARD` |
 | A6 | `INIT` | 走初始化分支 | `G_INITIALIZE` |
 | A7 | `CONSUME` | 消费一个实参 | `G_CONSUME` |
 
@@ -338,8 +338,8 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
   跨轮请求经 `U.MAIL` 带到下一轮；开始时清掉 `next_round` 位，到达 `stage` 再应用，
   不自动续到第三轮。
 
-门位字节是**完整脉冲**：`FWD`（单向，轮尾消费）、`CONT`（总闸）不会自动继承，
-与 `ops::skip()` 必须显式重发 `FWD` 同理。`communicate = 0` 跳过的不仅是用户 Fn，
+`FWD` 默认关闭，不继承到下一窗口；`keep = 1` 的预置也只在首次生效的窗口应用 `FWD`，
+其余门位照常保留。`communicate = 0` 跳过的不仅是用户 Fn，
 还有该窗口的流规则（`stream_cond64` 的 `eol` / 计时器判定）；需要它们就保留
 `communicate = 1`。
 

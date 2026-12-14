@@ -54,6 +54,26 @@ struct argument_condition {
   }();
 };
 
+template <std::size_t Begin, std::size_t End>
+struct call_condition {
+  template <meta_core64::u8 Window, meta_core64::u64 L, meta_core64::u64 U,
+            meta_objects::meta_object_t Obj>
+  static constexpr meta_core64::u64 value = [] {
+    constexpr auto pos = meta_core64::lw::pos_v(L);
+    if constexpr (Window == meta_states::pre_gen_exec && pos >= End) {
+      return meta_stream64::ops::stop(U);
+    } else if constexpr (Window == meta_states::post_rec_exec) {
+      constexpr auto gates = static_cast<meta_core64::u8>(
+          (meta_core64::gates::defaults & ~meta_core64::gates::obs) |
+          (pos >= Begin && pos < End ? meta_core64::gates::fwd : 0) |
+          (pos + 1 == End ? meta_core64::gates::obs : 0));
+      return meta_stream64::ops::gates(U, gates);
+    } else {
+      return meta_stream64::ops::yield(U);
+    }
+  }();
+};
+
 template <std::size_t Index, class... Args>
 decltype(auto) select_argument(Args&&... args) {
   return meta_states::run<
@@ -471,67 +491,10 @@ class series<Storage, exp_list<P...>, F...> {
       meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
       meta_iostream::index_sequence_istream<sizeof...(F) - Begin>>;
 
-  // One call: let the aligned iterator walk the layout it built itself.
-  // Every cell address is already the iterator's product (seek_to<offset,
-  // slot>), so no slot<I> lookup is regenerated:
-  //   - the iterator resumes from the cell before this stage, advances to the
-  //     stage start and then walks cell by cell;
-  //   - the receiver collects one seek (offset + slot type) per round into an
-  //     exp_list;
-  //   - this_list::length is the position of the current parameter inside the
-  //     stage; it selects the declared Parameter and pairs it with the cursor
-  //     into a call_slot;
-  //   - the accumulated exp_list<call_slot<...>...> is spread to std::invoke in
-  //     one go.
-  // No starts[Index] + k and no std::index_sequence anywhere.
-  // Rationale: README section "meta_static_function_series.hpp".
-  template <class Parameter, class Seek>
-  struct call_slot {
-    static decltype(auto) get(std::byte* base) {
-      return detail::call_argument<Parameter>(Seek{}.get(base));
-    }
-  };
-
-  template <class Parameters>
-  struct collect_call_slot {
-    // this_list::length is the number of cells collected so far, i.e. this
-    // parameter's index inside the stage.
-    template <class this_list, class Seek>
-    using apply = call_slot<exp_select<this_list::length, Parameters>, Seek>;
-  };
-
-  // Iterator state just before the stage start: the layout cursor (seek_to) is
-  // itself the iterator product, and starts[Index] - 1 is the previous cell.
-  // starts[Index] == 0 means the stage begins the layout, so an uninitialized
-  // iterator is used and the first round initializes at offset 0.
-  template <std::size_t Index>
-  using stage_iterator = typename decltype([] {
-    if constexpr (starts[Index] == 0) {
-      return std::type_identity<meta_iostream::meta_aligned_iterator<>>{};
-    } else {
-      return std::type_identity<
-          typename meta_iostream::meta_aligned_iterator<>::template meta_set<
-              typename layout::template cursor<starts[Index] - 1>>>{};
-    }
-  }())::type;
-
-  template <std::size_t Index, class... Parameter>
-  using call_slots = typename meta_ios::meta_pipe<
-      meta_iostream::meta_istream_list<detail::slot_type_t<Parameter>...>>
-      ::template all_to<stage_iterator<Index>>
-      ::template run<meta_iostream::meta_transform_ostream<
-          exp_list<>, collect_call_slot<exp_list<Parameter...>>>>
-      ::type::to_t;
-
   template <std::size_t Index>
   decltype(auto) callable_at() {
     return typename callable_layout::template cursor<Index>{}.get(
         storage_.callables());
-  }
-
-  template <std::size_t Index, class... Slot>
-  decltype(auto) invoke_slots(std::byte* base, exp_list<Slot...>) {
-    return std::invoke(callable_at<Index>(), Slot::get(base)...);
   }
 
   template <std::size_t Index, class... Parameter>
@@ -539,8 +502,15 @@ class series<Storage, exp_list<P...>, F...> {
     if constexpr (sizeof...(Parameter) == 0) {
       return std::invoke(callable_at<Index>());
     } else {
-      std::byte* base = storage_.arguments();
-      return invoke_slots<Index>(base, call_slots<Index, Parameter...>{});
+      using call_walk = meta_states::run<
+          meta_ios::stream_states_co<call_condition<starts[Index], starts[Index + 1]>>,
+          meta_iostream::meta_aligned_iterator<>,
+          meta_iostream::meta_istream_list<detail::slot_type_t<P>...>>;
+      return call_walk::for_each([this](auto, auto... cursor) -> decltype(auto) {
+        return std::invoke(
+            callable_at<Index>(),
+            detail::call_argument<Parameter>(cursor.get(storage_.arguments()))...);
+      });
     }
   }
 

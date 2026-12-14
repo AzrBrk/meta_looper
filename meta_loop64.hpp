@@ -146,8 +146,13 @@ constexpr u16 delay_seed(u16 mail, bool has_delay, u8 window) noexcept {
 // rest of the round. A stage that already passed therefore applies at the
 // staging window and is not carried on.
 constexpr u16 next_delay_mail(u16 staged_mail, bool staged,
-                              u16 pending) noexcept {
-  return meta_core64::select16(staged, staged_mail, pending);
+                              u16 pending, u8 window) noexcept {
+  const u16 mail = meta_core64::select16(staged, staged_mail, pending);
+  // keep still applies the other gates, but FWD pulses only on first coverage.
+  constexpr u16 fwd_mask =
+      isa::encode(isa::f_nop, u16{gates::fwd} << isa::dg_gates_shift);
+  return static_cast<u16>(mail & ~meta_core64::select16(
+      delay_fires(mail, isa::is_delay(mail), window), fwd_mask, u16{0}));
 }
 constexpr bool next_delay_has(u16 mail, bool staged, bool has_pending,
                               u8 window) noexcept {
@@ -186,6 +191,10 @@ constexpr u64 stage_next_round(u64 word, u64 request, bool negotiated) noexcept 
 constexpr bool staged_local_delay(u64 request, bool negotiated) noexcept {
   const u16 mail = uw::mail_v(request);
   return negotiated && isa::is_delay(mail) && !isa::delay_next_round(mail);
+}
+
+constexpr u64 begin_window(u64 looper, u8 window) noexcept {
+  return lw::with_window(looper & ~(u64{gates::fwd} << lw::gates_shift), window);
 }
 
 constexpr u64 finish_round(u64 looper, u8 final_g) noexcept {
@@ -268,7 +277,7 @@ struct step {
   static constexpr u16 delay0 = round_delay<S>;
   static constexpr bool has_delay0 = isa::is_delay(delay0);
   static constexpr u16 seed0 = delay_seed(delay0, has_delay0, 0);
-  static constexpr u64 L0 = lw::with_window(S::L, 0);
+  static constexpr u64 L0 = begin_window(S::L, 0);
   static constexpr u64 U0 = uw::with_mail(round_entry_word<S>, seed0);
   using w0 = window_exchange<true, delay_negotiates(delay0, has_delay0, 0),
                              0, seed0, L0, U0, typename S::gen, cond>;
@@ -281,7 +290,7 @@ struct step {
   // for its stage window, or when `keep` extends it to the rest of the round.
   static constexpr bool staged0 = staged_local_delay(w0::request, w0::staged);
   static constexpr u16 delay1 = next_delay_mail(uw::mail_v(w0::request), staged0,
-                                                delay0);
+                                                delay0, 0);
   static constexpr bool has_delay1 =
       next_delay_has(delay1, staged0, has_delay0, 0);
 
@@ -298,7 +307,7 @@ struct step {
   // window 1: post_gen sees the advanced generator; skipped when window 0
   // finished the round. A pending delay may also suppress its handshake.
   static constexpr u16 seed1 = delay_seed(delay1, has_delay1, 1);
-  static constexpr u64 L1 = lw::with_window(L0a, 1);
+  static constexpr u64 L1 = begin_window(L0a, 1);
   static constexpr u64 U1 = uw::with_mail(R0, seed1);
   using w1 = window_exchange<!fin0, delay_negotiates(delay1, has_delay1, 1), 1,
                              seed1, L1, U1, gen1, cond>;
@@ -309,21 +318,21 @@ struct step {
   static constexpr bool enter2 = enter1 && !fin1;
   // A halt (window 0/1 dropped CONT) is latched: later windows must not re-open
   // it, so their stop bits are cleared.
-  static constexpr bool halt1 = !enter2 || (g1_raw & gates::cont) == 0;
+  static constexpr bool halt1 = !enter1 || (g1_raw & gates::cont) == 0;
   static constexpr u8 mask1 =
       static_cast<u8>(~meta_core64::select8(halt1, gates::stop_mask, u8{0}));
   static constexpr u8 g1 = static_cast<u8>(g1_raw & mask1);
 
   static constexpr bool staged1 = staged_local_delay(w1::request, w1::staged);
   static constexpr u16 delay2 =
-      next_delay_mail(uw::mail_v(w1::request), staged1, delay1);
+      next_delay_mail(uw::mail_v(w1::request), staged1, delay1, 1);
   static constexpr bool has_delay2 =
       next_delay_has(delay2, staged1, has_delay1, 1);
 
   // window 2: pre_rec sees the receiver, and its gates decide the receive;
   // skipped when window 0 or 1 finished the round.
   static constexpr u16 seed2 = delay_seed(delay2, has_delay2, 2);
-  static constexpr u64 L2 = lw::with_window(L1a, 2);
+  static constexpr u64 L2 = begin_window(L1a, 2);
   static constexpr u64 U2 = uw::with_mail(R1, seed2);
   using w2 = window_exchange<!fin0 && !fin1,
                              delay_negotiates(delay2, has_delay2, 2), 2,
@@ -343,14 +352,14 @@ struct step {
 
   static constexpr bool staged2 = staged_local_delay(w2::request, w2::staged);
   static constexpr u16 delay3 =
-      next_delay_mail(uw::mail_v(w2::request), staged2, delay2);
+      next_delay_mail(uw::mail_v(w2::request), staged2, delay2, 2);
   static constexpr bool has_delay3 =
       next_delay_has(delay3, staged2, has_delay2, 2);
 
   // window 3: post_rec sees the updated receiver; its gates decide the loop.
   // Skipped when an earlier window finished the round.
   static constexpr u16 seed3 = delay_seed(delay3, has_delay3, 3);
-  static constexpr u64 L3 = lw::with_window(L2a, 3);
+  static constexpr u64 L3 = begin_window(L2a, 3);
   static constexpr u64 U3 = uw::with_mail(R2, seed3);
   using w3 = window_exchange<!fin0 && !fin1 && !fin2,
                              delay_negotiates(delay3, has_delay3, 3), 3,
@@ -370,18 +379,26 @@ struct step {
       meta_core64::select8(fin2 || !enter3, g2, g3)));
 
   static constexpr bool cont = entered && (final_g & gates::cont) != 0;
-  // G_FORWARD is read from pre_rec (window 2), matching the old looper. A round
-  // whose pre_rec window never ran stays forward.
-  static constexpr bool fwd_ = !enter2 || (g2 & gates::fwd) != 0;
-  static constexpr bool swap_ = !fwd_ && cont;
   // The ending window decides observation, including when FINISH cuts the
   // round short or the window settles preloaded gates without a handshake.
   static constexpr bool obs = (final_g & gates::obs) != 0;
   static constexpr bool observed = obs && cont;
   static constexpr bool consume = ((enter2 ? g2 : final_g) & gates::consume) != 0;
 
+  static consteval auto forward_object() {
+    if constexpr (enter3 && (g3 & gates::fwd) != 0)
+      return std::type_identity<rec1>{};
+    else if constexpr (enter2 && (g2 & gates::fwd) != 0)
+      return std::type_identity<typename S::rec>{};
+    else if constexpr (enter1 && (g1 & gates::fwd) != 0)
+      return std::type_identity<gen1>{};
+    else if constexpr ((g0 & gates::fwd) != 0)
+      return std::type_identity<typename S::gen>{};
+    else
+      return std::type_identity<void>{};
+  }
+
   // Accounting happens once per round, from the window that actually ended it.
-  // G_FINISH and G_FORWARD are one-shot: both are consumed at the round tail.
   static constexpr u64 settled_base =
       enter3 ? L3a : (enter2 ? L2a : (enter1 ? L1a : L0a));
   static constexpr u64 L4 = finish_round(settled_base, final_g);
@@ -396,10 +413,7 @@ struct step {
     }
   }();
 
-  // G_FORWARD off swaps the direction for the next round: Rec -> Gen.
-  using next_rec = select_if_t<swap_, always_fn<gen1>, always_fn<rec1>>;
-  using next_gen = select_if_t<swap_, always_fn<rec1>, always_fn<gen1>>;
-  using next = state<L4, U4, next_rec, next_gen, Fn>;
+  using next = state<L4, U4, rec1, gen1, Fn>;
 };
 
 // With identical default gates and no timers, the four settlements reduce to
@@ -422,6 +436,8 @@ struct step<S> {
   static constexpr bool obs = (final_g & gates::obs) != 0;
   static constexpr bool observed = obs && cont;
   static constexpr bool consume = (final_g & gates::consume) != 0;
+
+  static consteval auto forward_object() { return std::type_identity<void>{}; }
 
   using gen1 = typename gen_action<false, true, typename S::gen>::type;
   using rec1 = typename rec_action<false, true, typename S::rec, gen1>::type;

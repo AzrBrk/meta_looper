@@ -122,7 +122,7 @@ inline constexpr u8 fwd     = u8{1} << 5;
 inline constexpr u8 init    = u8{1} << 6;
 inline constexpr u8 consume = u8{1} << 7;
 
-inline constexpr u8 defaults = cont | rec | gen | obs | fwd | consume;
+inline constexpr u8 defaults = cont | rec | gen | obs | consume;
 inline constexpr u8 mask_all = 0xFF;
 inline constexpr u8 stop_mask = cont | rec | gen;
 

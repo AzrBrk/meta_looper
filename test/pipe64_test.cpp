@@ -95,6 +95,20 @@ static_assert(pc::done(pc::done_value(pc::make(pc::phase_run, 0, 1))));
 static_assert(pipe3::type::index_v == 4, "final view index = rounds run");
 
 namespace c64 = meta_core64;
+constexpr c64::u64 allocated_pipe_bit = meta_stream64::balloc<bool>(
+    c64::u64{0xffff'ffff} << 16, meta_stream64::bit_scope::pipe);
+struct pipe_allocated_state {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = meta_stream64::ops::yield(U | allocated_pipe_bit);
+};
+using allocated_source_node = meta_stream_details::pipe_node_step<
+    node_con<pipe_allocated_state, true>, c64::lw::make(0, 0, 0, 0, 0),
+    meta_stream_details::node_seed_U(false), meta_iterator, idx3, pc::fold_seed>;
+static_assert((allocated_source_node::out_U & allocated_pipe_bit) != 0);
+static_assert(allocated_source_node::emitted);
+static_assert((c64::uw::user_v(allocated_source_node::out_U) &
+               meta_stream_details::pipe_emit_bit) != 0);
+
 using default_source_node = meta_stream_details::pipe_node_step<
     node_con<meta_stream64::unchanged, true>,
     c64::lw::make(0, 0, 0, 0, 1), 0, meta_iterator, idx3, pc::fold_seed>;

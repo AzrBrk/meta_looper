@@ -9,9 +9,7 @@ using namespace meta_iostream;
 using meta_objects::meta_object_t;
 using meta_objects::meta_produce_t;
 
-// The staged pulse: continue, advance, observe, forward, consume - no receive.
-// It is a full gates byte, so FWD (read at pre_rec, one-shot) must be re-issued
-// here as in ops::skip(), otherwise the round swaps direction.
+// The staged pulse: default gates without receive, plus a one-shot FWD.
 inline constexpr u8 staged = static_cast<u8>(
     gates::cont | gates::gen | gates::obs | gates::fwd | gates::consume);
 
@@ -66,7 +64,8 @@ consteval bool keep_rest_of_round() {
   using st = step<S>;
 
   static_assert(st::g2 == staged);
-  static_assert(st::g3 == staged);   // no handshake in window 3 either
+  static_assert(st::g3 == (staged & ~gates::fwd)); // keep does not repeat FWD
+  static_assert(std::same_as<typename decltype(st::forward_object())::type, rec4>);
   static_assert(st::cont);
   return true;
 }
@@ -160,7 +159,10 @@ struct arm_during_kept_delay {
   static constexpr u64 value = [] {
     if constexpr (W == 0) return stage_word(U, 2, staged, true, true);
     if constexpr (W == 2) return ops::timer(U, 2, 3);
-    if constexpr (W == 3) return ops::gates(U, gates::defaults);
+    if constexpr (W == 3) {
+      static_assert((isa::ack_mirror(uw::mail_v(U)) & gates::fwd) == 0);
+      return ops::gates(U, gates::defaults);
+    }
     return U;
   }();
 };
@@ -231,7 +233,7 @@ struct stage_first_round_only {
 consteval bool round_local() {
   using S = state<base_word, 0, rec4, gen4, stage_first_round_only>;
   using st = step<S>;
-  static_assert(st::g3 == staged);            // keep: window 3 sees it too
+  static_assert(st::g3 == staged);            // first coverage is window 3
   using st2 = step<typename st::next>;
   static_assert(st2::g0 == gates::defaults);  // round 2 starts clean
   static_assert(st2::g3 == gates::defaults);  // and nothing stays staged
@@ -260,7 +262,7 @@ static_assert(ending_window_decides_observation());
 // keep 让这条字节成为本轮剩余窗口的"固化门位"，短路的只是握手，不是语义：
 // OBS / CONT / CONSUME 三个语义位照样由它决定（AGENTS.md 规则 10）。
 consteval bool kept_byte_owns_consume() {
-  constexpr u8 no_consume = static_cast<u8>(staged & ~gates::consume);
+  constexpr u8 no_consume = static_cast<u8>(staged & ~(gates::consume | gates::fwd));
   using Fn = stage_at<0, 2, no_consume, true, false, 2, 3>;
   using S = state<base_word, 0, rec4, gen4, Fn>;
   using st = step<S>;
@@ -297,8 +299,7 @@ consteval bool repeated_rounds() {
   static_assert(R::rounds_left == 0);           // the budget, not CONT, stopped it
   static_assert((lw::gates_v(R::state::L) & gates::cont) != 0);
   // The last round ended in an ordinary window 3: nothing stayed staged.
-  // FWD is consumed at the round tail, so it never survives in the settled byte.
-  static_assert(lw::gates_v(R::state::L) == (gates::defaults & ~gates::fwd));
+  static_assert(lw::gates_v(R::state::L) == gates::defaults);
   return true;
 }
 static_assert(repeated_rounds());

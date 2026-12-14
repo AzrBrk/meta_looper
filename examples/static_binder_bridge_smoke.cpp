@@ -140,5 +140,31 @@ int main() {
   auto empty = meta_bind::link_static_binders(std::as_const(effect), producer);
   empty.execute_feed();
   assert(effects == 2 && empty.returns().get<1>() == 12);
+
+  int calls[3]{};
+  int referenced = 70;
+  auto scoped = meta_bind::link_static(
+      [&](int a, int b) { ++calls[0]; return a * 10 + b; },
+      [&](int a, int b, int c, int d) {
+        ++calls[1];
+        return a * 1000 + b * 100 + c * 10 + d;
+      },
+      [&](int& value) { ++calls[2]; return ++value; });
+  scoped.initialize(1, 2, 3, 4, 5, 6, referenced);
+  assert(scoped.call<1>() == 3456);
+  assert(calls[0] == 0 && calls[1] == 1 && calls[2] == 0);
+  assert(scoped.call<0>() == 12 && scoped.call<2>() == 71);
+  assert(referenced == 71 && calls[0] == 1 && calls[1] == 1 && calls[2] == 1);
+
+  struct alignas(64) aligned_argument { int value; };
+  int target = 10;
+  auto padded = meta_bind::link_static(
+      [](char c) { return c; },
+      [](aligned_argument a, short b, int& c) { c += a.value + b; return c; },
+      [](std::unique_ptr<int> p) { return *p; });
+  padded.initialize('x', aligned_argument{7}, short{3}, target,
+                    std::make_unique<int>(99));
+  assert(padded.call<1>() == 20 && target == 20);
+  assert(padded.call<0>() == 'x' && padded.call<2>() == 99);
   std::cout << "static_binder_bridge_smoke: PASS\n";
 }

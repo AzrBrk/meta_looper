@@ -2,6 +2,8 @@
 #include "meta_stream_control.hpp"
 #include "meta_iostream.hpp"
 
+#include <bit>
+
 using namespace meta_core64;
 using namespace meta_stream64;
 using namespace meta_objects;
@@ -17,6 +19,43 @@ using timer1_used = meta_invoke<timer1>;
 
 constexpr u64 L(u32 pos) { return lw::make(0, 0, 0, 0, pos); }
 constexpr u64 U = uw::make(isa::encode(isa::f_gates, gates::defaults), 0xDEAD'BEEF'1234ull);
+
+constexpr u64 allocated_byte = balloc<u8>(0);
+constexpr u64 allocated_flag = balloc<bool>(allocated_byte);
+constexpr u64 allocated_word = balloc<u16>(allocated_byte | allocated_flag);
+static_assert(allocated_byte == (u64{0xff} << 16));
+static_assert(allocated_flag == (u64{1} << 24));
+static_assert(allocated_word == (u64{0xffff} << 25));
+static_assert(balloc<u32>(0) == (u64{0xffff'ffff} << 16));
+static_assert(balloc<u8>(u64{1} << 18) == (u64{0xff} << 19));
+static_assert(balloc<u16>(~(u64{0xffff} << 32)) == (u64{0xffff} << 32));
+static_assert(balloc<u8>(u64{0xffff'ffff} << 16) == (u64{0xff} << 56));
+static_assert(balloc<bool>(u64{0xffff'ffff} << 16, bit_scope::pipe) ==
+              (u64{1} << 56));
+static_assert(balloc<bool>((u64{0xffff'ffff} << 16) | (u64{0xf} << 56),
+                           bit_scope::pipe) == (u64{1} << 60));
+static_assert(balloc<bool>((u64{0xffff'ffff} << 16) | (u64{0x1f} << 56)) ==
+              (u64{1} << 61));
+static_assert(balloc<bool>((u64{0xffff'ffff} << 16) | (u64{0x7f} << 56)) ==
+              (u64{1} << 63));
+
+constexpr u64 high_byte = balloc<u8>(~(u64{0xff} << 56));
+struct allocated_user_state {
+  template <u8 Window, u64 Lw, u64 Uw, meta_object_t Obj>
+  static constexpr u64 value = ops::yield(
+      (Uw & ~high_byte) | (u64{lw::pos_v(Lw) + 1} << std::countr_zero(high_byte)));
+};
+using allocated_run = meta_states::run<meta_ios::stream_states_co<allocated_user_state>,
+                                       meta_iterator, gen3>;
+static_assert([] {
+  unsigned count = 0;
+  allocated_run::for_each_void([&](auto stream) {
+    constexpr auto state = decltype(stream)::states::U;
+    if (((state & high_byte) >> std::countr_zero(high_byte)) == stream.index() + 1)
+      ++count;
+  });
+  return count == 3;
+}());
 
 consteval bool pre_gen_delay() {
   // 第一轮：initialized generator 被压一次（GEN 掉）
@@ -178,7 +217,7 @@ consteval bool ops_checks() {
                 (gates::defaults & ~gates::obs));
   static_assert(uw::user_v(ops::with_gen(w, false)) == 0x1234);   // USER 不动
   static_assert(ops::gates_of(ops::skip(w)) ==
-                (gates::cont | gates::gen | gates::fwd | gates::consume));
+                (gates::cont | gates::gen | gates::consume));
   static_assert(ops::gates_of(ops::stop(w)) == gates::obs);
   static_assert(ops::gates_of(ops::yield(w)) == gates::defaults);
   return true;

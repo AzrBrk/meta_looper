@@ -85,6 +85,9 @@ static_assert(observed() == 1);
   则取截断窗口。在 `post_rec` 清掉其中任一位可保留接收结果而不触发回调。
   `for_each_forward` 仍按 `pre_rec` 的 `G_CONSUME` 消耗实参，即使该轮不回调；
   未执行到 `pre_rec` 时才用结束窗口的 `G_CONSUME`。
+- `G_FORWARD` 默认关闭，不交换生成器与接收器。每轮最后一个最终置位的窗口提交一个产物；
+  `for_each` / `for_each_void` 在每次回调的实参末尾按顺序追加本次遍历已提交的所有产物，
+  每次以 `meta_produce_t<Obj>{}` 构造。两个 `for_each_forward*` 入口不受影响。
 - 轮尾递增位置一次、递减两个 `u8` 压制计时器，并清除 `G_FINISH` 和 `G_FORWARD`。
   `set_suppression_timer<Bit>(U, count)` 生成指令，自动使用第一个空槽；
   压制立即作用于门位，`G_FINISH` 不受压制。
@@ -100,6 +103,8 @@ static_assert(observed() == 1);
 `meta_timer_object` 则通过 `::timer::value` 在各自的 **pre** 窗口判断耗尽，避免再次推进已耗尽对象。
 
 `USER` 字段的相对 bits 32..39（整个 `U` 的 bits 48..55）由流包装器维护，用户写入会被覆盖。
+`meta_stream64::balloc<T>(occupied_mask)` 可在完整 `U` 字中分配避开保留位的连续字段；
+传 `bit_scope::pipe` 还会避开 pipe 位，详见 [流状态说明](meta_states_looper.md#13-可运行的有限流示例)。
 `meta_ios::stream_run<Receiver, [Generator], Args..., [Condition]>` 将满足 `window_condition_t`
 的末尾参数当作显式条件，原样使用其种子；省略条件时才按对象类型预填充该块。
 例如，可写 `stream_run<Receiver, stream_states_co<Fn>>`，不必写 `meta_empty_o` 占位。

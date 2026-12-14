@@ -53,7 +53,7 @@ using bits::G_NOT_SKIP;        // observe (renamed from NOT_SKIP)
 using bits::G_CALL_GENERATOR;  // advance the generator
 using bits::G_CALL_RECEIVER;   // receive into the receiver
 using bits::G_FINISH;          // end this round
-using bits::G_FORWARD;         // direction: Gen -> Rec
+using bits::G_FORWARD;         // submit this window's product to for_each
 using bits::G_INITIALIZE;      // run the initializer
 using bits::G_CONSUME;         // for_each_forward consumes an argument
 

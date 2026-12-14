@@ -56,9 +56,10 @@ using namespace meta_core64;
 // ============================================================================
 // 1) Pipe USER bits + seed words
 // ============================================================================
-inline constexpr u64 pipe_upstream_died_bit = u64{1} << 45;
-inline constexpr u64 pipe_emit_bit          = u64{1} << 46;
-inline constexpr u64 pipe_flush_bit         = u64{1} << 47;
+inline constexpr u64 pipe_upstream_died_bit =
+    meta_stream64::details::pipe_upstream_died_bit;
+inline constexpr u64 pipe_emit_bit = meta_stream64::details::pipe_emit_bit;
+inline constexpr u64 pipe_flush_bit = meta_stream64::details::pipe_flush_bit;
 
 constexpr bool pipe_upstream_died(u64 word) noexcept {
   return (uw::user_v(word) & pipe_upstream_died_bit) != 0;

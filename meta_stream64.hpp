@@ -18,6 +18,10 @@
 #include "meta_core64.hpp"
 #include "meta_iostream.hpp"
 
+#include <concepts>
+#include <cstddef>
+#include <limits>
+
 namespace meta_stream64 {
 
 using meta_core64::u8;
@@ -110,12 +114,8 @@ constexpr u64 stop(u64 word) noexcept {
   return gates(word, meta_core64::gates::obs);
 }
 constexpr u64 skip(u64 word) noexcept {
-  // Skip = no receive, no observe, but the generator still advances, the
-  // argument is still consumed, and the direction is UNCHANGED (G_FORWARD stays
-  // as requested). G_FORWARD is one-shot at the looper tail, so re-issuing it
-  // here is required.
+  // Skip receive and observation, but still advance and consume.
   return gates(word, meta_core64::gates::cont | meta_core64::gates::gen |
-                         meta_core64::gates::fwd |
                          meta_core64::gates::consume);
 }
 constexpr u64 yield(u64 word) noexcept {
@@ -140,8 +140,8 @@ inline constexpr u8 stop_mask =
 // stream_states_co's own 8-bit state block (USER bits 32..39). It is computed
 // once at the entry (see stream_seed below), then stream_cond64 owns it: the
 // wrapper re-writes it every window, so a user Fn cannot touch it (self-owned),
-// and the drop mask reads it (self-read). Bits 46/47 belong to the pipe
-// (emit/flush); bits 40..44 stay free for the user Fn's own marks.
+// and the drop mask reads it (self-read). Bits 45..47 belong to the pipe;
+// bits 40..44 stay free for the user Fn's own marks.
 //
 //   bit 32  no_generator   generator is meta_empty_o (set in pre_gen, kept live)
 //   bit 33  gen_uninit     generator is an uninitialized meta object
@@ -160,6 +160,11 @@ inline constexpr meta_core64::u64 gen_no_arg_bit   = meta_core64::u64{1} << 35;
 inline constexpr meta_core64::u64 rec_no_arg_bit   = meta_core64::u64{1} << 36;
 inline constexpr meta_core64::u64 round_plan_bit   = meta_core64::u64{1} << 37;
 inline constexpr meta_core64::u64 round_plan_mask  = 0xFFFF'FFFF;
+inline constexpr u64 pipe_upstream_died_bit = u64{1} << 45;
+inline constexpr u64 pipe_emit_bit = u64{1} << 46;
+inline constexpr u64 pipe_flush_bit = u64{1} << 47;
+inline constexpr u64 pipe_state_mask =
+    pipe_upstream_died_bit | pipe_emit_bit | pipe_flush_bit;
 
 template <meta_object_t Rec>
 inline constexpr bool steady_receiver = false;
@@ -271,6 +276,37 @@ constexpr u64 override_gates(u64 word, u8 g) noexcept {
 }
 
 }  // namespace details
+
+enum class bit_scope : u8 { stream, pipe };
+
+// Allocate a contiguous field in the full U word, returning its bit mask.
+template <std::unsigned_integral T>
+consteval u64 balloc(u64 occupied_bits_mask, bit_scope scope = bit_scope::stream) {
+  constexpr std::size_t width = std::numeric_limits<T>::digits;
+  constexpr std::size_t word_width = std::numeric_limits<u64>::digits;
+  if constexpr (width > word_width) {
+    throw "balloc: field is wider than the user word";
+  } else {
+    u64 occupied = occupied_bits_mask | meta_core64::uw::mail_mask |
+                   (details::stream_state_mask << meta_core64::uw::user_shift);
+    if (scope == bit_scope::pipe) {
+      occupied |= details::pipe_state_mask << meta_core64::uw::user_shift;
+    } else if (scope != bit_scope::stream) {
+      throw "balloc: invalid bit scope";
+    }
+
+    constexpr u64 field = [] {
+      if constexpr (width == word_width) return ~u64{0};
+      else return (u64{1} << width) - 1;
+    }();
+    for (std::size_t shift = meta_core64::uw::user_shift;
+         shift <= word_width - width; ++shift) {
+      const u64 mask = field << shift;
+      if ((mask & occupied) == 0) return mask;
+    }
+    throw "balloc: insufficient contiguous user bits";
+  }
+}
 
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
 template <window_fn_t Fn = unchanged, bool Advance = true>

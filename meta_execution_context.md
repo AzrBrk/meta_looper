@@ -641,3 +641,12 @@ MASM 项 + C++ 一起构建，Debug 与 Release 跑出同样的 `execution_conte
 必须在 `resume()` 处被捕获；`min_stack_for_exceptions`（24 KiB）正好是可抛的边界；
 4 KiB 协程上的库误用必须以可捕获的 `logic_error` 弹回；`throw_fits_on_this_stack()` 在
 4 KiB 上为 `false`、64 KiB 上为 `true`。通过时打印 `fiber exception contract passed`。
+
+它同样要一起链接换栈实现，Win64 上：
+
+```sh
+g++ -std=c++23 -O2 -Wall -Wextra -pedantic-errors -I. \
+    execution.cpp assemble/meta_execution_context_win64.s -o output/execution && \
+    ./output/execution            # 默认跑交接检查 + 异常契约
+    ./output/execution --probe-fiber-migration
+```

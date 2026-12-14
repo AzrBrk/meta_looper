@@ -696,10 +696,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
     using buffer_view = std::span<std::byte>;
     std::optional<std::expected<range_type, range_error>> result;
     fiber_type f3{memory_arena, [&](fiber_type& fi) {
-        result.emplace(range_type::try_initialize(small, 10, 2.4, 'k'));
+        result.emplace(range_type::try_initialize(small, 10, 2.33, 'k'));
         if (!*result && result->error() == range_error::insufficient_storage) {
             auto replacement = fi.yield_for<buffer_view>();
-            result.emplace(range_type::try_initialize(replacement, 10, 2.4, 'k'));
+            result.emplace(range_type::try_initialize(replacement, 10, 2.33, 'k'));
         }
     }};
 
@@ -726,34 +726,38 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         std::fprintf(stderr, "TSAR destruction failed\n");
         return 1;
     }
-
+    std::printf("the fiber yield for values to construct type safe aligned range, then yield it out\n");
+    std::printf("the yielded range only survive before next resume\n");
+    using range_t = type_safe_aligned::type_safe_aligned_range<0, int, char, double>;
     // 8 KiB, not 4: this body prints, and printf needs ~3.5 KiB of its own on top
     // of the ~0.5 KiB already used here. 8 KiB leaves ~7.2 KiB under GCC and
     // clang at -O0/-O2; at 4 KiB clang 23 faults inside ucrtbase's printf (GCC
     // happens to fit). Anything that may throw needs min_stack_for_exceptions.
     fiber<8 * 1024, true> tiny_fiber{memory_arena, [](fiber<8 * 1024, true> & self){
-        using range_t = type_safe_aligned::type_safe_aligned_range<0, int, double, char>;
         alignas(8) std::array<std::byte, range_t::bytes> data{};
 
         meta_ios::stream_run<range_t::slot_generator>::for_each_void([&](auto stream){
-            stream.object().emplace(data.data(), self.yield_for<typename decltype(stream.object())::type>());
+            auto cursor = stream.object();
+            std::printf("address_of = %p\n",
+                        static_cast<void*>(cursor.address_of(data.data())));
+            cursor.emplace(data.data(), self.yield_for<typename decltype(cursor)::type>());
         });
         range_t R{data.data()};
-
-        std::printf("%d, %.2f, %c\n", R.get<0>(), R.get<1>(), R.get<2>());
+        self.yield<range_t>(R);
         auto result = type_safe_aligned::try_destroy_range(R);
-        self.yield();
+        std::printf("range_t is now destroyed! \n");
     }};
 
     try {
         tiny_fiber.resume();
         meta_ios::stream_run<meta_iostream::stream_timer<3>>::for_each_forward_void([&]([[maybe_unused]] auto stream, auto && arg){
             tiny_fiber.resume_with(arg);
-        }, 10, 2.33, 'k');
+        }, 10, 'k', 2.33);
     } catch (std::exception const& error) {
         std::fprintf(stderr, "%s\n", error.what());
     }
 
-   
+    range_t R = *tiny_fiber.yielded_value<range_t>();
+    std::printf("%d, %c, %.2f\n", R.get<0>(), R.get<1>(), R.get<2>());
     tiny_fiber.resume();
 }

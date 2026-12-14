@@ -98,6 +98,33 @@ namespace meta_bind {
 
 namespace detail {
 
+// Series still expands compile-time stage/argument index tables.
+namespace series_index_list_detail {
+template <std::size_t N>
+struct forward_list {
+  template <class...>
+  using apply = typename meta_states::run<
+      meta_ios::stream_states_co<>, meta_iostream::meta_ostream<>,
+      meta_iostream::index_sequence_istream<N>>::type::to_t;
+};
+
+template <std::size_t N>
+struct reverse_list {
+  template <class...>
+  using apply = typename meta_states::run<
+      meta_ios::stream_states_co<>, meta_iostream::meta_rostream<>,
+      meta_iostream::index_sequence_istream<N>>::type::to_t;
+};
+}  // namespace series_index_list_detail
+
+template <std::size_t N>
+using slot_indices = ::select_if_t<N == 0, ::always_fn<exp_list<>>,
+                                   series_index_list_detail::forward_list<N>>;
+
+template <std::size_t N>
+using reverse_slot_indices = ::select_if_t<N == 0, ::always_fn<exp_list<>>,
+                                           series_index_list_detail::reverse_list<N>>;
+
 // void has no value: the slot stores void* (nullptr), as the old library's _return() did.
 template <class R>
 struct return_storage {
