@@ -172,6 +172,19 @@ inline constexpr u64 round_entry_word = [] {
 }();
 
 template <class S>
+inline constexpr u64 round_entry_looper = [] {
+  using fn = typename S::fn;
+  if constexpr (requires {
+                  fn::template round_entry_looper<S::L, S::U, typename S::rec,
+                                                  typename S::gen>;
+                })
+    return fn::template round_entry_looper<S::L, S::U, typename S::rec,
+                                           typename S::gen>;
+  else
+    return S::L;
+}();
+
+template <class S>
 inline constexpr u16 round_delay = [] {
   constexpr u16 mail = uw::mail_v(round_entry_word<S>);
   if constexpr (isa::delay_next_round(mail)) {
@@ -198,9 +211,13 @@ constexpr u64 begin_window(u64 looper, u8 window) noexcept {
 }
 
 constexpr u64 finish_round(u64 looper, u8 final_g) noexcept {
-  const auto settled_gates = static_cast<u8>(final_g & ~(gates::finish | gates::fwd));
+  const u16 pos = lw::pos_v(looper);
+  const bool terminal = pos == lw::pos_max;
+  const u8 base_g = terminal ? u8{0} : final_g;
+  const auto settled_gates = static_cast<u8>(base_g & ~(gates::finish | gates::fwd));
   const u64 settled = lw::with_window(lw::with_gates(looper, settled_gates), 0);
-  return lw::with_pos(tick(settled), lw::pos_v(settled) + 1);
+  const u16 next_pos = terminal ? pos : static_cast<u16>(pos + 1);
+  return lw::with_pos(tick(settled), next_pos);
 }
 
 // One window of the round.
@@ -274,12 +291,15 @@ struct step {
   // instead of NOP. The pending slot is one u16 + one bool per round.
 
   // A carried delay becomes round-local at entry and can also seed window 0.
+  static constexpr bool position_halt = lw::pos_v(S::L) == lw::pos_max;
+  static constexpr u64 Lentry = round_entry_looper<S>;
   static constexpr u16 delay0 = round_delay<S>;
   static constexpr bool has_delay0 = isa::is_delay(delay0);
   static constexpr u16 seed0 = delay_seed(delay0, has_delay0, 0);
-  static constexpr u64 L0 = begin_window(S::L, 0);
+  static constexpr u64 L0 = begin_window(Lentry, 0);
   static constexpr u64 U0 = uw::with_mail(round_entry_word<S>, seed0);
-  using w0 = window_exchange<true, delay_negotiates(delay0, has_delay0, 0),
+  using w0 = window_exchange<!position_halt,
+                             delay_negotiates(delay0, has_delay0, 0),
                              0, seed0, L0, U0, typename S::gen, cond>;
   static constexpr u64 R0 = w0::word;
   static constexpr u64 L0a = w0::looper;
@@ -297,8 +317,10 @@ struct step {
   // G_CONTINUE is the master gate; G_FINISH ends the round at the window that
   // sets it (later windows are never entered, the bit is consumed at the round
   // tail). A finishing pre_gen window also suppresses its own advance.
-  static constexpr bool entered = (g0 & gates::cont) != 0;
-  static constexpr bool fin0 = (g0 & gates::finish) != 0;
+  // A 16-bit POS at its max is a terminal sentinel: the round halts before any
+  // window is entered, unconditionally.
+  static constexpr bool entered = !position_halt && (g0 & gates::cont) != 0;
+  static constexpr bool fin0 = position_halt || (g0 & gates::finish) != 0;
   static constexpr bool enter1 = entered && !fin0;
   using gen1 = typename gen_action<(g0 & gates::init) != 0 && !fin0,
                                    (g0 & gates::gen) != 0 && !fin0,
@@ -374,9 +396,10 @@ struct step {
 
   // The window that finished the round supplies the final gates.
   static constexpr u8 final_g =
+      meta_core64::select8(position_halt, u8{0},
       meta_core64::select8(fin0, g0,
       meta_core64::select8(fin1, g1,
-      meta_core64::select8(fin2 || !enter3, g2, g3)));
+      meta_core64::select8(fin2 || !enter3, g2, g3))));
 
   static constexpr bool cont = entered && (final_g & gates::cont) != 0;
   // The ending window decides observation, including when FINISH cuts the
@@ -386,7 +409,9 @@ struct step {
   static constexpr bool consume = ((enter2 ? g2 : final_g) & gates::consume) != 0;
 
   static consteval auto forward_object() {
-    if constexpr (enter3 && (g3 & gates::fwd) != 0)
+    if constexpr (position_halt)
+      return std::type_identity<void>{};
+    else if constexpr (enter3 && (g3 & gates::fwd) != 0)
       return std::type_identity<rec1>{};
     else if constexpr (enter2 && (g2 & gates::fwd) != 0)
       return std::type_identity<typename S::rec>{};
@@ -414,13 +439,16 @@ struct step {
   }();
 
   using next = state<L4, U4, rec1, gen1, Fn>;
+  static constexpr bool forward_direction =
+      lw::flag_v(next::L, lw::forward_direction);
 };
 
 // With identical default gates and no timers, the four settlements reduce to
 // one advance, one receive, and the same round tail.
 template <class S>
   requires (round_delay<S> == isa::delay(0, gates::defaults, true, false) &&
-            lw::t0_v(S::L) == 0 && lw::t1_v(S::L) == 0)
+            lw::t0_v(S::L) == 0 && lw::t1_v(S::L) == 0 &&
+            lw::pos_v(S::L) != lw::pos_max)
 struct step<S> {
   struct preset_window {
     static constexpr bool staged = false;
@@ -441,7 +469,10 @@ struct step<S> {
 
   using gen1 = typename gen_action<false, true, typename S::gen>::type;
   using rec1 = typename rec_action<false, true, typename S::rec, gen1>::type;
-  using next = state<finish_round(S::L, final_g), R3, rec1, gen1, typename S::fn>;
+  using next = state<finish_round(round_entry_looper<S>, final_g), R3, rec1,
+                     gen1, typename S::fn>;
+  static constexpr bool forward_direction =
+      lw::flag_v(next::L, lw::forward_direction);
 };
 
 // Bounded driver: stop when the loop ends or the round budget is spent.

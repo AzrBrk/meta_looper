@@ -37,7 +37,8 @@ namespace meta_states_looper_bits {
 // native u64; the class-type 128-bit carrier is retired from the looper path
 // (D1: its bit ops are an order of magnitude slower than native u64).
 //
-//   looper word : GATES(8) WINDOW(8) T0C(8) T1C(8) POS(32)
+//   looper word : GATES(8) WINDOW(2) TARGET0(3) TARGET1(3) T0C(8) T1C(8)
+//                 POS(16) FLAGS(8) reserved(8)
 //   user word   : MAIL(16) USER(48)
 //
 // Gates are positive (D5); the old G_NOT_SKIP is now `obs`. Timer *count* lives
@@ -155,6 +156,7 @@ struct meta_pack_stream {
   using to_t   = get_type<to>;
   using from_t = get_type<from>;
   using cache  = meta_produce_t<Generator>;
+  using to_cache = meta_produce_t<Receiver>;
   using states = States;
 
   consteval std::size_t index() {
@@ -166,9 +168,9 @@ struct meta_pack_stream {
   }
   consteval auto value() { return value_of<meta_produce_t<to>>; }
   consteval std::size_t left() { return exp_size<from>; }
-  constexpr to_t object() const {
-    static_assert(requires { to_t{}; }, "can not construct object!");
-    return to_t{};
+  constexpr to_cache object() const {
+    static_assert(requires { to_cache{}; }, "can not construct object!");
+    return to_cache{};
   }
 };
 
@@ -198,6 +200,7 @@ struct meta_states_looper_step {
   static constexpr bool continue_ = st::cont;
   static constexpr bool observe_  = st::observed;
   static constexpr bool consume_  = st::consume;
+  static constexpr bool forward_direction_ = st::forward_direction;
 
   using next   = typename st::next;
   using condition = typename next::fn;
@@ -428,61 +431,104 @@ struct flags_chunk<Driver, meta_states_looper_state<S>, Args...> {
     }
   }
 
-  static consteval bool next_chunk_observes() {
-    using next_chunk = flags_chunk<
-        typename decltype(next_driver_fn())::type, step_next_state, Args...>;
-    return next_chunk::template observes_fn<true>();
+  template<class F, class... Ps>
+  static constexpr decltype(auto) invoke_observed(F&& f,
+                                                  typename step::stage stage,
+                                                  Ps... ps) {
+    using object = typename step::forwarded_object;
+    if constexpr (std::is_void_v<object>) {
+      return std::invoke(f, stage, ps...);
+    } else {
+      using product = meta_looper_product_identity<meta_produce_t<object>>;
+      if constexpr (step::forward_direction_)
+        return std::invoke(f, stage, product{}, ps...);
+      else
+        return std::invoke(f, stage, ps..., product{});
+    }
   }
 
-  template<class F, class... Products>
-  static constexpr decltype(auto) forward_round(F&& f, Products... products) {
-    using next = typename decltype(forward_next_type())::type;
-    return next::for_each(std::forward<F>(f), products...);
-  }
-
-  template<class F, class... Products>
-  static constexpr decltype(auto) for_each_round(F&& f, Products... products) {
-    if constexpr (step::observe_) {
-      using result = decltype(std::invoke(f, typename step::stage{}, products...));
-      if constexpr (is_for_each_stop_v<result> ||
-                    phase_fn() == driver_control::phase_done) {
-        return std::invoke(f, typename step::stage{}, products...);
+  template<class F, class... Ps>
+  static constexpr void invoke_observed_void(F&& f,
+                                             typename step::stage stage,
+                                             Ps... ps) {
+    using object = typename step::forwarded_object;
+    if constexpr (std::is_void_v<object>) {
+      using result = decltype(std::invoke(f, stage, ps...));
+      static_assert(std::is_void_v<result>,
+                    "for_each_void: the callback must return void; "
+                    "use for_each when it returns a value or a decision");
+      std::invoke(f, stage, ps...);
+    } else {
+      using product = meta_looper_product_identity<meta_produce_t<object>>;
+      if constexpr (step::forward_direction_) {
+        using result = decltype(std::invoke(f, stage, product{}, ps...));
+        static_assert(std::is_void_v<result>,
+                      "for_each_void: the callback must return void; "
+                      "use for_each when it returns a value or a decision");
+        std::invoke(f, stage, product{}, ps...);
       } else {
-        constexpr bool future = [] {
-          if constexpr (phase_fn() == driver_control::phase_more)
-            return next_chunk_observes();
-          else
-            return rest::template observes_fn<true>();
-        }();
-        if constexpr (future) {
-          (void)std::invoke(f, typename step::stage{}, products...);
-          return forward_round(std::forward<F>(f), products...);
-        } else {
-          return std::invoke(f, typename step::stage{}, products...);
-        }
+        using result = decltype(std::invoke(f, stage, ps..., product{}));
+        static_assert(std::is_void_v<result>,
+                      "for_each_void: the callback must return void; "
+                      "use for_each when it returns a value or a decision");
+        std::invoke(f, stage, ps..., product{});
       }
-    } else if constexpr (phase_fn() != driver_control::phase_done) {
-      constexpr bool future = [] {
-        if constexpr (phase_fn() == driver_control::phase_more)
-          return next_chunk_observes();
-        else
-          return rest::template observes_fn<true>();
-      }();
-      if constexpr (future) {
-        return forward_round(std::forward<F>(f), products...);
-      }
+    }
+  }
+
+  template<class F, class... Ps>
+  static constexpr decltype(auto) for_each_rest(F&& f, Ps... ps) {
+    using object = typename step::forwarded_object;
+    if constexpr (std::is_void_v<object>) {
+      return rest::for_each(std::forward<F>(f), ps...);
+    } else {
+      using product = meta_looper_product_identity<meta_produce_t<object>>;
+      if constexpr (step::forward_direction_)
+        return rest::for_each(std::forward<F>(f), product{}, ps...);
+      else
+        return rest::for_each(std::forward<F>(f), ps..., product{});
+    }
+  }
+
+  template<class F, class... Ps>
+  static constexpr void for_each_void_rest(F&& f, Ps... ps) {
+    using object = typename step::forwarded_object;
+    if constexpr (std::is_void_v<object>) {
+      rest::for_each_void(std::forward<F>(f), ps...);
+    } else {
+      using product = meta_looper_product_identity<meta_produce_t<object>>;
+      if constexpr (step::forward_direction_)
+        rest::for_each_void(std::forward<F>(f), product{}, ps...);
+      else
+        rest::for_each_void(std::forward<F>(f), ps..., product{});
     }
   }
 
   template<class F, class... Products>
   static constexpr decltype(auto) for_each(F&& f, Products... products) {
-    using object = typename step::forwarded_object;
-    if constexpr (std::is_void_v<object>) {
-      return for_each_round(std::forward<F>(f), products...);
+    if constexpr (phase_fn() != driver_control::phase_run) {
+      if constexpr (step::observe_) {
+        return invoke_observed(f, typename step::stage{}, products...);
+      } else {
+        return;
+      }
+    } else if constexpr (step::observe_) {
+      using return_type =
+          decltype(invoke_observed(f, typename step::stage{}, products...));
+      if constexpr (is_for_each_stop_v<return_type>) {
+        return invoke_observed(f, typename step::stage{}, products...);
+      } else if constexpr (rest::observes_fn()) {
+        (void)invoke_observed(f, typename step::stage{}, products...);
+        return for_each_rest(std::forward<F>(f), products...);
+      } else {
+        return invoke_observed(f, typename step::stage{}, products...);
+      }
     } else {
-      return for_each_round(
-          std::forward<F>(f), products...,
-          meta_looper_product_identity<meta_produce_t<object>>{});
+      if constexpr (rest::observes_fn()) {
+        return for_each_rest(std::forward<F>(f), products...);
+      } else {
+        return;
+      }
     }
   }
 
@@ -490,29 +536,12 @@ struct flags_chunk<Driver, meta_states_looper_state<S>, Args...> {
   // result. There is nothing to look ahead for, so observes_fn /
   // future_within_args stay out of the instantiation chain entirely.
   template<class F, class... Products>
-  static constexpr void for_each_void_round(F&& f, Products... products) {
-    if constexpr (step::observe_) {
-      using result = decltype(std::invoke(f, typename step::stage{}, products...));
-      static_assert(std::is_void_v<result>,
-                    "for_each_void: the callback must return void; "
-                    "use for_each when it returns a value or a decision");
-      std::invoke(f, typename step::stage{}, products...);
-    }
-    if constexpr (phase_fn() != driver_control::phase_done) {
-      using next = typename decltype(forward_next_type())::type;
-      next::for_each_void(std::forward<F>(f), products...);
-    }
-  }
-
-  template<class F, class... Products>
   static constexpr void for_each_void(F&& f, Products... products) {
-    using object = typename step::forwarded_object;
-    if constexpr (std::is_void_v<object>) {
-      for_each_void_round(std::forward<F>(f), products...);
-    } else {
-      for_each_void_round(
-          std::forward<F>(f), products...,
-          meta_looper_product_identity<meta_produce_t<object>>{});
+    if constexpr (step::observe_) {
+      invoke_observed_void(f, typename step::stage{}, products...);
+    }
+    if constexpr (phase_fn() == driver_control::phase_run) {
+      for_each_void_rest(std::forward<F>(f), products...);
     }
   }
 
@@ -600,6 +629,60 @@ struct flags_chunk<Driver, meta_states_looper_state<S>, Args...> {
   }
 };
 
+namespace product_list_detail {
+template<class Obj, class Acc, bool Forward>
+consteval auto place_forwarded_product() {
+  if constexpr (std::is_void_v<Obj>) {
+    return std::type_identity<Acc>{};
+  } else {
+    using product = meta_looper_product_identity<meta_produce_t<Obj>>;
+    if constexpr (Forward)
+      return std::type_identity<typename Acc::template push_front<product>>{};
+    else
+      return std::type_identity<typename Acc::template push_back<product>>{};
+  }
+}
+
+// Products submitted by every round of this chunk (including non-observed
+// rounds). The driver hands them to the next chunk once this chunk's function
+// instantiation has finished, keeping the cross-chunk template depth flat.
+template<class Chunk, class Acc,
+         bool InChunk = (Chunk::phase_fn() == driver_control::phase_run)>
+struct chunk_products_after;
+
+template<class Chunk, class Acc>
+struct chunk_products_after<Chunk, Acc, false> {
+  using type = typename decltype(place_forwarded_product<
+      typename Chunk::step::forwarded_object, Acc,
+      Chunk::step::forward_direction_>())::type;
+};
+
+template<class Chunk, class Acc>
+struct chunk_products_after<Chunk, Acc, true> {
+  using with_own = typename decltype(place_forwarded_product<
+      typename Chunk::step::forwarded_object, Acc,
+      Chunk::step::forward_direction_>())::type;
+  using type =
+      typename chunk_products_after<typename Chunk::rest, with_own>::type;
+};
+
+template<class List>
+struct call_for_each;
+
+template<class... Products>
+struct call_for_each<exp_list<Products...>> {
+  template<class Next, class F>
+  static constexpr decltype(auto) apply(F&& f) {
+    return Next::for_each(std::forward<F>(f), Products{}...);
+  }
+
+  template<class Next, class F>
+  static constexpr void apply_void(F&& f) {
+    Next::for_each_void(std::forward<F>(f), Products{}...);
+  }
+};
+}  // namespace product_list_detail
+
 template<class Driver, class State, class... Args>
 struct flags_driver {
   using chunk = flags_chunk<Driver, State, Args...>;
@@ -631,14 +714,59 @@ struct flags_driver {
 
   template<class F, class... Products>
   static constexpr decltype(auto) for_each(F&& f, Products... products) {
-    if constexpr (chunk::template observes_fn<true>()) {
-      return chunk::for_each(std::forward<F>(f), products...);
+    if constexpr (chunk::has_more_fn()) {
+      using chunk_return =
+          decltype(chunk::for_each(std::forward<F>(f), products...));
+      if constexpr (is_for_each_stop_v<chunk_return>) {
+        return chunk::for_each(std::forward<F>(f), products...);
+      } else {
+        using next_chunk = flags_chunk<
+            typename decltype(chunk::next_driver_fn())::type,
+            typename decltype(chunk::next_state_fn())::type, Args...>;
+        if constexpr (next_chunk::template observes_fn<true>()) {
+          using next = flags_driver<
+              typename decltype(chunk::next_driver_fn())::type,
+              typename decltype(chunk::next_state_fn())::type, Args...>;
+          if constexpr (chunk::observes_fn()) {
+            (void)chunk::for_each(std::forward<F>(f), products...);
+          }
+          using products_after =
+              typename product_list_detail::chunk_products_after<
+                  chunk, exp_list<Products...>>::type;
+          return product_list_detail::call_for_each<
+              products_after>::template apply<next>(std::forward<F>(f));
+        } else {
+          if constexpr (chunk::observes_fn()) {
+            return chunk::for_each(std::forward<F>(f), products...);
+          } else {
+            return;
+          }
+        }
+      }
+    } else {
+      if constexpr (chunk::observes_fn()) {
+        return chunk::for_each(std::forward<F>(f), products...);
+      } else {
+        return;
+      }
     }
   }
 
   template<class F, class... Products>
   static constexpr void for_each_void(F&& f, Products... products) {
-    chunk::for_each_void(std::forward<F>(f), products...);
+    if constexpr (chunk::observes_fn()) {
+      chunk::for_each_void(std::forward<F>(f), products...);
+    }
+    if constexpr (chunk::has_more_fn()) {
+      using next = flags_driver<
+          typename decltype(chunk::next_driver_fn())::type,
+          typename decltype(chunk::next_state_fn())::type, Args...>;
+      using products_after =
+          typename product_list_detail::chunk_products_after<
+              chunk, exp_list<Products...>>::type;
+      product_list_detail::call_for_each<
+          products_after>::template apply_void<next>(std::forward<F>(f));
+    }
   }
 
   template<class F, class First, class... A>
@@ -657,6 +785,18 @@ struct flags_driver {
 // ========================================================================
 // Public entries; the shapes are unchanged.
 // ========================================================================
+template<meta_core64::window_fn_t Fn, meta_object_t Rec, meta_object_t Gen>
+consteval u64 looper_seed_word() {
+  if constexpr (requires {
+                  Fn::template seed_looper_flags<Rec, Gen>();
+                }) {
+    return lw::with_flags(meta_states_looper_default,
+                          Fn::template seed_looper_flags<Rec, Gen>());
+  } else {
+    return meta_states_looper_default;
+  }
+}
+
 template<meta_loop64::window_condition_t Condition, meta_object_t Receiver,
          meta_object_t Generator = meta_empty_o,
          class DriverPolicy = default_driver_policy<meta_states_looper_budget>>
@@ -666,13 +806,15 @@ struct meta_states_looper {
   // (`function`); the entry does not take a separate u64. This is the value
   // plane: the carrier is deliberately not a meta object (AGENTS.md rule 9).
   static constexpr u64 seed_user = Condition::seed;
+  static constexpr u64 seed_looper =
+      looper_seed_word<typename Condition::function, Receiver, Generator>();
 
   template<class... Args>
   struct apply {
     using driver = flags_driver<
         flags_driver_mso<meta_states_looper_budget, DriverPolicy>,
         meta_states_looper_state<
-            meta_loop64::state<meta_states_looper_default, seed_user, Receiver,
+            meta_loop64::state<seed_looper, seed_user, Receiver,
                                Generator, typename Condition::function>>,
         Args...>;
     using type = typename driver::type;

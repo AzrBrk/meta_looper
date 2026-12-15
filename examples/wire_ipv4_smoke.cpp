@@ -10,6 +10,7 @@
 //
 //   g++ -std=c++23 -O0 -I. -o smoke examples/wire_ipv4_smoke.cpp
 #include "type_safe_aligned_iterator.hpp"
+#include "meta_ios.hpp"
 
 #include <array>
 #include <cstddef>

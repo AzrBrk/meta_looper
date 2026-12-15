@@ -84,6 +84,8 @@
 
 #include "meta_function_binder.hpp"
 #include "meta_states.hpp"
+#include "meta_stream.hpp"
+#include "meta_stream_control.hpp"
 
 // Stage objects live in one contiguous byte buffer: by default they are read back
 // with a direct reinterpret_cast at a compile-time offset (placement new already

@@ -14,6 +14,17 @@ using namespace type_safe_aligned;
 static_assert(field_size<0, int, double, char>() == 24);          // 17 rounded to 8
 static_assert(field_size<1, int, double, char>() == 13);          // packed, no tail pad
 
+// G_FORWARD-based offset tables: forward order and reverse (forward_direction=1).
+using tsar_offsets = aligned_offset_stream<0, int, double, char>;
+static_assert(exp_utilities::exp_size<tsar_offsets> == 3);
+static_assert(tsar_offsets::at<0>::value == 0);
+static_assert(tsar_offsets::at<1>::value == 8);
+static_assert(tsar_offsets::at<2>::value == 16);
+using tsar_reverse = reverse_aligned_offset_stream<0, int, double, char>;
+static_assert(tsar_reverse::at<0>::value == 16);
+static_assert(tsar_reverse::at<1>::value == 8);
+static_assert(tsar_reverse::at<2>::value == 0);
+
 // ---- type_mask_series: the match bitmap as two u64 halves ----
 static_assert(type_mask_series<int, int, double, int, char>.low == 0b101);
 static_assert(type_mask_series<int, int, double, int, char>.high == 0);

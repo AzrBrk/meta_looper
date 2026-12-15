@@ -4,7 +4,8 @@
 // meta_core64: the 64-bit control plane, single-register edition.
 //
 // Two words, no class-type 128-bit value, no composite values:
-//   looper word : GATES(8) WINDOW(8) T0C(8) T1C(8) POS(32)
+//   looper word : GATES(8) WINDOW(2) TARGET0(3) TARGET1(3) T0C(8) T1C(8)
+//                 POS(16) FLAGS(8) reserved(8)
 //   user word   : MAIL(16) USER(48)
 //
 // Hard rule (deliberate, readability is the casualty): every value that crosses
@@ -19,6 +20,7 @@
 //   bits 24..31 family
 //   bit  32     rebuild
 //   bit  33     arm
+//   bit  34     forward_direction (f_gates A8, set-only)
 //   bits 40..47 reason
 // Accessors are shifts/masks on that word.
 // ============================================================================
@@ -60,6 +62,7 @@ inline constexpr std::size_t target1_shift = 13;
 inline constexpr std::size_t t0_shift     = 16;
 inline constexpr std::size_t t1_shift     = 24;
 inline constexpr std::size_t pos_shift    = 32;
+inline constexpr std::size_t flags_shift  = 48;
 
 inline constexpr u64 gates_mask   = u64{0xFF} << gates_shift;
 inline constexpr u64 window_mask  = u64{0b11} << window_shift;   // 2 bits (0..3)
@@ -67,9 +70,16 @@ inline constexpr u64 target0_mask = u64{0b111} << target0_shift; // 3 bits
 inline constexpr u64 target1_mask = u64{0b111} << target1_shift; // 3 bits
 inline constexpr u64 t0_mask      = u64{0xFF} << t0_shift;
 inline constexpr u64 t1_mask      = u64{0xFF} << t1_shift;
-inline constexpr u64 pos_mask     = u64{0xFFFF'FFFF} << pos_shift;
+inline constexpr u64 pos_mask     = u64{0xFFFF} << pos_shift;
+inline constexpr u64 flags_mask   = u64{0xFF} << flags_shift;
 
-constexpr u64 make(u8 gates_v, u8 window_v, u8 t0_v, u8 t1_v, u32 pos_v) noexcept {
+// Flags byte (bits 48..55). Stream-owned bits stay at the low edge so the
+// remaining bits form one contiguous field.
+inline constexpr u16 pos_max          = 0xFFFF;
+inline constexpr u8  forward_direction = u8{1} << 6;
+inline constexpr u8  forward_direction_bit = forward_direction;
+
+constexpr u64 make(u8 gates_v, u8 window_v, u8 t0_v, u8 t1_v, u16 pos_v) noexcept {
   return (u64{gates_v} << gates_shift) | (u64{window_v} << window_shift) |
          (u64{t0_v} << t0_shift) | (u64{t1_v} << t1_shift) |
          (u64{pos_v} << pos_shift);
@@ -80,7 +90,8 @@ constexpr u8  target0_v(u64 w) noexcept { return static_cast<u8>((w >> target0_s
 constexpr u8  target1_v(u64 w) noexcept { return static_cast<u8>((w >> target1_shift) & 0b111); }
 constexpr u8  t0_v(u64 w)     noexcept { return static_cast<u8>((w >> t0_shift) & 0xFF); }
 constexpr u8  t1_v(u64 w)     noexcept { return static_cast<u8>((w >> t1_shift) & 0xFF); }
-constexpr u32 pos_v(u64 w)    noexcept { return static_cast<u32>(w >> pos_shift); }
+constexpr u16 pos_v(u64 w)    noexcept { return static_cast<u16>((w >> pos_shift) & 0xFFFF); }
+constexpr u8  flags_v(u64 w)  noexcept { return static_cast<u8>((w >> flags_shift) & 0xFF); }
 
 constexpr u64 with_gates(u64 w, u8 g) noexcept {
   return (w & ~gates_mask) | (u64{g} << gates_shift);
@@ -94,8 +105,22 @@ constexpr u64 with_target0(u64 w, u8 t) noexcept {
 constexpr u64 with_target1(u64 w, u8 t) noexcept {
   return (w & ~target1_mask) | (u64{t} << target1_shift);
 }
-constexpr u64 with_pos(u64 w, u32 p) noexcept {
-  return (w & ~pos_mask) | (u64{p} << pos_shift);
+constexpr u64 with_pos(u64 w, u16 p) noexcept {
+  return (w & ~pos_mask) | ((u64{p} & 0xFFFF) << pos_shift);
+}
+constexpr u64 with_flags(u64 w, u8 f) noexcept {
+  return (w & ~flags_mask) | (u64{f} << flags_shift);
+}
+constexpr u64 with_flag(u64 w, u8 bit, bool on) noexcept {
+  const u64 m = 0 - u64{on};
+  const u64 b = (u64{bit} << flags_shift) & flags_mask;
+  return (w & ~b) | (b & m);
+}
+constexpr u64 set_flag(u64 w, u8 bit) noexcept {
+  return w | ((u64{bit} << flags_shift) & flags_mask);
+}
+constexpr bool flag_v(u64 w, u8 bit) noexcept {
+  return (flags_v(w) & bit) != 0;
 }
 constexpr u64 with_t0(u64 w, u8 c) noexcept {
   return (w & ~t0_mask) | (u64{c} << t0_shift);
@@ -191,7 +216,12 @@ inline constexpr std::size_t d_target_shift  = 16;
 inline constexpr std::size_t d_family_shift  = 24;
 inline constexpr std::size_t d_rebuild_shift = 32;
 inline constexpr std::size_t d_arm_shift     = 33;
+inline constexpr std::size_t d_direction_shift = 34;
 inline constexpr std::size_t d_reason_shift  = 40;
+
+// f_gates ARG: A0..A7 gates, A8 = set forward_direction (set-only), A9..A12 = 0.
+inline constexpr std::size_t g_args_shift = 8;
+inline constexpr std::size_t g_direction_shift = 8;
 
 constexpr u16 encode(u8 family, u16 arg) noexcept {
   return static_cast<u16>((u16{family} & 0x7) | (u16{arg} << 3));
@@ -205,6 +235,14 @@ constexpr bool is_timer(u16 m) noexcept { return family_of(m) == f_timer; }
 constexpr bool is_ga(u16 m)    noexcept { return family_of(m) == f_gates_arm; }
 constexpr bool is_ack(u16 m)   noexcept { return family_of(m) == f_ack; }
 constexpr bool is_delay(u16 m) noexcept { return family_of(m) == f_delay_gates; }
+
+constexpr u16 gates_mail(u8 g, bool set_direction = false) noexcept {
+  return encode(f_gates, static_cast<u16>(u16{g} |
+                (u16{set_direction} << g_direction_shift)));
+}
+constexpr bool gates_sets_direction(u16 m) noexcept {
+  return is_gates(m) && (((arg_of(m) >> g_args_shift) & 1) != 0);
+}
 
 // f_delay_gates: stage a gate pulse for the current or next round.
 //   ARG = stage(2) gates(8) keep(1) communicate(1) next_round(1)
@@ -255,11 +293,11 @@ constexpr bool valid(u16 mail) noexcept {
   const u8 g     = static_cast<u8>(arg & 0xFF);
   const u8 cnt8  = static_cast<u8>(arg & 0xFF);
   const u8 cnt2  = static_cast<u8>((arg >> 11) & 0x3);
-  const bool hi_zero = (arg >> 8) == 0;
+  const bool gates_hi_zero = (arg >> (g_args_shift + 1)) == 0;
   const bool known = family <= f_delay_gates;   // 0..5 (ACK is family 4)
 
   return ((!is_nop(mail)) | (arg == 0)) &
-         ((!is_gates(mail)) | (hi_zero & gates::consistent(g))) &
+         ((!is_gates(mail)) | (gates_hi_zero & gates::consistent(g))) &
          ((!is_timer(mail)) | (cnt8 >= 1)) &
          ((!is_ga(mail)) | ((cnt2 >= 1) & gates::consistent(g))) &
          ((!is_delay(mail)) | gates::consistent(delay_gates(mail))) &
@@ -286,17 +324,21 @@ constexpr u64 decode(u16 mail) noexcept {
                                select8(is_delay(mail), dl_flags,
                                        static_cast<u8>((arg >> 11) & 0x3)));
   const u8 out_target = select8(is_delay(mail), delay_stage(mail),
-                                static_cast<u8>((arg >> 8) & 0x7));
+                                select8(is_timer(mail) | is_ga(mail),
+                                        static_cast<u8>((arg >> 8) & 0x7),
+                                        u8{0}));
   const u8 out_reason = gates::reason_for(out_gates);
   const u64 out_rebuild =
       static_cast<u64>(is_nop(mail) | is_gates(mail) | is_ga(mail) |
                        (is_delay(mail) & !delay_next_round(mail)));
   const u64 out_arm = static_cast<u64>(is_timer(mail) | is_ga(mail));
+  const u64 out_dir = static_cast<u64>(gates_sets_direction(mail));
 
   return u64{out_gates} | (u64{out_count} << d_count_shift) |
          (u64{out_target} << d_target_shift) |
          (u64{family} << d_family_shift) |
          (out_rebuild << d_rebuild_shift) | (out_arm << d_arm_shift) |
+         (out_dir << d_direction_shift) |
          (u64{out_reason} << d_reason_shift);
 }
 
@@ -306,6 +348,9 @@ constexpr u8   d_target_v(u64 d) noexcept { return static_cast<u8>(d >> d_target
 constexpr u8   d_family_v(u64 d) noexcept { return static_cast<u8>(d >> d_family_shift); }
 constexpr bool d_rebuild_v(u64 d) noexcept { return ((d >> d_rebuild_shift) & 1) != 0; }
 constexpr bool d_arm_v(u64 d) noexcept { return ((d >> d_arm_shift) & 1) != 0; }
+constexpr bool d_forward_direction_v(u64 d) noexcept {
+  return ((d >> d_direction_shift) & 1) != 0;
+}
 constexpr u8   d_reason_v(u64 d) noexcept { return static_cast<u8>(d >> d_reason_shift); }
 
 // ACK layout: FAMILY=f_ack, then ARG carries mirror(8) reason(2) t0(1) t1(1).
@@ -323,8 +368,10 @@ constexpr bool ack_t1_active(u16 m) noexcept { return ((m >> 14) & 1) != 0; }
 // Request identity: same key means the same request.
 constexpr u32 key_of(u16 mail) noexcept {
   const u64 d = decode(mail);
+  const u8 target_code = static_cast<u8>(
+      d_target_v(d) | (static_cast<u8>(d_forward_direction_v(d)) << 7));
   return (u32{d_family_v(d)} << 24) | (u32{d_gates_v(d)} << 16) |
-         (u32{d_target_v(d)} << 8) | u32{d_count_v(d)};
+         (u32{target_code} << 8) | u32{d_count_v(d)};
 }
 }  // namespace isa
 
@@ -364,6 +411,9 @@ constexpr u64 apply(u64 looper, u16 mail) noexcept {
       lw::t1_v(out) != 0,
       static_cast<u8>((u8{1} << lw::target1_v(out)) & ~gates::finish), u8{0}));
   out = lw::with_gates(out, static_cast<u8>(g & ~drop0 & ~drop1));
+  // forward_direction is set-only: A8=1 sets it, A8=0 leaves it untouched.
+  out |= mask64(isa::d_forward_direction_v(d)) &
+         (u64{lw::forward_direction} << lw::flags_shift);
   return out;
 }
 

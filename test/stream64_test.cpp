@@ -23,21 +23,21 @@ constexpr u64 U = uw::make(isa::encode(isa::f_gates, gates::defaults), 0xDEAD'BE
 constexpr u64 allocated_byte = balloc<u8>(0);
 constexpr u64 allocated_flag = balloc<bool>(allocated_byte);
 constexpr u64 allocated_word = balloc<u16>(allocated_byte | allocated_flag);
-static_assert(allocated_byte == (u64{0xff} << 16));
-static_assert(allocated_flag == (u64{1} << 24));
-static_assert(allocated_word == (u64{0xffff} << 25));
-static_assert(balloc<u32>(0) == (u64{0xffff'ffff} << 16));
-static_assert(balloc<u8>(u64{1} << 18) == (u64{0xff} << 19));
+static_assert(allocated_byte == (u64{0xff} << 32));
+static_assert(allocated_flag == (u64{1} << 40));
+static_assert(allocated_word == (u64{0xffff} << 41));
+static_assert(balloc<u32>(0) == (u64{0xffff'ffff} << 32));
+static_assert(balloc<u8>(u64{1} << 18) == (u64{0xff} << 32));
 static_assert(balloc<u16>(~(u64{0xffff} << 32)) == (u64{0xffff} << 32));
-static_assert(balloc<u8>(u64{0xffff'ffff} << 16) == (u64{0xff} << 56));
+static_assert(balloc<u8>(u64{0xffff'ffff} << 16) == (u64{0xff} << 48));
 static_assert(balloc<bool>(u64{0xffff'ffff} << 16, bit_scope::pipe) ==
-              (u64{1} << 56));
+              (u64{1} << 48));
 static_assert(balloc<bool>((u64{0xffff'ffff} << 16) | (u64{0xf} << 56),
-                           bit_scope::pipe) == (u64{1} << 60));
+                           bit_scope::pipe) == (u64{1} << 48));
 static_assert(balloc<bool>((u64{0xffff'ffff} << 16) | (u64{0x1f} << 56)) ==
-              (u64{1} << 61));
+              (u64{1} << 48));
 static_assert(balloc<bool>((u64{0xffff'ffff} << 16) | (u64{0x7f} << 56)) ==
-              (u64{1} << 63));
+              (u64{1} << 48));
 
 constexpr u64 high_byte = balloc<u8>(~(u64{0xff} << 56));
 struct allocated_user_state {

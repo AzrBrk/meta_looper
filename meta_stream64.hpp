@@ -35,10 +35,13 @@ using meta_core64::window_fn_t;
 
 namespace ops {
 
-// Build a GATES instruction, keeping the 48 user bits.
+// Build a GATES instruction, keeping the 48 user bits. A direction bit already
+// present on the word is carried along (it is set-only in the ISA).
 constexpr u64 gates(u64 word, u8 g) noexcept {
+  const bool dir = meta_core64::isa::gates_sets_direction(
+      meta_core64::uw::mail_v(word));
   return meta_core64::uw::with_mail(
-      word, meta_core64::isa::encode(meta_core64::isa::f_gates, g));
+      word, meta_core64::isa::gates_mail(g, dir));
 }
 constexpr u64 nop(u64 word) noexcept {
   return meta_core64::uw::with_mail(
@@ -83,6 +86,13 @@ constexpr u8 gates_of(u64 word) noexcept {
                  static_cast<u8>((arg >> 2) & 0xFF),
                  select8(explicit_gates, static_cast<u8>(arg),
                          meta_core64::gates::defaults));
+}
+
+// Request a GATES instruction that sets forward_direction (set-only) while
+// keeping the gates byte the word is already asking for.
+constexpr u64 set_forward_direction(u64 word) noexcept {
+  return meta_core64::uw::with_mail(
+      word, meta_core64::isa::gates_mail(gates_of(word), true));
 }
 
 // Adjust the requested gates: `add` is OR-ed in, `drop` is cleared.
@@ -137,29 +147,28 @@ inline constexpr u8 stop_mask =
     static_cast<u8>(meta_core64::gates::cont | meta_core64::gates::rec |
                     meta_core64::gates::gen);
 
-// stream_states_co's own 8-bit state block (USER bits 32..39). It is computed
-// once at the entry (see stream_seed below), then stream_cond64 owns it: the
-// wrapper re-writes it every window, so a user Fn cannot touch it (self-owned),
-// and the drop mask reads it (self-read). Bits 45..47 belong to the pipe;
-// bits 40..44 stay free for the user Fn's own marks.
-//
-//   bit 32  no_generator   generator is meta_empty_o (set in pre_gen, kept live)
-//   bit 33  gen_uninit     generator is an uninitialized meta object
-//   bit 34  rec_uninit     receiver is an uninitialized meta object
-//   bit 35  gen_no_arg     generator's initialize cannot run with no args
-//   bit 36  rec_no_arg     receiver's initialize cannot run with no args
-//   bit 37         full-round plan active; bits 0..31 then hold its end POS
-//   bits 38..39    reserved
-inline constexpr std::size_t stream_state_shift = 32;
-inline constexpr meta_core64::u64 stream_state_mask = meta_core64::u64{0xFF}
-                                                      << stream_state_shift;
-inline constexpr meta_core64::u64 no_generator_bit = meta_core64::u64{1} << 32;
-inline constexpr meta_core64::u64 gen_uninit_bit   = meta_core64::u64{1} << 33;
-inline constexpr meta_core64::u64 rec_uninit_bit   = meta_core64::u64{1} << 34;
-inline constexpr meta_core64::u64 gen_no_arg_bit   = meta_core64::u64{1} << 35;
-inline constexpr meta_core64::u64 rec_no_arg_bit   = meta_core64::u64{1} << 36;
-inline constexpr meta_core64::u64 round_plan_bit   = meta_core64::u64{1} << 37;
-inline constexpr meta_core64::u64 round_plan_mask  = 0xFFFF'FFFF;
+// stream_cond64's own bits live at the low edge of lw::FLAGS (L bits 48..53).
+// They are seeded once at entry from the generator/receiver types, then updated
+// on the looper word through the round-entry hook; drop_mask reads them from L.
+//   flag bit 0  no_generator   generator is meta_empty_o (kept live per round)
+//   flag bit 1  gen_uninit     generator is an uninitialized meta object
+//   flag bit 2  rec_uninit     receiver is an uninitialized meta object
+//   flag bit 3  gen_no_arg     generator's initialize cannot run with no args
+//   flag bit 4  rec_no_arg     receiver's initialize cannot run with no args
+//   flag bit 5  round_plan     full-round plan active
+// flag bit 6 is forward_direction (core-owned); bit 7 stays free.
+inline constexpr u8 no_generator_flag = u8{1} << 0;
+inline constexpr u8 gen_uninit_flag   = u8{1} << 1;
+inline constexpr u8 rec_uninit_flag   = u8{1} << 2;
+inline constexpr u8 gen_no_arg_flag   = u8{1} << 3;
+inline constexpr u8 rec_no_arg_flag   = u8{1} << 4;
+inline constexpr u8 round_plan_flag   = u8{1} << 5;
+inline constexpr u8 stream_flags_mask =
+    static_cast<u8>(no_generator_flag | gen_uninit_flag | rec_uninit_flag |
+                    gen_no_arg_flag | rec_no_arg_flag | round_plan_flag);
+// The round plan's 16-bit end POS lives at the low edge of USER (USER bits
+// 0..15, full-U bits 16..31); balloc reserves it so user fields stay contiguous.
+inline constexpr u64 plan_user_mask = 0xFFFF;
 inline constexpr u64 pipe_upstream_died_bit = u64{1} << 45;
 inline constexpr u64 pipe_emit_bit = u64{1} << 46;
 inline constexpr u64 pipe_flush_bit = u64{1} << 47;
@@ -177,7 +186,7 @@ inline constexpr bool steady_receiver<meta_object<Payload, Fn>> = true;
 // "uninitialized" and "cannot no-arg initialize" are type facts, so they are
 // computed here, once, and never again inside the wrapper.
 template <meta_object_t Gen, meta_object_t Rec>
-constexpr meta_core64::u64 stream_seed() {
+constexpr u8 stream_seed() {
   constexpr bool gen_has_init = has_initializer<typename Gen::function>;
   constexpr bool gen_can_noarg =
       meta_objects::initialize_details::no_arguments_initializable<
@@ -188,21 +197,12 @@ constexpr meta_core64::u64 stream_seed() {
           typename Rec::function>;
   constexpr bool gen_no_arg = gen_has_init && !gen_can_noarg;
   constexpr bool rec_no_arg = rec_has_init && !rec_can_noarg;
-  return select64(meta_empty_object_t<Gen>, no_generator_bit, u64{0}) |
-         select64(uninitialized_meta_object_t<Gen>, gen_uninit_bit, u64{0}) |
-         select64(uninitialized_meta_object_t<Rec>, rec_uninit_bit, u64{0}) |
-         select64(gen_no_arg, gen_no_arg_bit, u64{0}) |
-         select64(rec_no_arg, rec_no_arg_bit, u64{0});
-}
-
-// The full initial user word: a NOP mail plus the 8-bit state block computed
-// once at the entry (stream_seed). The looper threads this USER field through
-// every window, and stream_cond64 re-owns the block each window.
-template <class Gen, class Rec>
-constexpr meta_core64::u64 stream_seed_word() {
-  return meta_core64::uw::make(
-      meta_core64::isa::encode(meta_core64::isa::f_nop, 0),
-      stream_seed<Gen, Rec>());
+  return static_cast<u8>(
+      select64(meta_empty_object_t<Gen>, no_generator_flag, u64{0}) |
+      select64(uninitialized_meta_object_t<Gen>, gen_uninit_flag, u64{0}) |
+      select64(uninitialized_meta_object_t<Rec>, rec_uninit_flag, u64{0}) |
+      select64(gen_no_arg, gen_no_arg_flag, u64{0}) |
+      select64(rec_no_arg, rec_no_arg_flag, u64{0}));
 }
 
 constexpr u8 drop(u8 g, u8 bits) noexcept { return static_cast<u8>(g & ~bits); }
@@ -213,7 +213,7 @@ constexpr u8 drop(u8 g, u8 bits) noexcept { return static_cast<u8>(g & ~bits); }
 // window 3 reads window 2's latched gates byte); U is the user word (the 8-bit
 // stream state block lives in its USER field).
 template <u8 Window, meta_object_t Obj>
-constexpr u8 drop_mask(meta_core64::u64 L, meta_core64::u64 U) noexcept {
+constexpr u8 drop_mask(meta_core64::u64 L, meta_core64::u64) noexcept {
   if constexpr (Window == 0) {
     if constexpr (meta_timer_object_t<Obj>) {
       return select8(!Obj::timer::value, stop_mask, u8{0});
@@ -239,23 +239,23 @@ constexpr u8 drop_mask(meta_core64::u64 L, meta_core64::u64 U) noexcept {
       // Rule 1 (bits): no generator + receiver cannot no-arg initialize → stop.
       // The receiver's uninitialized / no-arg facts were computed once at the
       // entry into the stream state block, not re-derived from the type here.
-      const meta_core64::u64 st = meta_core64::uw::user_v(U);
-      const bool no_gen = (st & no_generator_bit) != 0;
-      const bool rec_uninit = (st & rec_uninit_bit) != 0;
-      const bool rec_no_arg = (st & rec_no_arg_bit) != 0;
+      const u8 st = meta_core64::lw::flags_v(L);
+      const bool no_gen = (st & no_generator_flag) != 0;
+      const bool rec_uninit = (st & rec_uninit_flag) != 0;
+      const bool rec_no_arg = (st & rec_no_arg_flag) != 0;
       return select8(no_gen && rec_uninit && rec_no_arg, stop_mask, u8{0});
     }
   } else {
     // Window 3 (post_rec).
-    const meta_core64::u64 st = meta_core64::uw::user_v(U);
+    const u8 st = meta_core64::lw::flags_v(L);
     // Window 2's latched gates byte (this round's pre_rec decision).
     const u8 g2 = meta_core64::lw::gates_v(L);
-    const bool no_gen = (st & no_generator_bit) != 0;
+    const bool no_gen = (st & no_generator_flag) != 0;
     const bool was_receive =
         (g2 & meta_core64::gates::rec) != 0 &&
         (g2 & meta_core64::gates::init) == 0;
     const bool gen_failed =
-        (st & gen_uninit_bit) != 0 && (st & gen_no_arg_bit) != 0;
+        (st & gen_uninit_flag) != 0 && (st & gen_no_arg_flag) != 0;
     bool stop = false;
     // Rule 2 (eol kept): no generator + receiver eol → stop.
     if constexpr (!meta_empty_object_t<Obj>) {
@@ -288,7 +288,7 @@ consteval u64 balloc(u64 occupied_bits_mask, bit_scope scope = bit_scope::stream
     throw "balloc: field is wider than the user word";
   } else {
     u64 occupied = occupied_bits_mask | meta_core64::uw::mail_mask |
-                   (details::stream_state_mask << meta_core64::uw::user_shift);
+                   (details::plan_user_mask << meta_core64::uw::user_shift);
     if (scope == bit_scope::pipe) {
       occupied |= details::pipe_state_mask << meta_core64::uw::user_shift;
     } else if (scope != bit_scope::stream) {
@@ -311,32 +311,96 @@ consteval u64 balloc(u64 occupied_bits_mask, bit_scope scope = bit_scope::stream
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
 template <window_fn_t Fn = unchanged, bool Advance = true>
 struct stream_cond64 {
-  template <u64 L, u64 U, meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
+  template <meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
+  static constexpr u8 seed_looper_flags() {
+    return details::stream_seed<Gen, Rec>();
+  }
+
+  // Keep the looper-resident stream flags live on L at each round entry.
+  template <u64 L, u64 U, meta_objects::meta_object_t Rec,
+            meta_objects::meta_object_t Gen>
+  static constexpr u64 round_entry_looper = [] {
+    using namespace meta_core64;
+    constexpr u8 cur = lw::flags_v(L);
+    constexpr auto pos = lw::pos_v(L);
+    constexpr bool no_timers = lw::t0_v(L) == 0 && lw::t1_v(L) == 0;
+    constexpr u8 base = static_cast<u8>(
+        (cur & static_cast<u8>(~details::no_generator_flag)) |
+        select8(meta_objects::meta_empty_object_t<Gen>,
+                details::no_generator_flag, u8{0}));
+    if constexpr (Advance && std::same_as<Fn, unchanged>) {
+      constexpr u8 no_plan = static_cast<u8>(base & ~details::round_plan_flag);
+      if constexpr (pos == 0) {
+        constexpr auto end =
+            meta_iostream::finite_istream_detail::planned_rounds<Gen>;
+        constexpr bool can_plan =
+            no_timers && details::steady_receiver<Rec> &&
+            isa::is_nop(uw::mail_v(U)) &&
+            (base & (details::no_generator_flag | details::gen_no_arg_flag)) == 0 &&
+            (base & details::round_plan_flag) == 0 &&
+            (uw::user_v(U) & details::plan_user_mask) == 0 &&
+            end > 1 && end <= lw::pos_max;
+        if constexpr (can_plan)
+          return lw::with_flags(L, static_cast<u8>(no_plan |
+                                                   details::round_plan_flag));
+        else
+          return lw::with_flags(L, no_plan);
+      } else if constexpr ((base & details::round_plan_flag) != 0) {
+        constexpr u16 end =
+            static_cast<u16>(uw::user_v(U) & details::plan_user_mask);
+        constexpr bool cont = no_timers && pos < end;
+        if constexpr (cont)
+          return lw::with_flags(L, static_cast<u8>(no_plan |
+                                                   details::round_plan_flag));
+        else
+          return lw::with_flags(L, no_plan);
+      } else {
+        return lw::with_flags(L, no_plan);
+      }
+    } else {
+      return lw::with_flags(L, static_cast<u8>(base & ~details::round_plan_flag));
+    }
+  }();
+
+  template <u64 L, u64 U, meta_objects::meta_object_t Rec,
+            meta_objects::meta_object_t Gen>
     requires (Advance && std::same_as<Fn, unchanged>)
   static constexpr u64 round_entry = [] {
     using namespace meta_core64;
-    constexpr u64 flags = uw::user_v(U);
+    constexpr u8 cur = lw::flags_v(L);
     constexpr auto pos = lw::pos_v(L);
     constexpr bool no_timers = lw::t0_v(L) == 0 && lw::t1_v(L) == 0;
+    constexpr u8 base = static_cast<u8>(
+        (cur & static_cast<u8>(~details::no_generator_flag)) |
+        select8(meta_objects::meta_empty_object_t<Gen>,
+                details::no_generator_flag, u8{0}));
+    constexpr u64 user = uw::user_v(U);
     if constexpr (pos == 0) {
-      if constexpr (no_timers && details::steady_receiver<Rec> &&
-                    isa::is_nop(uw::mail_v(U)) &&
-                    (flags & (details::round_plan_mask | details::no_generator_bit |
-                              details::gen_no_arg_bit)) == 0) {
-        constexpr auto end = meta_iostream::finite_istream_detail::planned_rounds<Gen>;
-        if constexpr (end > 1 && end <= details::round_plan_mask)
-          return ops::user(U, flags | details::round_plan_bit | end);
-      }
-      return ops::user(U, flags & ~details::round_plan_bit);
-    } else if constexpr ((flags & details::round_plan_bit) != 0) {
-      if constexpr (no_timers && pos < (flags & details::round_plan_mask)) {
+      constexpr auto end =
+          meta_iostream::finite_istream_detail::planned_rounds<Gen>;
+      constexpr bool can_plan =
+          no_timers && details::steady_receiver<Rec> &&
+          isa::is_nop(uw::mail_v(U)) &&
+          (base & (details::no_generator_flag | details::gen_no_arg_flag)) == 0 &&
+          (base & details::round_plan_flag) == 0 &&
+          (user & details::plan_user_mask) == 0 &&
+          end > 1 && end <= lw::pos_max;
+      if constexpr (can_plan)
+        return ops::user(U, (user & ~details::plan_user_mask) |
+                                u64{static_cast<u16>(end)});
+      else
+        return U;
+    } else if constexpr ((base & details::round_plan_flag) != 0) {
+      constexpr u16 end =
+          static_cast<u16>(user & details::plan_user_mask);
+      if constexpr (no_timers && pos < end)
         return ops::delay_gates(U, 0, gates::defaults, true, false,
                                 isa::delay_scope::next_round);
-      } else {
-        return ops::user(U, flags & ~(details::round_plan_mask | details::round_plan_bit));
-      }
+      else
+        return ops::user(U, user & ~details::plan_user_mask);
+    } else {
+      return U;
     }
-    return U;
   }();
 
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
@@ -349,23 +413,7 @@ struct stream_cond64 {
         return ops::delay_gates(U, 1, gates::defaults, false, false);
       }
     }
-    u64 word = Fn::template value<Window, L, U, Obj>;
-    // Self-owned 8-bit state block: the user Fn cannot write it. We re-read the
-    // block from U (the entry seed carried it in; the wrapper is the only writer
-    // afterwards), so a user Fn's marks in bits 32..39 are discarded.
-    const u64 owned = uw::user_v(U) & details::stream_state_mask;
-    word = uw::with_user(word,
-                         (uw::user_v(word) & ~details::stream_state_mask) |
-                             owned);
-    // pre_gen: latch "no generator" into the owned block (a pipe node's upstream
-    // produce is dynamic, so this one fact is still set per-round).
-    if constexpr (Window == 0) {
-      if constexpr (meta_objects::meta_empty_object_t<Obj>) {
-        word = uw::with_user(word,
-                             uw::user_v(word) | details::no_generator_bit);
-      }
-    }
-    return word;
+    return Fn::template value<Window, L, U, Obj>;
   }();
 
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
@@ -395,6 +443,8 @@ template <u64 I,
                                          ~meta_core64::gates::obs),
           u8 emit_bits = meta_core64::gates::defaults>
 struct exactly_at {
+  static_assert(I < meta_core64::lw::pos_max,
+                "exactly_at: round index must be below the 16-bit POS limit");
   static constexpr u16 gates_instruct =
       meta_core64::isa::encode(meta_core64::isa::f_gates, 0);
   static constexpr u16 keep_gates_instruct =
@@ -404,7 +454,7 @@ struct exactly_at {
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
     const u64 w = U & ~meta_core64::uw::mail_mask;  // keep USER, rebuild MAIL
-    constexpr meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+    constexpr meta_core64::u16 pos = meta_core64::lw::pos_v(L);
     if constexpr (pos == I) {
       return w | emit_gates_instruct;
     } else if constexpr (pos == I + 1 && W == 0) {
@@ -439,7 +489,7 @@ struct ignore_rounds {
 
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
-    const meta_core64::u32 pos = meta_core64::lw::pos_v(L);
+    const meta_core64::u16 pos = meta_core64::lw::pos_v(L);
     // Closed-range test -> 0xFF / 0x00, and-ed with Mask: this round's drop.
     const bool inside = (pos >= First) & (pos <= Last);
     const u8 drop = static_cast<u8>(Mask & meta_core64::mask8(inside));

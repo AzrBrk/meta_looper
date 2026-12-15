@@ -23,8 +23,9 @@
 // The implementation is built entirely on meta_looper:
 //
 //   - The slot generator advances the type stream and layout iterator together.
-//     The public generator descends into child slots; runtime iterator tables
-//     collect the top-level offsets with meta_ostream<> or meta_rostream<>.
+//     The public generator descends into child slots; top-level cursor types and
+//     offsets are collected with G_FORWARD + for_each (the last observed round
+//     returns the accumulated result). Reverse order uses forward_direction.
 //   - Total size rounds the final seek_to's advance_t by the layout alignment.
 //   - type_mask: a direct pack fold over const_convertible, packed into two u64 halves
 //     (low = bits 0..63, high = 64..127). The old class-type 128-bit MSO bitmap is retired (D1);
@@ -52,8 +53,8 @@
 #include <utility>
 
 #include "meta_core64.hpp"
-#include "meta_ios.hpp"
-#include "meta_stream.hpp"
+#include "meta_states.hpp"
+#include "meta_iostream.hpp"
 #include "meta_stream_control.hpp"
 
 namespace type_safe_aligned {
@@ -148,6 +149,7 @@ struct layout_spec {
 
   using source = meta_istream_list<typename cell<stored_type_t<Ty>>::type...>;
   using receiver = meta_aligned_iterator<iterator_alignment>;
+  static constexpr std::size_t slot_count = sizeof...(Ty);
   static constexpr std::size_t alignment = iterator_alignment == 0
       ? max_alignof_v<typename cell<stored_type_t<Ty>>::type...> : Alignment;
 };
@@ -247,6 +249,62 @@ struct advance_layout {
 template <class Spec>
 using layout_generator = meta_ret_object<advance_layout<Spec>, end_of_ret<seek_result>>;
 
+// Layout extraction condition. G_FORWARD at post_gen publishes the cursor
+// produced by this round; only the last round observes the callback, so its
+// product pack is the complete slot sequence. Reverse sets forward_direction
+// (GATES A8, set-only), which makes for_each prepend each product instead.
+template <u16 Last, bool Reverse>
+struct offset_extract_condition {
+  template <u8 W, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    using namespace meta_core64;
+    constexpr u16 pos = lw::pos_v(L);
+    constexpr u8 base = static_cast<u8>(
+        pos == Last ? gates::defaults
+                    : static_cast<u8>(gates::defaults & ~gates::obs));
+    constexpr u8 g = static_cast<u8>(
+        base | ((W == post_gen_exec) ? gates::fwd : u8{0}));
+    u64 word = meta_stream64::ops::gates(U, g);
+    if constexpr (Reverse)
+      word = meta_stream64::ops::set_forward_direction(word);
+    return word;
+  }();
+};
+
+template <u16 Last, bool Reverse, class Spec>
+using offset_extract_run = meta_states::run<
+    meta_ios::stream_states_co<offset_extract_condition<Last, Reverse>>,
+    meta_iostream::meta_iterator, layout_generator<Spec>>;
+
+template <bool Reverse, class Spec>
+consteval auto offset_type_identity() {
+  static_assert(Spec::slot_count > 0,
+                "layout extraction requires at least one slot");
+  using extract =
+      offset_extract_run<static_cast<u16>(Spec::slot_count - 1), Reverse, Spec>;
+  return extract::for_each([](auto, auto&&... products) {
+    return std::type_identity<exp_list<
+        std::remove_cvref_t<decltype(products)>...>>{};
+  });
+}
+
+template <bool Reverse, class Spec>
+using offset_types_t =
+    typename decltype(offset_type_identity<Reverse, Spec>())::type;
+
+template <bool Reverse, class Spec>
+consteval std::array<std::size_t, Spec::slot_count> offset_array() {
+  static_assert(Spec::slot_count > 0,
+                "layout extraction requires at least one slot");
+  using extract =
+      offset_extract_run<static_cast<u16>(Spec::slot_count - 1), Reverse, Spec>;
+  return extract::for_each([](auto, auto&&... products) {
+    static_assert(sizeof...(products) == Spec::slot_count);
+    return std::array<std::size_t, Spec::slot_count>{
+        std::remove_cvref_t<decltype(products)>::value...};
+  });
+}
+
 template <meta_ret_object_t Slots, class Cursor, meta_object_t Child = meta_empty_o>
 struct leaf_position : Cursor, end_of_stream<false> {
   using slots = Slots;
@@ -311,9 +369,6 @@ struct flatten_layout {
 template <class Spec, pure_meta_object_t Output>
 using layout_result = meta_produce_t<
     typename run<stream_states_co<>, Output, layout_generator<Spec>>::type::to>;
-
-template <class Spec, pure_meta_object_t Output>
-using offset_stream = layout_result<Spec, Output>;
 
 template <class T, class Key = std::remove_cv_t<T>>
 struct leaf_types {
@@ -915,15 +970,15 @@ struct aligned_iterator_storage {
 
 // Forward and reverse tables collect absolute cursors from the same generator.
 template <std::size_t Alignment = 0, class... Ty>
-using aligned_offset_stream = layout_details::offset_stream<
-    layout_details::layout_spec<Alignment, Ty...>, meta_ostream<>>;
+using aligned_offset_stream = layout_details::offset_types_t<
+    false, layout_details::layout_spec<Alignment, Ty...>>;
 
-// Reverse offset stream: meta_rostream prepends each step seek_to, so the resulting list already
-// is a reversed table of absolute coordinates - entry j is the seek_to of reverse slot j, with
-// value as the offset from the buffer start, type as that slot type and destroy built in.
+// Reverse table: reverse G_FORWARD prepends each cursor (forward_direction=1),
+// so entry j is the seek_to of reverse slot j, with value as the offset from the
+// buffer start, type as that slot type and destroy built in.
 template <std::size_t Alignment = 0, class... Ty>
-using reverse_aligned_offset_stream = layout_details::offset_stream<
-    layout_details::layout_spec<Alignment, Ty...>, meta_rostream<>>;
+using reverse_aligned_offset_stream = layout_details::offset_types_t<
+    true, layout_details::layout_spec<Alignment, Ty...>>;
 
 namespace layout_detail {
 
@@ -975,7 +1030,7 @@ struct aligned_layout {
       (slot_naturally_aligned<Alignment, stored_type_t<Ty>>() && ...);
 // offsets[i] is the absolute byte offset of slot i from the buffer start (not a neighbour delta).
   static constexpr auto offsets =
-      to_meta_array_t<aligned_offset_stream<Alignment, Ty...>>::array();
+      layout_details::offset_array<false, spec>();
   static constexpr std::size_t size = sizeof...(Ty);
 // Total layout bytes = the position after the last slot, which is also where end / rend point.
   static constexpr std::size_t total_size = field_size<Alignment, Ty...>();
@@ -1112,7 +1167,7 @@ class type_safe_aligned_iterator {
   }
 };
 
-// Reverse iterator: consumes the reversed absolute coordinate table produced by meta_rostream.
+// Reverse iterator: consumes the reversed absolute coordinate table produced by reverse G_FORWARD.
 //   - the state is the reverse index: ++ increments it, rend is sizeof...(Ty), same as std::reverse_iterator;
 //   - addresses come from that table offsets[j] (absolute), never through the forward table;
 //   - the checked proxy is instantiated over the reversed type list, so reverse index j is its bitmap bit;
@@ -1127,8 +1182,9 @@ class type_safe_aligned_reverse_iterator {
                 "without unaligned access (use meta_wire_iterator for wire data, "
                 "or alignment >= alignof(T))");
 
+  using spec = layout_details::layout_spec<Alignment, Ty...>;
   using seek_list = reverse_aligned_offset_stream<Alignment, Ty...>;
-  static constexpr auto offsets = to_meta_array_t<seek_list>::array();
+  static constexpr auto offsets = layout_details::offset_array<true, spec>();
 // Reversed type list: reverse slot j maps to bit j of aligned_iterator_storage<Ty_reversed...>.
   using reversed_types =
       typename seek_list::template for_each<layout_detail::seek_type>;

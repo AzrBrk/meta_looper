@@ -23,10 +23,9 @@ namespace meta_ios {
 // stream_states_co<Fn> is the value-plane condition carrier: a seed user word
 // plus the plain window Fn (the stream rules live in
 // meta_stream64::stream_cond64). It is NOT a meta object, so the type-plane
-// protocol can never mistake it for one (AGENTS.md rule 9). With no explicit
-// seed the 8-bit state block starts at zero and pre_gen latches no_generator;
-// an entry that knows the generator/receiver types (stream_run below) bakes the
-// whole block into the seed instead.
+// protocol can never mistake it for one (AGENTS.md rule 9). The stream state
+// block lives in L.FLAGS (L bits 48..53); stream_cond64 seeds and updates it
+// through its looper hooks, while Seed stays the initial USER word.
 template <meta_core64::window_fn_t Fn = meta_stream64::unchanged,
           meta_core64::u64 Seed = meta_core64::u64{0}>
 using stream_states_co =
@@ -45,9 +44,9 @@ struct entry {
     if constexpr (has_condition) {
       return std::type_identity<meta_states::run<tail, Receiver, Generator, Args...>>{};
     } else {
-      using condition = stream_states_co<meta_stream64::unchanged,
-          meta_stream64::details::stream_seed_word<Generator, Receiver>()>;
-      return std::type_identity<meta_states::run<condition, Receiver, Generator, Args...>>{};
+      return std::type_identity<meta_states::run<
+          stream_states_co<meta_stream64::unchanged>, Receiver, Generator,
+          Args...>>{};
     }
   }
 

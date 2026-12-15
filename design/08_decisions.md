@@ -39,11 +39,15 @@
   只在第 I 轮回调）无法表达。
 - **被否**：删掉 `G_NOT_SKIP` 只留 `REC`。
 
-### D6 `POS` 放进 looper word（u32），不进类型参数
+### D6 `POS` 放进 looper word，不进类型参数
 
-- **决策**：`POS` 是 looper word 的 u32 字段；`index_of` 从 looper word 读。
-- **理由**：用户明确要求占位放字；掩码可复原越权写入；u32 同时消除 u16 溢出。
-- **被否**：`POS` 作为 `integral_constant<size_t, I>` 类型参数。
+- **决策**：`POS` 是 looper word 的 16 位字段（bits 32..47），`index_of` 从 looper word 读；
+  高位 bits 48..55 划分为 8 位 `FLAGS`。`POS` 到达 `0xFFFF` 为终止哨兵并
+  无条件停机，不回绕。
+- **理由**：用户明确要求占位放字；掩码可复原越权写入；16 位对齐 8 位字段，
+  实际 loop 远不到 65536 轮，溢出边界用无条件停机兜底。
+- **被否**：`POS` 作为 `integral_constant<size_t, I>` 类型参数；32 位 `POS` 挤占
+  可用于长期 flags 的位空间。
 
 ### D7 计时器：计数进字，target 用类型
 

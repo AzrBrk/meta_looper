@@ -86,9 +86,11 @@ static_assert(observed() == 1);
   `for_each_forward` 仍按 `pre_rec` 的 `G_CONSUME` 消耗实参，即使该轮不回调；
   未执行到 `pre_rec` 时才用结束窗口的 `G_CONSUME`。
 - `G_FORWARD` 默认关闭，不交换生成器与接收器。每轮最后一个最终置位的窗口提交一个产物；
-  `for_each` / `for_each_void` 在每次回调的实参末尾按顺序追加本次遍历已提交的所有产物，
-  每次以 `meta_produce_t<Obj>{}` 构造。两个 `for_each_forward*` 入口不受影响。
-- 轮尾递增位置一次、递减两个 `u8` 压制计时器，并清除 `G_FINISH` 和 `G_FORWARD`。
+  `for_each` / `for_each_void` 把本次遍历已提交的所有产物放在实参之后传入，每次以
+  `meta_produce_t<Obj>{}` 构造。方向由 `FLAGS.forward_direction` 控制：0 追加到产物序列
+  末尾，1 前插到开头（`GATES` 指令 A8 置位型设置）。两个 `for_each_forward*` 入口不受影响。
+- 轮尾递增 16 位位置一次（到 `0xFFFF` 后无条件停机、不回绕）、递减两个 `u8` 压制计时器，
+  并清除 `G_FINISH` 和 `G_FORWARD`。
   `set_suppression_timer<Bit>(U, count)` 生成指令，自动使用第一个空槽；
   压制立即作用于门位，`G_FINISH` 不受压制。
 - 值面条件观察整个 `Obj`。类型面调用另走 `meta_object_invoke`：MSO 接收器观察完整对象，
@@ -102,15 +104,15 @@ static_assert(observed() == 1);
 无生成器时还在 `post_rec` 检查接收器产物的 `eol`。规则触发时可把用户指令改写成 `GATES`。
 `meta_timer_object` 则通过 `::timer::value` 在各自的 **pre** 窗口判断耗尽，避免再次推进已耗尽对象。
 
-`USER` 字段的相对 bits 32..39（整个 `U` 的 bits 48..55）由流包装器维护，用户写入会被覆盖。
-`meta_stream64::balloc<T>(occupied_mask)` 可在完整 `U` 字中分配避开保留位的连续字段；
+流包装器的状态位位于 looper word 的 `FLAGS` 低 6 位（L bits 48..53）；`USER` 相对
+bits 0..15（整个 `U` 的 bits 16..31）保留给 `round_plan` 的 16 位结束位置。
+`meta_stream64::balloc<T>(occupied_mask)` 可在完整 `U` 字中分配避开这两段保留位的连续字段；
 传 `bit_scope::pipe` 还会避开 pipe 位，详见 [流状态说明](meta_states_looper.md#13-可运行的有限流示例)。
 `meta_ios::stream_run<Receiver, [Generator], Args..., [Condition]>` 将满足 `window_condition_t`
-的末尾参数当作显式条件，原样使用其种子；省略条件时才按对象类型预填充该块。
-例如，可写 `stream_run<Receiver, stream_states_co<Fn>>`，不必写 `meta_empty_o` 占位。
-取下可选条件后，只有首项是元对象才把它当作生成器；普通 `run<stream_states_co<>, ...>`
-使用默认零种子，空源标志由
-`pre_gen` 补记。不存在独立的 128 位载体或高字计时器保留区。
+的末尾参数当作显式条件，原样使用其种子。流状态由 `stream_cond64` 的
+`seed_looper_flags` / `round_entry_looper` 钩子写入 `L.FLAGS`；例如可写
+`stream_run<Receiver, stream_states_co<Fn>>`，不必写 `meta_empty_o` 占位。
+不存在独立的 128 位载体或高字计时器保留区。
 详细布局、计时器和预置门位见 [looper 使用手册](meta_states_looper.md)。
 
 ## 上层组合
@@ -672,10 +674,12 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 
 ### 对齐布局实现（`type_safe_aligned_iterator.hpp`）
 
-- **偏移表**：布局生成器按槽产出 `seek_to`，正向用 `meta_ostream<>`
-  收成"绝对偏移表"，反向用 `meta_rostream<>` 收成"逆序的绝对坐标表"（偏移仍相对缓冲区
-  起点，只是顺序反了）。两个迭代器各用自己的表，槽位号就是表的下标，不做跨表换算；
-  `offsets[i]` 是绝对偏移而不是相邻差值，`++` 只查表重新定位。
+- **偏移表**：布局生成器按槽产出 `seek_to`；自定义偏移提取条件在 `post_gen` 置
+  `G_FORWARD`，只让最后一轮 `OBS`，由 `for_each` 在最后一轮回调直接返回
+  `std::array<std::size_t, N>` 偏移表。反向提取通过 `f_gates` 的 A8 置
+  `FLAGS.forward_direction=1`，利用反向 `G_FORWARD` 前插得到逆序表（不依赖
+  `meta_pipe` / `meta_ostream` / `meta_rostream`）。两个迭代器各用自己的表，槽位号就是
+  表的下标，不做跨表换算；`offsets[i]` 是绝对偏移而不是相邻差值，`++` 只查表重新定位。
 - **`type_mask`**：`type_mask_series` 直接折叠类型包，低、高两个 `u64` 分别记录
   0..63 和 64..127 号槽位的匹配结果，不经过 MSO 或位反转。布局最多支持 128 个槽位，
   超限在编译期拒绝。
@@ -691,7 +695,7 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
   运算符保持"一运算符一模板"、操作表只有一种签名。算术用 `double`（与既有结果一致），
   比较用 `long double`（能精确表示 `uint64` 与 `double`）；浮点操作数必须是整数值，
   非整数增量直接拒绝而不静默截断。
-- **反向迭代器**：直接吃 `meta_rostream` 的逆序绝对坐标表——状态是反向序号
+- **反向迭代器**：直接吃反向 `G_FORWARD` 提取的逆序绝对坐标表——状态是反向序号
   （`rend == sizeof...(Ty)`，与 `std::reverse_iterator` 同语义），地址取同一张表的
   `offsets[j]`，代理按逆序类型列表实例化（位号就是 `j`），`destroy` 让该槽位的 `seek_to`
   干活。

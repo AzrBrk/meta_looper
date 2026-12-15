@@ -265,12 +265,15 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
 
 ```
 bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
-    +-----------+-------------------------------+-------------------+
-    |    001    |          gates A0..A7         |    A8..A12 = 0    |
-    +-----------+-------------------------------+-------------------+
+    +-----------+-------------------------------+-----------+-------+
+    |    001    |          gates A0..A7         | dir  A9..A12 = 0  |
+    +-----------+-------------------------------+-----------+-------+
 ```
 
-`A0..A7` = 8 位门位掩码（见上面的门位条），`A8..A12` = 0；`REC/GEN` 置位时必须同时置 `CONT`。
+`A0..A7` = 8 位门位掩码（见上面的门位条），`A8` = `forward_direction` 置位位，
+`A9..A12` = 0；`REC/GEN` 置位时必须同时置 `CONT`。`A8=1` 把 looper word 的
+`FLAGS.forward_direction` 置 1，`A8=0` 保持原值（置位型，不提供清零语义）。
+`forward_direction=0` 时 `G_FORWARD` 产物追加到末尾，`=1` 时前插到产物序列开头。
 
 **TIMER（opcode 2）**
 
@@ -339,7 +342,9 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
   不自动续到第三轮。
 
 `FWD` 默认关闭，不继承到下一窗口；`keep = 1` 的预置也只在首次生效的窗口应用 `FWD`，
-其余门位照常保留。`communicate = 0` 跳过的不仅是用户 Fn，
+其余门位照常保留。`forward_direction` 是 looper flags 中的粘性位，只有 `GATES` 的
+`A8=1` 会置位；`NOP` / `TIMER` / `GATES_ARM` / `DELAY_GATES` 不修改它。
+`communicate = 0` 跳过的不仅是用户 Fn，
 还有该窗口的流规则（`stream_cond64` 的 `eol` / 计时器判定）；需要它们就保留
 `communicate = 1`。
 
@@ -369,7 +374,8 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
 consteval bool valid(u16 mail);    // 整个指令字，纯布尔掩码
 consteval u64  decode(u16 mail);   // 打包成一个 u64：
                                    //  0..7 gates, 8..15 count, 16..23 target,
-                                   //  24..31 family, 32 rebuild, 33 arm, 40..47 reason
+                                   //  24..31 family, 32 rebuild, 33 arm,
+                                   //  34 forward_direction, 40..47 reason
                                    //  DELAY_GATES：count = keep|communicate，
                                    //               target = stage 窗口（只为请求标识）
 constexpr u8 d_gates_v(u64);       // 全是移位/掩码访问

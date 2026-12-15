@@ -28,8 +28,19 @@
 
 | 字 | 字段（从低到高） |
 |---|---|
-| looper word `L` | `GATES` 0..7、`WINDOW` 8..9、`TARGET0` 10..12、`TARGET1` 13..15、`T0C` 16..23、`T1C` 24..31、`POS` 32..63 |
+| looper word `L` | `GATES` 0..7、`WINDOW` 8..9、`TARGET0` 10..12、`TARGET1` 13..15、`T0C` 16..23、`T1C` 24..31、`POS` 32..47、`FLAGS` 48..55、保留 56..63 |
 | user word `U` | `MAIL` 0..15、`USER` 16..63 |
+
+`FLAGS` 的 8 位布局（`stream_cond64` 的位连续贴低端，剩余位连续）：
+
+| `FLAGS` 位 | 含义 |
+|---|---|
+| 0 | `no_generator`（无生成器） |
+| 1 / 2 | 入口生成器 / 接收器未初始化 |
+| 3 / 4 | 入口生成器 / 接收器有 initializer 但不能无参初始化 |
+| 5 | `round_plan`（整轮计划启用） |
+| 6 | `forward_direction`（置位型，`G_FORWARD` 产物前插） |
+| 7 | 空闲 |
 
 ### 3.1 控制位
 
@@ -40,7 +51,7 @@
 | 2 | `G_CALL_GENERATOR` | 在窗口①之后推进 |
 | 3 | `G_NOT_SKIP` | `OBS`，允许观察回调 |
 | 4 | `G_FINISH` | 截断本轮后续窗口，不等于停止循环 |
-| 5 | `G_FORWARD` | 提交本窗口观察对象的产物，供 `for_each` / `for_each_void` 累积；不交换对象 |
+| 5 | `G_FORWARD` | 提交本窗口观察对象的产物，供 `for_each` / `for_each_void` 累积；方向由 `FLAGS.forward_direction` 决定；不交换对象 |
 | 6 | `G_INITIALIZE` | 在执行点用初始化替代推进或接收 |
 | 7 | `G_CONSUME` | `for_each_forward` 本轮是否消耗当前参数 |
 
@@ -50,14 +61,18 @@
 引擎维护 `L`；条件通过返回指令而非写回 `L` 来请求改门或装表。
 用 `meta_core64::uw::user_v(U)` 读取右对齐的 48 位用户区，
 `uw::with_user(U, bits)` 替换用户区并保留 `MAIL`。
-同一轮各窗口的 `POS` 一致；轮尾只递增一次，按 32 位回绕，窗口复位为 0。
+同一轮各窗口的 `POS` 一致；轮尾只递增一次，窗口复位为 0。`POS` 是 16 位：
+`0xFFFF` 是终止哨兵，到达后无条件停机、不再递增或回绕，最后可观察索引为 `0xFFFE`。
+`FLAGS` 由 looper 维护，条件通过 `round_entry_looper` 钩子或 `GATES` 指令更新；
+`forward_direction` 只能由 `f_gates` 的 A8 置位，清除需要新的 looper 种子。
 
 ## 4. 默认条件种子
 
 引擎从 `POS = 0`、窗口 0、双空计时器和 `meta_core64::gates::defaults` 开始。
 默认门位为 `CONT | REC | GEN | OBS | CONSUME`，没有 `FWD`、`FINISH` 或 `INIT`。
-条件的 `Seed` 只初始化 `U`；正常窗口的 `MAIL` 从 `NOP` 开始，除非本轮有预置门位。
-默认流条件的种子为 `u64{0}`。
+条件的 `Seed` 初始化 `U`；流条件还可通过 `seed_looper_flags<Rec, Gen>()` 把入口类型事实
+写入 `L.FLAGS`。正常窗口的 `MAIL` 从 `NOP` 开始，除非本轮有预置门位。
+默认流条件的 `USER` 种子为 `u64{0}`。
 
 ## 5. 如何写一个 Executor
 
@@ -146,10 +161,12 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 - `G_FORWARD` 不改变回调是否执行。每轮最多提交一个产物，取最后一个有效门位含 `FWD` 的窗口
   对象 `Obj`（见 §1）；握手中先开后清不算，未执行的窗口不参与。门位不延续，提交的产物
   类型在这次遍历中持续累积，包括未触发回调的轮次和跨 chunk 的情况。
-- `for_each` / `for_each_void` 的每次实际回调都在原有实参之后，按提交顺序追加截至本轮的
-  所有 `meta_produce_t<Obj>{}`。第一次提交前不追加；每次回调重新构造这些实参，不保留
-  运行期实例。每次独立遍历从空开始。`for_each_forward` / `for_each_forward_void` 和 pipe
-  回调不追加这些参数。
+- `FLAGS.forward_direction` 从本轮有效 `L` 读取：为 0 时 `for_each` / `for_each_void`
+  把产物追加到产物序列末尾；为 1 时前插到产物序列开头。调用者显式实参仍在最前。
+- `for_each` / `for_each_void` 的每次实际回调在原有实参之后传入截至本轮的所有
+  `meta_produce_t<Obj>{}`（顺序按上面的方向累积）。第一次提交前不追加；每次回调重新构造
+  这些实参，不保留运行期实例。每次独立遍历从空开始。`for_each_forward` /
+  `for_each_forward_void` 和 pipe 回调不追加这些参数。
 
 两种入口均用 `decltype(auto)` 返回最后一次实际回调的结果；没有回调时返回 `void`。
 `for_each_void` / `for_each_forward_void` 要求回调返回 `void`，无需为定位最后一个回调而前瞻。
@@ -165,11 +182,11 @@ pipe 的观察和参数消费另见 §18。
 |---|---|
 | `to` / `from` | 接收器 / 生成器对象类型 |
 | `to_t` / `from_t` | `get_type` 投影的 payload，不一定等于元对象产物 |
-| `cache` | `meta_produce_t<from>` |
+| `cache` / `to_cache` | `meta_produce_t<from>` / `meta_produce_t<to>` |
 | `states::L` / `states::U` | 轮尾两字状态，计时器已递减 |
 | `index()` | 轮尾 `POS - 1`；通常是刚结算的轮号 |
 | `value()` / `target_type()` | 接收器产物的值（若适用）/ `typeid` |
-| `left()` / `object()` | `exp_size<from>` / 默认构造一个 `to_t` |
+| `left()` / `object()` | `exp_size<from>` / 默认构造一个 `to_cache` |
 
 终态可能包括最后一次未观察的停止检查；它不一定是最后一次回调看到的视图。
 
@@ -346,8 +363,10 @@ int main() {
 生成器或接收器是 `meta_timer_object` 时分别在各自的 **pre** 窗口通过 `::timer::value`
 检查耗尽（包括 `meta_break_signal`），而不是再推进已经耗尽的对象。
 
-`USER` 的相对 bits 32..39（`U` 的 bits 48..55）由流包装器保留；用户 Fn 写入会被恢复。
-为窗口条件分配自己的字段时，可用 `meta_stream64::balloc<T>(occupied_bits_mask, scope)`：
+流包装器的 6 个状态位位于 `L.FLAGS` 低 6 位，不再占用 `USER`。`USER` 相对
+bits 0..15（完整 `U` 的 bits 16..31）由 `round_plan` 保存 16 位结束 `POS`，
+`balloc` 会自动排除这段。为窗口条件分配自己的字段时，可用
+`meta_stream64::balloc<T>(occupied_bits_mask, scope)`：
 
 ```cpp
 #include "meta_stream64.hpp"
@@ -361,31 +380,23 @@ constexpr auto count_shift = std::countr_zero(count_mask);
 
 掩码及 `count_shift` 都使用**完整 U 字**的位号。`balloc` 在编译期从低位开始寻找一段连续
 空位，宽度为无符号整数 `T` 的值位数（`bool` 为 1 位），返回字段掩码。每次分配应把之前的
-所有字段掩码 OR 后传为 `occupied_bits_mask`。MAIL 和 stream 保留位自动排除；
+所有字段掩码 OR 后传为 `occupied_bits_mask`。MAIL 和 stream 保留的 `round_plan` 16 位自动排除；
 默认 `bit_scope::stream` 可使用 pipe 专用位，`bit_scope::pipe` 则额外排除 pipe 的
 upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效时编译报错。
 
-此接口针对用户窗口 Fn。`stream_cond64<unchanged>` 的整轮快路径可能使用 `USER` 相对
-bits 0..31 保存结束位置，不能用默认条件的快路径长期保存这些位置中的自定义状态。
-省略条件的 `stream_run` 预先放入下表的类型事实，`run<stream_states_co<>, ...>` 默认不预填，
-窗口①可补记无源位：
-
-| `USER` 相对 bit | 含义 |
-|---|---|
-| 32 | 无生成器 |
-| 33 / 34 | 入口生成器 / 接收器未初始化 |
-| 35 / 36 | 入口生成器 / 接收器有 initializer 但不能无参初始化 |
-| 37 | 整轮计划启用（此时 `USER` 相对 bits 0..31 为计划的结束 `POS`） |
-| 38..39 | 保留 |
-
-预填事实参与初始化检查：例如无源且未初始化的接收器不能无参初始化时在窗口③停止。
+流状态位（无源、未初始化、无参初始化失败、整轮计划）现由 `stream_cond64` 的
+`seed_looper_flags` 与 `round_entry_looper` 钩子写入/更新 `L.FLAGS`；`stream_run` 和
+`run<stream_states_co<>, ...>` 使用同一套入口种子。预填事实参与初始化检查：例如无源
+且未初始化的接收器不能无参初始化时在窗口③停止。
 流规则无额外的初始化失败标志；触发规则时可改写 `MAIL` 为 `GATES`。需要保留
 装表或预置指令时，要考虑此窗口是否会触发流规则。
 
 ## 14. 进阶：手工拼 flags
 
 `flags_operator` 是 MSO 等类型面组件的字段工具，不是窗口条件的返回类型。
-想保存自己的 looper 标记，直接用 `meta_core64::uw` 操作 `U` 的 `USER` 字段。
+想保存自己的窗口标记，直接用 `meta_core64::uw` 操作 `U` 的 `USER` 字段。
+`forward_direction` 由 `f_gates` 的 A8 置位（置位型，A8=0 保持原值），
+`meta_stream64::ops::set_forward_direction(word)` 可生成对应指令。
 多段类型面状态用 `segment_bank`，详见 [MSO 的双载体](meta_objects.md#21-mso-的双载体)。
 
 ## 15. `meta_iostream.hpp` 中的常用元对象流
@@ -418,7 +429,8 @@ bits 0..31 保存结束位置，不能用默认条件的快路径长期保存这
 ## 16. 常见坑
 
 - 不要把窗口函数装进 `meta_states_object`；它没有类型面 `apply`。
-- 不要把自定义状态写进 `L` 的门位字节，或覆盖流和管道在 `USER` 中的保留位。
+- 不要把自定义状态写进 `L` 的门位字节或 `FLAGS`，也不要覆盖流和管道在 `USER`
+  （低位 `round_plan` 16 位、pipe 高位）中的保留位。
 - `G_FINISH` 不等于 `stop`，返回的载体也不等于回调视图。
 - 区分 `to_t`（payload）和 `meta_produce_t<to>`（按协议投影的产物）。
 

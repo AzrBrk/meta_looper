@@ -15,7 +15,7 @@
 | `G_CALL_GENERATOR` | `GATES` 的 `GEN` |
 | `G_NOT_SKIP` | `GATES` 的 `OBS`（**极性反转**） |
 | `G_FINISH` / `G_FORWARD` / `G_INITIALIZE` / `G_CONSUME` | 同名门位 |
-| `position_shift` / `position_mask` / u16 `position` | looper word `POS`（u32）；`index_of<L>()` |
+| `position_shift` / `position_mask` / u16 `position` | looper word `POS`（最终为 16 位 + 8 位 `FLAGS`）；`index_of<L>()` |
 | stage 镜像（user 字节高 4 位） | looper word `WINDOW` |
 | flags 内 `timer0/1` | looper word `T0C/T1C` + 类型 target |
 | `receiver_init_failed_mask` / `initialization_pending_mask` | `ACK.reason` |

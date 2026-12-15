@@ -5,6 +5,7 @@
 #include "type_safe_aligned_iterator.hpp"
 
 #include <array>
+#include <initializer_list>
 #include <type_traits>
 
 using namespace meta_core64;
@@ -93,6 +94,69 @@ consteval bool forward_products() {
   return forward_result == 10 && consumed == 46;
 }
 static_assert(forward_products());
+
+// ---------- forward_direction=1: G_FORWARD 产物前插 ----------
+struct forward_windows_directed {
+  template <u8 W, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (lw::pos_v(L) == 0 && W == 0)
+      return ops::set_forward_direction(U);
+    else
+      return forward_windows::template value<W, L, U, Obj>;
+  }();
+};
+
+consteval bool directed_forward_products() {
+  using receiver = meta_objects::meta_ret_object<number<20>, increment, receiver_product>;
+  using generator = meta_objects::meta_object<number<10>, increment>;
+  using R0 = meta_states::run<window_condition<0, forward_windows>, receiver, generator>;
+  using R1 = meta_states::run<window_condition<0, forward_windows_directed>, receiver, generator>;
+  // Same semantics across many chunk boundaries (budget 2).
+  using R_small = meta_invoke<meta_states_looper_details::meta_states_looper<
+      window_condition<0, forward_windows_directed>, receiver, generator,
+      meta_states_looper_details::default_driver_policy<2>>>;
+
+  int vals0[10][8]{};
+  int cnt0[10]{};
+  int n0 = 0;
+  R0::for_each_void([&](auto, auto&&... ps) {
+    int n = 0;
+    (void)std::initializer_list<int>{
+        (vals0[n0][n++] = std::remove_cvref_t<decltype(ps)>::value, 0)...};
+    cnt0[n0++] = n;
+  });
+
+  int vals1[10][8]{};
+  int cnt1[10]{};
+  int n1 = 0;
+  R1::for_each_void([&](auto, auto&&... ps) {
+    int n = 0;
+    (void)std::initializer_list<int>{
+        (vals1[n1][n++] = std::remove_cvref_t<decltype(ps)>::value, 0)...};
+    cnt1[n1++] = n;
+  });
+
+  int vals2[10][8]{};
+  int cnt2[10]{};
+  int n2 = 0;
+  R_small::for_each_void([&](auto, auto&&... ps) {
+    int n = 0;
+    (void)std::initializer_list<int>{
+        (vals2[n2][n++] = std::remove_cvref_t<decltype(ps)>::value, 0)...};
+    cnt2[n2++] = n;
+  });
+
+  if (n0 != n1 || n0 != n2) return false;
+  for (int i = 0; i < n0; ++i) {
+    if (cnt0[i] != cnt1[i] || cnt0[i] != cnt2[i]) return false;
+    for (int j = 0; j < cnt0[i]; ++j) {
+      if (vals1[i][j] != vals0[i][cnt0[i] - 1 - j]) return false;
+      if (vals2[i][j] != vals1[i][j]) return false;
+    }
+  }
+  return true;
+}
+static_assert(directed_forward_products());
 
 // ---------- G_FINISH：pre_gen 置位，本轮到此为止 ----------
 struct finish_at_pre_gen {

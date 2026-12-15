@@ -17,9 +17,9 @@ using namespace meta_core64;
 // The receiver is the plain meta_ostream<> (a parameter-initialized object):
 // each receive appends one char; G_INITIALIZE (the init gate) force-invokes its
 // initialize, resetting it to the "waiting for first input" proxy. The condition
-// carries three bits of user-Fn state in USER (bits 40..42, OUTSIDE the stream's
-// own 8-bit block at 32..39, which stream_states_co owns and the user Fn cannot
-// write):
+// carries three bits of user-Fn state in USER (bits 40..42, outside the low
+// 16 USER bits reserved for round_plan; the stream's own state now lives in
+// L.FLAGS):
 //   ready     (bit 40): the generator just produced '#' or '\0', the fragment
 //             must be delivered.
 //   delivered (bit 41): the fragment was delivered; the receiver must be reset.

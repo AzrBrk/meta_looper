@@ -78,6 +78,36 @@ consteval bool apply_checks() {
   static_assert(lw::window_v(a1) == 2);
   static_assert(lw::pos_v(a1) == 41);
 
+  // 16-bit POS + flags byte.
+  constexpr u64 pf = lw::with_flags(lw::with_pos(L0, lw::pos_max),
+                                    lw::forward_direction);
+  static_assert(lw::pos_v(pf) == lw::pos_max);
+  static_assert(lw::flags_v(pf) == lw::forward_direction);
+  static_assert(lw::flag_v(pf, lw::forward_direction));
+  static_assert(!lw::flag_v(lw::with_flag(pf, lw::forward_direction, false),
+                            lw::forward_direction));
+  static_assert(lw::pos_v(pf) == lw::pos_max);
+
+  // f_gates A8 is set-only for forward_direction.
+  constexpr u16 dm = isa::gates_mail(gates::defaults, true);
+  static_assert(isa::valid(dm));
+  static_assert(isa::gates_sets_direction(dm));
+  static_assert(isa::d_forward_direction_v(isa::decode(dm)));
+  static_assert(isa::key_of(dm) !=
+                isa::key_of(isa::gates_mail(gates::defaults, false)));
+  static_assert(!isa::valid(isa::encode(isa::f_gates, 0x200 | gates::defaults)));
+  constexpr u64 L00 = lw::make(gates::defaults, 0, 0, 0, 0);
+  constexpr u64 dir1 = apply(L00, dm);
+  static_assert(lw::flag_v(dir1, lw::forward_direction));
+  static_assert(lw::gates_v(dir1) == gates::defaults);
+  // A8=0 (gates rebuild) leaves the direction flag untouched.
+  constexpr u64 dir_kept = apply(dir1, isa::gates_mail(gates::obs, false));
+  static_assert(lw::flag_v(dir_kept, lw::forward_direction));
+  static_assert(lw::gates_v(dir_kept) == gates::obs);
+  // Non-gates instructions do not touch it either.
+  static_assert(lw::flag_v(apply(dir1, isa::encode(isa::f_nop, 0)),
+                          lw::forward_direction));
+
   constexpr u64 Z = lw::make(0, 0, 0, 0, 0);
   constexpr u64 t1 = apply(Z, isa::encode(isa::f_timer, (7 << 8) | 9));
   static_assert(lw::t0_v(t1) == 9 && lw::t1_v(t1) == 0);

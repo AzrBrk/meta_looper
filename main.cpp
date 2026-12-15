@@ -94,8 +94,8 @@ struct choose_function_argument{
   using argument_list = typename exp_function_info<Fn>::argument_types;
   static constexpr std::size_t argument_count = exp_utilities::exp_size<argument_list>;
   // USER fields allocated by balloc: the next parameter index, this round's
-  // match mark, and the invoked mark. Bits 48..55 belong to stream_states_co
-  // and are excluded.
+  // match mark, and the invoked mark. MAIL and the low 16 USER bits reserved
+  // for round_plan are excluded automatically.
   static constexpr u64 argument_type_index_mask = meta_stream64::balloc<u8>(0);
   static constexpr u64 match_mask =
       meta_stream64::balloc<bool>(argument_type_index_mask);
@@ -210,14 +210,7 @@ static_assert([] {
          auto_choose_argument_for(empty, 1, 'a') == 73;
 }());
 #include<iostream>
-template<meta_objects::meta_object_t obj, class ...Args>
-void add_argument(obj o, Args&& ...args){
-  if constexpr (exp_utilities::eol<meta_loop::meta_produce_t<obj>>) {
-    ((std::cout << exp_utilities::value_of<Args> << ' '), ...);
-  } else {
-    return add_argument(meta_invoke<obj>{}, std::forward<Args>(args)..., meta_loop::meta_produce_t<obj>{});
-  }
-}
+
 
 int main() {
 
@@ -308,6 +301,6 @@ int main() {
 
   auto_choose_argument_for(&count_char_f, 10, std::size_t{20}, 20, 'k');
 
-  add_argument(index_sequence_istream<4>{});
+
 
 }

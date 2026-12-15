@@ -66,4 +66,33 @@ consteval bool budget_stops() {
 }
 static_assert(budget_stops());
 
+// ---- 16-bit POS 到顶：无条件停机，不回绕 ----
+struct must_not_run {
+  template <u8 W, u64, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    static_assert(W > 3, "terminal POS must not enter any window");
+    return U;
+  }();
+};
+
+consteval bool pos_overflow_halts() {
+  using S_term = state<lw::make(gates::defaults, 0, 0, 0, lw::pos_max), 0,
+                       meta_iterator, gen3, stream_cond64<must_not_run>>;
+  using st = step<S_term>;
+  static_assert(!st::cont && !st::observed && !st::consume);
+  static_assert(lw::pos_v(st::next::L) == lw::pos_max);
+  static_assert(lw::gates_v(st::next::L) == 0);
+
+  using S_last = state<lw::make(gates::defaults, 0, 0, 0,
+                                static_cast<u16>(lw::pos_max - 1)),
+                       0, meta_iterator, gen3, stream_cond64<keep_going>>;
+  using st_last = step<S_last>;
+  static_assert(lw::pos_v(st_last::next::L) == lw::pos_max);
+  using st_next = step<typename st_last::next>;
+  static_assert(!st_next::cont && !st_next::observed);
+  static_assert(lw::pos_v(st_next::next::L) == lw::pos_max);
+  return true;
+}
+static_assert(pos_overflow_halts());
+
 int main() { return 0; }
