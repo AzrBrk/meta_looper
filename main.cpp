@@ -9,14 +9,20 @@
 #include "meta_stream_control.hpp"
 #include "meta_utilities.hpp"
 
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <ios>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <typeinfo>
@@ -89,7 +95,7 @@ using exp_utilities::exp_function_info;
 // Match function parameters in order, scanning candidate arguments from left to right.
 // The condition records matching indices; the for_each callback selects the
 // actual arguments and invokes the function.
-template<class Fn>
+template<class Fn, bool observe_every_round = false>
 struct choose_function_argument{
   using argument_list = typename exp_function_info<Fn>::argument_types;
   static constexpr std::size_t argument_count = exp_utilities::exp_size<argument_list>;
@@ -107,6 +113,9 @@ struct choose_function_argument{
   template<auto W, auto L, auto U, meta_objects::meta_object_t obj>
   static constexpr u64 value = []{
     constexpr u8 looper_bits = meta_core64::gates::defaults & ~meta_core64::gates::obs;
+    constexpr u8 observe_bits =
+        static_cast<u8>(looper_bits |
+                        (observe_every_round ? meta_core64::gates::obs : 0));
     constexpr std::size_t type_index =
         (U & argument_type_index_mask) >> argument_type_index;
     if constexpr (W == 0) {
@@ -127,7 +136,7 @@ struct choose_function_argument{
             (U & ~argument_type_index_mask) | match_mask |
                 ((u64{type_index + 1} << argument_type_index) &
                  argument_type_index_mask),
-            looper_bits);
+            observe_bits);
       }
     }
     if constexpr (W == 2 && (meta_core64::lw::pos_v(L) == 0)) {
@@ -136,14 +145,19 @@ struct choose_function_argument{
     }
     if constexpr (W == 3 && (U & match_mask)) {
       // Window 3: submit the receiver's index. G_FORWARD accumulates indices
-      // across rounds; OBS runs the callback only after the final match.
-      constexpr u8 observe = type_index == argument_count ? meta_core64::gates::obs : 0;
-      constexpr bool observed = observe != 0;
+      // across rounds; OBS runs the callback only after the final match unless
+      // observe_every_round requests it on every round. invoked_mask is only
+      // set once all parameters are matched, so a partial match does not stop
+      // the scan early.
+      constexpr bool complete = type_index == argument_count;
+      constexpr u8 observe =
+          (complete || observe_every_round ? meta_core64::gates::obs : 0);
       return meta_stream64::ops::gates(
-          (U & ~invoked_mask) | (observed ? invoked_mask : u64{0}),
+          (U & ~invoked_mask) | (complete ? invoked_mask : u64{0}),
           looper_bits | meta_core64::gates::fwd | observe);
+    } else {
+      return meta_stream64::ops::gates(U, observe_bits);
     }
-    return meta_stream64::ops::gates(U, looper_bits);
   }();
 };
 
@@ -211,6 +225,179 @@ static_assert([] {
 }());
 #include<iostream>
 
+//reverse stack frame, at top of stack
+using x86_control_t = tsa::type_safe_aligned_range<0, std::uint32_t, std::uint16_t, std::uint16_t>;
+using win64_xmm_regs = tsa::type_safe_aligned_range<16, std::byte[10][16]>;
+using win64_gprs = tsa::type_safe_aligned_range<16, std::uint64_t[10]>;
+using win64_function_stack_top = tsa::type_safe_aligned_range<0, std::uint64_t, std::byte[32][8]>;
+//first gpr is used as the first ret_address of swap_context in first frame
+using win64_x86_64_fiber_control_stack = tsa::type_safe_aligned_range<16, win64_gprs, win64_xmm_regs, x86_control_t>;
+using win64_x86_64_fiber_stack = tsa::type_safe_aligned_range<16, win64_function_stack_top, win64_x86_64_fiber_control_stack>;
+
+template<std::size_t N>
+std::optional<win64_x86_64_fiber_stack> format_initial_stack(std::array<std::byte, N>& stack_buffer) {
+  constexpr std::size_t fiber_bytes = win64_x86_64_fiber_stack::bytes;
+  constexpr std::size_t fiber_align = win64_x86_64_fiber_stack::alignment;
+
+  static_assert(((fiber_bytes) & (fiber_align - 1)) == 0);
+
+  auto align_down = [](std::uintptr_t v, std::size_t a) noexcept {
+    return v & ~(static_cast<std::uintptr_t>(a) - 1);
+  };
+
+  std::byte* stack_low = stack_buffer.data();
+  std::byte* stack_high = stack_low + N;
+
+  const auto top = align_down(reinterpret_cast<std::uintptr_t>(stack_high), fiber_align);
+  const auto low = reinterpret_cast<std::uintptr_t>(stack_low);
+
+  if (top < low || top - low < fiber_bytes) {
+    std::cout << "no enough space" << std::endl;
+    return std::nullopt;
+  } else {
+    const auto base_addr = align_down(top - fiber_bytes, fiber_align);
+    if (base_addr < low) {
+      std::cout << "no enough space after align down" << std::endl;
+      return std::nullopt;
+    } else {
+      std::byte* base = reinterpret_cast<std::byte*>(base_addr);
+
+      auto checked = win64_x86_64_fiber_stack::try_view(std::span<std::byte>{base, fiber_bytes});
+
+      if (checked) {
+        return checked.value();
+      } else {
+        return std::nullopt;
+      }
+    }
+  }
+}
+
+alignas(16) std::array<std::byte, 64 * 1024> gbuffer{};
+
+void my_entry(void * f) {
+  volatile int i;
+  
+}
+
+// win64_gprs slot map (uint64_t[10]):
+//   [0]      ret_address : saved RIP; in the first frame, the entry point
+//   [1..8]   rbx, rbp, rdi, rsi, r12, r13, r14, r15
+//   [9]      saved rsp   : value restored into RSP; in the first frame it points
+//                          at the return-address slot consumed by the entry's ret
+inline constexpr std::size_t gpr_ret_address = 0;
+inline constexpr std::size_t gpr_rbx = 1;
+inline constexpr std::size_t gpr_rbp = 2;
+inline constexpr std::size_t gpr_rdi = 3;
+inline constexpr std::size_t gpr_rsi = 4;
+inline constexpr std::size_t gpr_r12 = 5;
+inline constexpr std::size_t gpr_r13 = 6;
+inline constexpr std::size_t gpr_r14 = 7;
+inline constexpr std::size_t gpr_r15 = 8;
+inline constexpr std::size_t gpr_rsp = 9;
+
+struct x86_fp_control_state {
+  std::uint32_t mxcsr = 0;
+  std::uint16_t x87_control_word = 0;
+  std::uint16_t reserved = 0;
+};
+
+inline x86_fp_control_state current_fp_control() noexcept {
+  x86_fp_control_state control{};
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+  __asm__ volatile("stmxcsr %0" : "=m"(control.mxcsr));
+  __asm__ volatile("fnstcw %0" : "=m"(control.x87_control_word));
+#else
+  control.mxcsr = 0x1F80u;
+  control.x87_control_word = 0x037Fu;
+#endif
+  return control;
+}
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+[[noreturn, gnu::force_align_arg_pointer]]
+#else
+[[noreturn]]
+#endif
+void fiber_exit_trampoline() {
+  std::puts("fiber entry returned");
+  std::abort();
+}
+
+// Fill a range pointed at the top of a fiber stack with a Win64 first-frame:
+//
+//   base +   0  win64_function_stack_top:
+//       +0      uint64_t      first slot below entry RSP; carries the entry argument
+//       +8      byte[32][8]   entry stack top (base + 8 is 8 mod 16, the Win64 entry phase)
+//           [rsp + 0]         return address for the entry function (exit trampoline)
+//           [rsp + 8..+40)    32-byte Win64 shadow/home space (zero)
+//           rest              zeroed stack-top area
+//   base + 272  win64_x86_64_fiber_control_stack:
+//       +0      gprs[10]      ret_address/entry, 8 callee-saved GPRs, saved rsp
+//       +80     xmm[10][16]   xmm6..xmm15 (zero)
+//       +240    x86_control   mxcsr, x87 control word, reserved
+//
+// A matching restore stub restores the xmm/control/GPR blocks, sets RSP from
+// gprs[gpr_rsp], and jumps to gprs[gpr_ret_address] (for a normal saved frame,
+// gprs[gpr_ret_address] is its caller return address and gprs[gpr_rsp] already
+// accounts for the popped return slot). For the first frame it must also load
+// RCX from the first uint64_t slot (base + 0) before jumping to my_entry.
+void build_initial_fiber_frame(win64_x86_64_fiber_stack& frame,
+                               void (*entry)(void*), void* argument) noexcept {
+  using frame_t = win64_x86_64_fiber_stack;
+  static_assert(frame_t::alignment == 16);
+  static_assert(frame_t::bytes == 528);
+  static_assert(tsa::slot_cursor_t<0, frame_t>::value == 0);
+  static_assert(tsa::slot_cursor_t<1, frame_t>::value == 272);
+  static_assert(tsa::slot_cursor_t<0, win64_x86_64_fiber_control_stack>::value == 0);
+  static_assert(tsa::slot_cursor_t<1, win64_x86_64_fiber_control_stack>::value == 80);
+  static_assert(tsa::slot_cursor_t<2, win64_x86_64_fiber_control_stack>::value == 240);
+  static_assert(tsa::slot_cursor_t<0, x86_control_t>::value == 0);
+  static_assert(tsa::slot_cursor_t<1, x86_control_t>::value == 4);
+  static_assert(tsa::slot_cursor_t<2, x86_control_t>::value == 6);
+
+  assert(frame.data() != nullptr);
+  assert(reinterpret_cast<std::uintptr_t>(frame.data()) % frame_t::alignment == 0);
+
+  std::memset(frame.data(), 0, frame_t::bytes);
+
+  auto function_stack_top = frame.get<0>();
+  auto control_stack = frame.get<1>();
+
+  auto& first_stack_slot = function_stack_top.get<0>();
+  auto& stack_top_bytes = function_stack_top.get<1>();
+  auto& gprs = control_stack.get<0>().get<0>();
+  auto fp_control = control_stack.get<2>();
+
+  first_stack_slot = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(argument));
+
+  const auto exit_address = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(&fiber_exit_trampoline));
+  std::memcpy(&stack_top_bytes[0][0], &exit_address, sizeof(exit_address));
+
+  const auto entry_rsp = reinterpret_cast<std::uintptr_t>(&stack_top_bytes[0][0]);
+  assert(entry_rsp == reinterpret_cast<std::uintptr_t>(frame.data()) + 8);
+  assert(entry_rsp % 16 == 8);
+
+  gprs[gpr_ret_address] = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(entry));
+  gprs[gpr_rsp] = static_cast<std::uint64_t>(entry_rsp);
+
+  const auto fp = current_fp_control();
+  fp_control.get<0>() = fp.mxcsr;
+  fp_control.get<1>() = fp.x87_control_word;
+  fp_control.get<2>() = fp.reserved;
+
+  assert(gprs[gpr_ret_address] == reinterpret_cast<std::uintptr_t>(entry));
+  assert(gprs[gpr_rsp] == entry_rsp);
+  assert(fp_control.get<0>() == fp.mxcsr && fp.mxcsr != 0);
+  assert(fp_control.get<1>() == fp.x87_control_word && fp.x87_control_word != 0);
+  assert(fp_control.get<2>() == 0);
+  std::uint64_t return_slot = 0;
+  std::memcpy(&return_slot, &stack_top_bytes[0][0], sizeof(return_slot));
+  assert(return_slot == exit_address);
+}
 
 int main() {
 
@@ -301,6 +488,60 @@ int main() {
 
   auto_choose_argument_for(&count_char_f, 10, std::size_t{20}, 20, 'k');
 
+  stream_run<index_sequence_istream<7>, 
+             meta_istream<exp_utilities::exp_list<int, std::size_t, double, long, long, int, char>>,
+             stream_states_co<choose_function_argument<decltype(&count_char_f), true>>
+  >::for_each([](auto stream, auto && ...args){
+    constexpr auto U = decltype(stream)::states::U;
+    std::cout << "step: " << stream.index() << ' ';
+    std::cout << "arguments index: ";
+    ((std::cout << args << ' '), ...);
+    std::cout << "User word: " << std::bitset<64>(U) << std::endl;
+  });
 
+  using final_idx = 
+  stream_run<index_sequence_istream<7>, 
+             meta_istream<exp_utilities::exp_list<int, std::size_t, double, long, long, int, char, int>>,
+             stream_states_co<choose_function_argument<decltype(&count_char_f), true>>>::type::to_cache;
 
+  constexpr auto v = final_idx::value;
+
+  //x86_64_fiber_stack::bytes;
+
+ 
+
+  auto fiber_stack_frame = format_initial_stack(gbuffer);
+  if (!fiber_stack_frame) {
+    return -1;
+  }
+
+  stream_run<win64_x86_64_fiber_stack::generator>
+  ::for_each(
+    [&fiber_stack_frame](auto stream){
+      std::cout << stream.value() << std::endl;
+      std::cout << stream.object().address_of(fiber_stack_frame->data()) << std::endl;
+    }
+  );
+
+  build_initial_fiber_frame(*fiber_stack_frame, &my_entry, gbuffer.data());
+
+  const auto gprs = fiber_stack_frame->get<1>().get<0>().get<0>();
+  std::uint64_t return_slot = 0;
+  std::memcpy(&return_slot,
+              reinterpret_cast<void*>(
+                  static_cast<std::uintptr_t>(gprs[gpr_rsp])),
+              sizeof(return_slot));
+  auto fp_control = fiber_stack_frame->get<1>().get<2>();
+  std::printf("fiber frame base=%p bytes=%zu align=%zu\n",
+              static_cast<void*>(fiber_stack_frame->data()),
+              win64_x86_64_fiber_stack::bytes,
+              win64_x86_64_fiber_stack::alignment);
+  std::printf("  ret_address=%#llx rsp=%#llx [rsp]=%#llx exit=%#llx\n",
+              static_cast<unsigned long long>(gprs[gpr_ret_address]),
+              static_cast<unsigned long long>(gprs[gpr_rsp]),
+              static_cast<unsigned long long>(return_slot),
+              static_cast<unsigned long long>(
+                  reinterpret_cast<std::uintptr_t>(&fiber_exit_trampoline)));
+  std::printf("  mxcsr=%#x x87cw=%#x\n",
+              fp_control.get<0>(), fp_control.get<1>());
 }

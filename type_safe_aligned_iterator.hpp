@@ -121,6 +121,31 @@ inline constexpr bool is_range<type_safe_aligned_range<Alignment, Ty...>> = true
 template <class T>
 concept range_slot = is_range<std::remove_cv_t<T>>;
 
+// Array slots accept the array itself (a C array cannot be constructed or
+// assigned by value); construction is element-wise via the same aligned
+// iterator primitive. Scalars keep their normal constructibility rules.
+template <class T, class Arg>
+inline constexpr bool can_emplace_slot = [] {
+  if constexpr (std::is_array_v<T>) {
+    using leaf = std::remove_all_extents_t<T>;
+    return std::is_same_v<std::remove_cvref_t<Arg>, std::remove_cv_t<T>> &&
+           std::is_constructible_v<leaf, leaf const&>;
+  } else {
+    return std::is_constructible_v<T, Arg>;
+  }
+}();
+
+template <class T, class Arg>
+inline constexpr bool nothrow_emplace_slot = [] {
+  if constexpr (std::is_array_v<T>) {
+    using leaf = std::remove_all_extents_t<T>;
+    return std::is_same_v<std::remove_cvref_t<Arg>, std::remove_cv_t<T>> &&
+           std::is_nothrow_constructible_v<leaf, leaf const&>;
+  } else {
+    return std::is_nothrow_constructible_v<T, Arg>;
+  }
+}();
+
 // Layout-only type: no instance (and no view pointer) is stored in the buffer.
 template <class T, std::size_t Align, std::size_t Bytes>
 struct alignas(Align) layout_slot {
@@ -181,16 +206,24 @@ struct logical_cursor<Seek, layout_slot<T, Align, Bytes>> {
     // that makes the looper callback path provably throw-free for trivial slots,
     // which is what a fiber body needs (a throw cannot cross swap_context).
     template <class Arg>
-      requires (!range_slot<T> && std::is_constructible_v<T, Arg>)
+      requires (!range_slot<T> && can_emplace_slot<T, Arg>)
     void emplace(std::byte* base, Arg&& arg) const
-        noexcept(std::is_nothrow_constructible_v<T, Arg>) {
-      ::new (static_cast<void*>(this->address_of(base))) T(std::forward<Arg>(arg));
+        noexcept(nothrow_emplace_slot<T, Arg>) {
+      if constexpr (std::is_array_v<T>) {
+        meta_iostream::aligned_iterator_detail::seek_to<0, T>{}.emplace(
+            this->address_of(base), std::forward<Arg>(arg));
+      } else {
+        ::new (static_cast<void*>(this->address_of(base))) T(std::forward<Arg>(arg));
+      }
     }
 
     void destroy(std::byte* base) const
         noexcept(!range_slot<T> && std::is_nothrow_destructible_v<T>) {
       if constexpr (range_slot<T>) {
         destroy_range(get(base));
+      } else if constexpr (std::is_array_v<T>) {
+        meta_iostream::aligned_iterator_detail::seek_to<0, T>{}.destroy(
+            this->address_of(base));
       } else {
         std::destroy_at(reinterpret_cast<T*>(this->address_of(base)));
       }
@@ -402,7 +435,7 @@ inline constexpr bool nothrow_initialize = false;
 template <class... Ty, class... Args>
   requires (sizeof...(Ty) == sizeof...(Args))
 inline constexpr bool nothrow_initialize<exp_list<Ty...>, Args...> =
-    (std::is_nothrow_constructible_v<Ty, Args> && ...);
+    (layout_details::nothrow_emplace_slot<Ty, Args> && ...);
 
 template <class List>
 inline constexpr bool nothrow_destroy = false;
@@ -579,6 +612,10 @@ struct aligned_iterator_storage {
 
   std::byte* ptr{nullptr};
   std::size_t m_type_index{0};
+// Non-null means ptr is the buffer base and the slot address is
+// ptr + offset_table[m_type_index]; null means ptr already is the slot address
+// (directly constructed proxy / iterator legacy path).
+  std::size_t const* offset_table{nullptr};
 
 // Reject *it1 = *it2 (assigning one slot proxy to another): the implicit copy assignment
 // would silently copy ptr/index (rebinding the iterator) instead of writing the value into the
@@ -592,7 +629,16 @@ struct aligned_iterator_storage {
   aligned_iterator_storage() = default;
   aligned_iterator_storage(std::byte* base, std::size_t type_index) noexcept
       : ptr(base), m_type_index(type_index) {}
+  aligned_iterator_storage(std::byte* base, std::size_t type_index,
+                           std::size_t const* offsets) noexcept
+      : ptr(base), m_type_index(type_index), offset_table(offsets) {}
   aligned_iterator_storage(aligned_iterator_storage const&) = default;
+
+  std::byte* slot_ptr() const noexcept {
+    return offset_table == nullptr || ptr == nullptr
+               ? ptr
+               : ptr + offset_table[m_type_index];
+  }
 
 // Whether T is allowed on this slot. T must be one of Ty... (or the const-qualified version);
 // out-of-range indices and null pointers throw.
@@ -631,7 +677,12 @@ struct aligned_iterator_storage {
       if (!slot_mask_hit<value_type>()) {
         throw exception(error::type_not_safe);
       }
-      ::new (static_cast<void*>(ptr)) value_type(std::forward<T>(val));
+      if constexpr (std::is_array_v<value_type>) {
+        meta_iostream::aligned_iterator_detail::seek_to<0, value_type>{}.emplace(
+            slot_ptr(), std::forward<T>(val));
+      } else {
+        ::new (static_cast<void*>(slot_ptr())) value_type(std::forward<T>(val));
+      }
       return true;
     }
   }
@@ -654,7 +705,7 @@ struct aligned_iterator_storage {
       if (!slot_mask_hit<T>()) {
         throw exception(error::type_not_safe);
       }
-      return *reinterpret_cast<T*>(ptr);
+      return *reinterpret_cast<T*>(slot_ptr());
     }
   }
 
@@ -677,7 +728,11 @@ struct aligned_iterator_storage {
       if (!slot_mask_hit<value_type>()) {
         throw exception(error::type_not_safe);
       }
-      *reinterpret_cast<value_type*>(ptr) = val;
+      if constexpr (std::is_array_v<value_type>) {
+        assign_array(*std::launder(reinterpret_cast<value_type*>(slot_ptr())), val);
+      } else {
+        *reinterpret_cast<value_type*>(slot_ptr()) = val;
+      }
     }
   }
 
@@ -687,40 +742,40 @@ struct aligned_iterator_storage {
       throw exception(error::type_not_safe);
     }
     if constexpr (layout_details::range_slot<std::remove_reference_t<T>>) {
-      return std::remove_reference_t<T>{ptr};
+      return std::remove_reference_t<T>{slot_ptr()};
     } else {
-      return *std::launder(reinterpret_cast<std::remove_reference_t<T>*>(ptr));
+      return *std::launder(reinterpret_cast<std::remove_reference_t<T>*>(slot_ptr()));
     }
   }
 
   template <numeric_operand U>
   double operator+(U k) const {
     check_runtime();
-    return operations::add[m_type_index](ptr, operand{k});
+    return operations::add[m_type_index](slot_ptr(), operand{k});
   }
 
   template <numeric_operand U>
   double operator-(U k) const {
     check_runtime();
-    return operations::subtract[m_type_index](ptr, operand{k});
+    return operations::subtract[m_type_index](slot_ptr(), operand{k});
   }
 
   template <numeric_operand U>
   double operator*(U k) const {
     check_runtime();
-    return operations::multiply[m_type_index](ptr, operand{k});
+    return operations::multiply[m_type_index](slot_ptr(), operand{k});
   }
 
   template <numeric_operand U>
   double operator/(U k) const {
     check_runtime();
-    return operations::divide[m_type_index](ptr, operand{k});
+    return operations::divide[m_type_index](slot_ptr(), operand{k});
   }
 
   template <numeric_operand U>
   std::partial_ordering operator<=>(U k) const {
     check_runtime();
-    return operations::compare[m_type_index](ptr, operand{k});
+    return operations::compare[m_type_index](slot_ptr(), operand{k});
   }
 
   template <numeric_operand U>
@@ -731,14 +786,14 @@ struct aligned_iterator_storage {
   template <numeric_operand U>
   aligned_iterator_storage& operator+=(U k) {
     check_runtime();
-    operations::add_assign[m_type_index](ptr, operand{k});
+    operations::add_assign[m_type_index](slot_ptr(), operand{k});
     return *this;
   }
 
   template <numeric_operand U>
   aligned_iterator_storage& operator-=(U k) {
     check_runtime();
-    operations::subtract_assign[m_type_index](ptr, operand{k});
+    operations::subtract_assign[m_type_index](slot_ptr(), operand{k});
     return *this;
   }
 
@@ -749,6 +804,19 @@ struct aligned_iterator_storage {
     }
     if (ptr == nullptr) {
       throw exception(error::null_pointer);
+    }
+  }
+
+  template <class Arr, std::size_t I = 0>
+  static void assign_array(Arr& dst, Arr const& src) {
+    if constexpr (I < std::extent_v<Arr>) {
+      using element = std::remove_extent_t<Arr>;
+      if constexpr (std::is_array_v<element>) {
+        assign_array(dst[I], src[I]);
+      } else {
+        dst[I] = src[I];
+      }
+      assign_array<Arr, I + 1>(dst, src);
     }
   }
 
@@ -921,9 +989,36 @@ struct aligned_iterator_storage {
 // instead of walking the type list to find the one matching index.
   template <class T>
   struct io_entry {
+    template <class Arr, std::size_t I = 0>
+    static void out_array(std::ostream& os, Arr const& arr) {
+      if constexpr (I < std::extent_v<Arr>) {
+        if constexpr (I != 0) os << ' ';
+        using element = std::remove_extent_t<Arr>;
+        if constexpr (std::is_array_v<element>) {
+          out_array<element>(os, arr[I]);
+        } else {
+          os << arr[I];
+        }
+        out_array<Arr, I + 1>(os, arr);
+      }
+    }
+    template <class Arr, std::size_t I = 0>
+    static void in_array(std::istream& is, Arr& arr) {
+      if constexpr (I < std::extent_v<Arr>) {
+        using element = std::remove_extent_t<Arr>;
+        if constexpr (std::is_array_v<element>) {
+          in_array<element>(is, arr[I]);
+        } else {
+          is >> arr[I];
+        }
+        in_array<Arr, I + 1>(is, arr);
+      }
+    }
     static void out(std::ostream& os, std::byte* p) {
       if constexpr (layout_details::range_slot<std::remove_cvref_t<T>>) {
         throw exception(error::unsupported_operation);
+      } else if constexpr (std::is_array_v<T>) {
+        out_array(os, *std::launder(reinterpret_cast<T*>(p)));
       } else {
         os << *std::launder(reinterpret_cast<T*>(p));
       }
@@ -931,6 +1026,13 @@ struct aligned_iterator_storage {
     static void in(std::istream& is, std::byte* p) {
       if constexpr (layout_details::range_slot<std::remove_cvref_t<T>>) {
         throw exception(error::unsupported_operation);
+      } else if constexpr (std::is_array_v<T>) {
+        using leaf = std::remove_all_extents_t<T>;
+        if constexpr (std::is_const_v<leaf>) {
+          throw exception(error::unsupported_operation);
+        } else {
+          in_array(is, *std::launder(reinterpret_cast<T*>(p)));
+        }
       } else {
         is >> *std::launder(reinterpret_cast<T*>(p));
       }
@@ -1114,27 +1216,15 @@ class type_safe_aligned_iterator {
   using layout = layout_detail::aligned_layout<Alignment, Ty...>;
 
   std::byte* base_ptr_{nullptr};
-// storage_.m_type_index is the only index; storage_.ptr is always base + offsets[slot],
-// i.e. a cached absolute offset rather than an accumulated neighbour delta.
+// storage_.ptr keeps the buffer base; the slot address is resolved through
+// layout::offsets at access time so constant callers only pay a constant offset.
   aligned_iterator_storage<Ty...> storage_{};
 
-  void refresh() {
-    storage_.ptr = base_ptr_ == nullptr
-                       ? nullptr
-                       : base_ptr_ + layout::offset_at(storage_.m_type_index);
-  }
-
-// Advance one slot: relocate through the absolute offset table, never by adding a neighbour delta.
-  type_safe_aligned_iterator& advance() {
-    using storage_type = aligned_iterator_storage<Ty...>;
-    if (storage_.m_type_index >= layout::size) {
-      throw typename storage_type::exception(storage_type::error::index_exceed);
-    }
-    if (base_ptr_ == nullptr) {
-      throw typename storage_type::exception(storage_type::error::null_pointer);
-    }
+// Advance one slot: the slot address is resolved lazily from the shared base,
+// so ++ only advances the slot index. Dereferencing past end is still caught by
+// the proxy's index check.
+  type_safe_aligned_iterator& advance() noexcept {
     ++storage_.m_type_index;
-    refresh();
     return *this;
   }
 
@@ -1147,11 +1237,13 @@ class type_safe_aligned_iterator {
       using storage_type = aligned_iterator_storage<Ty...>;
       throw typename storage_type::exception(storage_type::error::index_exceed);
     }
+    storage_.ptr = base_ptr_;
     storage_.m_type_index = type_index;
-    refresh();
+    storage_.offset_table = layout::offsets.data();
   }
 
-// Dereferencing yields the checked proxy of the current slot (ptr already positioned by absolute offset).
+// Dereferencing yields the checked proxy of the current slot; the proxy resolves
+// its address from the buffer base and slot index at access time.
   aligned_iterator_storage<Ty...>& operator*() { return storage_; }
 
 // Prefix ++: move to the next slot of the aligned layout.
@@ -1211,16 +1303,12 @@ class type_safe_aligned_reverse_iterator {
     }
   }
 
-// Dereference: entry j already is the absolute offset of reverse slot j, and the slot index is j.
+// Dereference: the proxy keeps the buffer base, reverse slot index and the
+// reversed offset table; the slot address is resolved lazily on access.
   proxy_type& operator*() {
-    if (reverse_index_ == sizeof...(Ty)) {
-      storage_.ptr = base_ptr_;
-    } else {
-      storage_.ptr = base_ptr_ == nullptr
-                         ? nullptr
-                         : base_ptr_ + offsets[reverse_index_];
-    }
+    storage_.ptr = base_ptr_;
     storage_.m_type_index = reverse_index_;
+    storage_.offset_table = offsets.data();
     return storage_;
   }
 
@@ -1315,8 +1403,12 @@ class type_safe_aligned_range {
           [data = range->data()](auto stream, auto&& arg) noexcept {
             auto cursor = stream.object();
             using slot_type = typename decltype(cursor)::type;
-            ::new (static_cast<void*>(cursor.address_of(data)))
-                slot_type(std::forward<decltype(arg)>(arg));
+            if constexpr (std::is_array_v<slot_type>) {
+              cursor.emplace(data, std::forward<decltype(arg)>(arg));
+            } else {
+              ::new (static_cast<void*>(cursor.address_of(data)))
+                  slot_type(std::forward<decltype(arg)>(arg));
+            }
           }, std::forward<Args>(args)...);
     }
     return range;
@@ -1346,7 +1438,9 @@ class type_safe_aligned_range {
   static constexpr std::size_t size() noexcept { return sizeof...(Ty); }
 
 // ---- Run-time index: r[i] ----
-// Returns the checked proxy by value (two machine words: ptr plus slot index).
+// Returns the checked proxy by value (buffer base, slot index, offset table).
+// Resolving the offset lazily lets constant-index callers fold it to an
+// immediate instead of loading the offset table eagerly.
   //
 // Why not Ty_i&: the cells are heterogeneous, so a range element has no single type. Returning a
 // reference would require a mutable proxy member inside the range (mutable state in a const
@@ -1362,9 +1456,9 @@ class type_safe_aligned_range {
     if (index >= sizeof...(Ty)) {
       throw typename storage_type::exception(storage_type::error::index_exceed);
     }
-// Iterator construction does the same absolute-offset positioning that ++ uses, over the same table.
-    type_safe_aligned_iterator<Alignment, Ty...> it(base_ptr_, index);
-  return *it;  // copied out: it is a temporary, so no reference may escape
+    return storage_type{
+        base_ptr_, index,
+        layout_detail::aligned_layout<Alignment, Ty...>::offsets.data()};
   }
 
 // Type known, index still run time: validate the slot first, then access through a constant
@@ -1557,6 +1651,9 @@ void initialize_nested(type_safe_aligned_range<Alignment, Ty...> const& range,
                   args_at<first + I::value>(
                       std::forward<decltype(values)>(values)...)...);
             }(argument_indices<count>{});
+          } else if constexpr (std::is_array_v<T>) {
+            cursor{}.emplace(data,
+                args_at<first>(std::forward<decltype(values)>(values)...));
           } else {
             ::new (static_cast<void*>(cursor{}.address_of(data)))
                 T(args_at<first>(std::forward<decltype(values)>(values)...));
@@ -1647,7 +1744,7 @@ std::ostream& operator<<(std::ostream& os,
   if (storage.ptr == nullptr) {
     throw typename storage_type::exception(storage_type::error::null_pointer);
   }
-  storage_type::out_table[storage.m_type_index](os, storage.ptr);
+  storage_type::out_table[storage.m_type_index](os, storage.slot_ptr());
   return os;
 }
 
@@ -1662,7 +1759,7 @@ std::istream& operator>>(std::istream& is,
   if (storage.ptr == nullptr) {
     throw typename storage_type::exception(storage_type::error::null_pointer);
   }
-  storage_type::in_table[storage.m_type_index](is, storage.ptr);
+  storage_type::in_table[storage.m_type_index](is, storage.slot_ptr());
   return is;
 }
 

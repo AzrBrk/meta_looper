@@ -332,6 +332,13 @@ type_safe_aligned::destroy_range(r);
 不能把子视图本身作为一个槽值赋给代理，子槽也不作为一个值参与 `<<` / `>>`；
 应通过子视图访问叶槽。
 
+槽位也可以是 C 数组类型 `T[N]`（多维数组递归支持）：布局按 `sizeof(T[N])` /
+`alignof(T[N])` 推进；`get<I>()` / `at<Arr>(i)` 返回整个数组引用 `T (&)[N]`，
+`try_at<Arr>(i)` 返回指向数组的 `T (*)[N]`；`initialize` / `try_initialize` 每个数组槽
+仍只占一个参数（传该数组），`emplace` 与代理赋值逐元素拷贝，`destroy` 逐元素析构；
+`operator<<` / `operator>>` 逐元素读写数组槽（空白分隔）。数组槽可以通过
+`meta_aligned_iterator` 同一套 `seek_to` 实现编译期展开的常量偏移构造/析构。
+
 #### 在 looper 中直接遍历对齐槽
 
 `Range::generator` 是一个 `meta_ret_object`，按从左到右、深度优先的顺序逐次产出叶槽的
@@ -391,7 +398,7 @@ void visit(range const& r) {
 ```cpp
 type_safe_aligned_range<1, u32, u8, u8, u16, u32, u64, double, u32> r{buf};
 
-// 运行期下标：均匀的受检代理（按值返回，两个机器字），越界抛 index_exceed
+// 运行期下标：均匀的受检代理（按值返回，base/槽位号/偏移表），越界抛 index_exceed
 auto p = r[k];                        // aligned_iterator_storage<Ty...>
 double v = static_cast<double const&>(p);   // 槽位类型不符（或为空）时抛
 r[7] = u32{99};                       // 代理也能直接写
@@ -438,9 +445,10 @@ auto& exact = r[k].as<double>();    // 受检精确引用，类型不符抛异�
 `tuple_element_t<I, const range>` 也仍是 `T`（不带 const）。
 
 开销（见[异构内存 benchmark](#异构内存访问stdany--stdvariant--type_safe_aligned_range)）：
-`get<I>` 与 native struct 同速（0.98×），`r[k]` 是 1.28×（越界检查 + 从静态
-偏移表取偏移），`begin()` 后走 k 步 `++` 是 1.37×。位置在编译期已知时用
-`get<I>`；位置在运行期时 `r[k]` 与"迭代器带下标构造"编译出完全相同的代码。
+`get<I>` 与 native struct 同速（0.98–1.03×）；代理把槽位地址推迟到访问点再由
+`base + offset_table[slot]` 解析，`switch` / 常量调用方会把偏移折成立即数，
+`r[k]` 约 1.06× native（低于 `std::variant` 的 1.09×），`begin()` 后走 k 步 `++`
+约 1.07–1.12×。位置在编译期已知时仍优先用 `get<I>`。
 `slot_at<I>(r)` 仍然保留：需要**游标**本身（`address_of` / 在未构造的槽位上
 `emplace` / `destroy`）时用它，`get<I>` 只给引用。
 
@@ -506,8 +514,21 @@ BTB 槽上，实测能差 22%（不带对齐开关时，两个编译结果逐条
 | `range<1>` `begin()` 后走 k 步 `++` | 1.784 | 1.34× |
 | `range<0>` `begin()` 后走 k 步 `++` | 1.788 | 1.34× |
 
-`r[k]` 与"迭代器带下标构造"是同一份代码（125 条指令逐条相同），1.25× 的代价来自
-越界检查 + 从静态偏移表取偏移再相加；走 k 步 `++` 只多 ~6%。
+上表是旧代理实现（急切查偏移表）的历史数据。当前代理把槽位地址延迟到访问点解析，
+`switch (k)` 分支里的偏移与类型位图可被编译器折成立即数：
+Windows / GCC 16.2、`-O2 -falign-functions=64 -falign-loops=32` 复测（4096 记录）：
+
+| 方案 | ns/rec | vs floor |
+|---|---:|---:|
+| native switch | 1.318 | 1.00× |
+| `std::variant` switch | 1.440 | 1.09× |
+| `range` `r[k]` / 迭代器带下标构造 | 1.392 | 1.06× |
+| `range` `begin()` 后走 k 步 `++` | 1.416 | 1.07× |
+| `range` `switch (k) → get<I>` | 1.294 | 0.98× |
+
+同一复测中 G3 从 8.1 ns 降到 5.6–7.2 ns（`variant visit` 9.45 ns），G7 代理访问
+从 0.79 ns 降到 0.54 ns（`variant get` 0.90 ns）：`aligned_iterator_storage` 现在保存
+缓冲区基址 + 槽位号 + 偏移表，偏移只在访问点解析，`++` 只推进槽位号。
 
 **源码检查不等于机器码成本**：下面列出接口承担的检查，编译器可能合并或消除它们。
 
@@ -645,9 +666,10 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 4. **定点访问时 `get<I>` 连 1% 都不用付**——`base + 常量偏移`，比 native struct
    还略快。`any`/`variant` 的 7~12% 就是每字段一次比较 + 一条不会走到的抛异常分支。
 5. **"类型安全检查"本身不是慢的原因，回答的问题多才是**：`std::get<T>` 只比一次
-   tag，`r[k]` 代理要比 tag 更强的三件事（区间、非空、类型位图），所以 G2 里
-   1.25× 对 1.13×；但把类型放回编译期（`switch (k) → get<I>`）就是 0.98×，
-   反超 `variant` 和 native。**能静态知道的就别交给类型擦除**。
+   tag，`r[k]` 代理要比 tag 更强的三件事（区间、非空、类型位图）；把偏移解析推迟到
+   访问点后，`switch (k)` 分支里的类型位图与偏移都被编译器折成立即数，G2 的
+   `r[k]` / 迭代器构造 / `++` 行已快于 `std::variant`（约 1.06–1.12× native 对
+   1.09–1.10×），`switch (k) → get<I>` 仍是 0.98×。**能静态知道的就别交给类型擦除**。
 6. **没有位置信息时差距才拉开**：`any` 20×，`range` 位图链 2.82×，
    `variant` 跳表 3.29×。位图链比 `visit` 跳表还快，因为 8 个槽位的类型分布
    静态已知，分支预测器全记得住。这也是代理唯一无法被 `get<I>` 替代的场景。
@@ -679,14 +701,15 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
   `std::array<std::size_t, N>` 偏移表。反向提取通过 `f_gates` 的 A8 置
   `FLAGS.forward_direction=1`，利用反向 `G_FORWARD` 前插得到逆序表（不依赖
   `meta_pipe` / `meta_ostream` / `meta_rostream`）。两个迭代器各用自己的表，槽位号就是
-  表的下标，不做跨表换算；`offsets[i]` 是绝对偏移而不是相邻差值，`++` 只查表重新定位。
+  表的下标，不做跨表换算；`offsets[i]` 是绝对偏移而不是相邻差值，代理只在访问点按
+  `base + offsets[slot]` 解析地址，`++` 只推进槽位号（越界访问仍由代理下标检查捕获）。
 - **`type_mask`**：`type_mask_series` 直接折叠类型包，低、高两个 `u64` 分别记录
   0..63 和 64..127 号槽位的匹配结果，不经过 MSO 或位反转。布局最多支持 128 个槽位，
   超限在编译期拒绝。
 - **匹配方向**：只放行"加 const"——`U == T` 可以，`U 加 const == T` 可以（`&` → `const&`
   的限定转换），`U 去 const == T` 拒绝。引用本身没有 cv，const 加在所指类型上，所以统一
   `remove_reference` 之后判。
-- **受检代理**：`range[i]` 按值返回代理（两个机器字：`ptr` + 槽位号）。不能返回 `Ty_i&`——
+- **受检代理**：`range[i]` 按值返回代理（缓冲区基址 + 槽位号 + 偏移表）。不能返回 `Ty_i&`——
   这一格是异构的，range 元素没有统一类型；返回引用就得在 range 里存可变代理成员
   （const 对象里的可变状态、两个迭代器共享、并发互踩）。代理的拷贝赋值被删除：
   `*it1 = *it2` 会静默重绑迭代器而不是写值，要写值就 `*it = value`。
@@ -709,6 +732,8 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
   用 `meta_wire_iterator`（按值 + 字节拷贝，不解引用）。
 - **构造/析构**：`initialize` 构造全部元素，异常时按逆序清理已经构造的前缀；析构同理。
   引用槽位归一化成 `std::reference_wrapper`，所以必须传 `std::ref` / `std::cref`。
+  数组槽位复用 `meta_aligned_iterator` 的编译期展开逐元素构造/析构，代理的赋值与
+  `emplace` 同样处理数组，`try_at` 对数组槽返回指向数组的指针类型。
 
 ### 字节布局迭代器：`meta_aligned_iterator` / `meta_wire_iterator`
 
@@ -722,6 +747,12 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
   按协议端序解码/编码，要不要翻转由 `std::endian::native` 在编译期决定。所有访问都走
   `memcpy`——packed 偏移不保证 `alignof(T)`，`reinterpret_cast<T*>` 是 UB；常量求值走
   `std::bit_cast` + 字节循环（`std::memcpy` 不是 `constexpr`），定长循环照旧被折成一次访存。
+- **数组字段**：布局照常按 `sizeof(T[N])` / `alignof(T[N])` 推进。
+  `meta_aligned_iterator` 的 `get` 返回整个数组的引用（`T (&)[N]`，const base 为
+  `const T (&)[N]`），`emplace` / `destroy` 按数组长度在编译期展开、逐元素原地构造/析构
+  （支持多维数组）。`meta_wire_iterator` 的 `read` 返回值形式
+  `wire_value_t<type>`——C 数组映射为 `std::array`（多维递归嵌套）；`write` 同时接受该
+  `std::array` 和原 C 数组引用。数组按原始字节整体拷贝，不按元素翻转端序（沿用"字节串/数组不翻"）。
 
 未对齐访问：弱对齐 CPU（老 ARM、MIPS、SPARC、默认 `-mstrict-align` 的 RISC-V…）上
 `alignment < alignof(T)`（典型 packed = 1）是 UB，严重时直接 fault。编译期判一次：

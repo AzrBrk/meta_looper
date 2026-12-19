@@ -255,6 +255,45 @@ void test_nested_lifetime() {
   assert(no_throw_slot::destroyed == 321);
 }
 
+using array3 = std::uint16_t[3];
+static_assert(field_size<0, std::uint8_t, array3, std::uint32_t>() == 12);
+
+bool test_array_slots() {
+  using range = type_safe_aligned_range<0, std::uint8_t, array3, std::uint32_t>;
+  alignas(range::alignment) std::byte storage[range::bytes]{};
+  auto checked = range::try_initialize(
+      storage, std::uint8_t{7}, array3{1, 2, 3}, std::uint32_t{9});
+  if (!checked) return false;
+  auto& r = *checked;
+  static_assert(std::is_same_v<decltype(r.template get<1>()), array3&>);
+  array3& a = r.get<1>();
+  if (a[0] != 1 || a[2] != 3) return false;
+  r.at<array3>(1)[1] = 20;
+  if (r.get<1>()[1] != 20) return false;
+  auto p = r.try_at<array3>(1);
+  if (!p) return false;
+  array3* ptr = *p;
+  if ((*ptr)[1] != 20) return false;
+
+  auto proxy = r[1];
+  proxy = array3{4, 5, 6};
+  if (r.get<1>()[2] != 6) return false;
+  proxy.emplace(array3{7, 8, 9});
+  if (r.get<1>()[0] != 7) return false;
+  std::ostringstream os;
+  os << proxy;
+  if (os.str() != "7 8 9") return false;
+
+  using inner = type_safe_aligned_range<0, array3, std::uint16_t>;
+  using outer = type_safe_aligned_range<0, std::uint8_t, inner>;
+  alignas(outer::alignment) std::byte nested_storage[outer::bytes]{};
+  auto nested = outer::try_initialize(
+      nested_storage, std::uint8_t{1}, array3{10, 20, 30}, std::uint16_t{40});
+  if (!nested || nested->get<1>().get<0>()[1] != 20) return false;
+  if (!try_destroy_range(*nested)) return false;
+  return static_cast<bool>(try_destroy_range(r));
+}
+
 // 布局：int@0, double@8, char@16，总大小按最大对齐（double=8）收尾 -> 24。
 static_assert(field_size<0, int, double, char>() == 24);
 static_assert(field_size<0, char>() == 1);
@@ -505,10 +544,11 @@ bool run() {
 int main() {
   const bool legacy_ok = type_safe_tests::run();
   const bool expected_ok = type_safe_tests::test_expected_range();
+  const bool array_ok = type_safe_tests::test_array_slots();
   type_safe_tests::test_nested_range();
   type_safe_tests::test_nested_lifetime();
   type_safe_tests::test_aligned_generator();
-  const bool ok = legacy_ok && expected_ok;
+  const bool ok = legacy_ok && expected_ok && array_ok;
   std::cout << (ok ? "PASS" : "FAIL") << '\n';
   return ok ? 0 : 1;
 }

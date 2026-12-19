@@ -120,6 +120,65 @@ static_assert(writes_frame<le_iter>() == le_frame);
 static_assert(reads_as_expected<meta_wire_iterator<>>(be_frame) ==
               reads_as_expected<le_iter>(le_frame));
 
+// ---- 5) 数组字段：wire 按值数组、aligned 返回数组引用 ----
+using u16_arr = u16[3];
+
+// packed：u8@0、u16[3]@1（6 字节）、u32@7 -> 11；aligned：u16[3]@2、u32@8 -> 12。
+using array_fields = meta_istream_list<u8, u16_arr, u32>;
+using wire_array_offsets = meta_pipe<array_fields>
+                               ::all_to<meta_wire_iterator<>>
+                               ::run<meta_ostream<>>::type::to_t;
+using aligned_array_offsets = meta_pipe<array_fields>
+                                  ::all_to<meta_aligned_iterator<>>
+                                  ::run<meta_ostream<>>::type::to_t;
+static_assert(exp_utilities::to_meta_array_t<wire_array_offsets>::array() ==
+              std::array<std::size_t, 3>{0, 1, 7});
+static_assert(exp_utilities::to_meta_array_t<aligned_array_offsets>::array() ==
+              std::array<std::size_t, 3>{0, 2, 8});
+static_assert(wire_array_offsets::template at<2>::advance_t::value == 11);
+static_assert(aligned_array_offsets::template at<2>::advance_t::value == 12);
+
+constexpr bool array_wire_roundtrip() {
+  std::array<std::byte, sizeof(u16_arr)> bytes{};
+  using cell = typename meta_invoke<meta_wire_iterator<>, u16_arr>::type;
+  using value = typename cell::value_type;
+  static_assert(std::is_same_v<value, std::array<u16, 3>>);
+
+  constexpr u16_arr src{0x1234, 0x5678, 0x9abc};
+  cell{}.write(bytes.data(), src);
+  // 数组按原始字节整体拷贝，不翻端序。
+  constexpr auto expected =
+      std::bit_cast<std::array<std::byte, sizeof(u16_arr)>>(src);
+  if (bytes != expected) return false;
+  if (cell{}.read(bytes.data()) != value{0x1234, 0x5678, 0x9abc}) return false;
+
+  constexpr value from_value{1, 2, 3};
+  bytes.fill(std::byte{0});
+  cell{}.write(bytes.data(), from_value);
+  return cell{}.read(bytes.data()) == from_value;
+}
+static_assert(array_wire_roundtrip());
+
+bool array_aligned_get_and_emplace() {
+  using cell = typename meta_invoke<meta_aligned_iterator<>, u16_arr>::type;
+  std::array<std::byte, sizeof(u16_arr)> buf{};
+  cell cursor{};
+  static_assert(std::is_same_v<decltype(cursor.get(buf.data())), u16_arr&>);
+  static_assert(std::is_same_v<
+      decltype(cursor.get(static_cast<std::byte const*>(buf.data()))),
+      u16_arr const&>);
+
+  cursor.emplace(buf.data(), u16_arr{4, 5, 6});
+  u16_arr& got = cursor.get(buf.data());
+  if (got[0] != 4 || got[1] != 5 || got[2] != 6) return false;
+  got[1] = 50;
+  if (cursor.get(static_cast<std::byte const*>(buf.data()))[1] != 50) {
+    return false;
+  }
+  cursor.destroy(buf.data());
+  return true;
+}
+
 }  // namespace wire_tests
 
 int main() {
@@ -134,7 +193,8 @@ int main() {
   bool const ok = be == be_frame && le == le_frame &&
                   wire_tests::reads_as_expected<meta_wire_iterator<>>(be_frame) &&
                   wire_tests::reads_as_expected<
-                      meta_wire_iterator<1, std::endian::little>>(le_frame);
+                      meta_wire_iterator<1, std::endian::little>>(le_frame) &&
+                  wire_tests::array_aligned_get_and_emplace();
 
   std::cout << (ok ? "wire iterator ok" : "wire iterator FAILED") << '\n';
   return ok ? 0 : 1;

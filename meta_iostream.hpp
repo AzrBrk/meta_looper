@@ -686,24 +686,71 @@ struct seek_to {
     }
   }
 
+// Array types cannot go through a single placement new (a C array is not a
+// complete object for new-expression). Expand the extent at compile time and
+// construct each element in place; nested arrays recurse so multi-dimensional
+// fields work too.
+  template <class Arr, std::size_t I = 0>
+  static void construct_array(std::byte* dst, Arr const& src) noexcept(
+      std::is_nothrow_constructible_v<std::remove_all_extents_t<Arr>,
+                                      std::remove_all_extents_t<Arr> const&>) {
+    if constexpr (I < std::extent_v<Arr>) {
+      using element = std::remove_extent_t<Arr>;
+      constexpr std::size_t offset = I * sizeof(element);
+      if constexpr (std::is_array_v<element>) {
+        construct_array<element>(dst + offset, src[I]);
+      } else {
+        ::new (static_cast<void*>(dst + offset))
+            element(static_cast<element const&>(src[I]));
+      }
+      construct_array<Arr, I + 1>(dst, src);
+    }
+  }
+
+  template <class Arr, std::size_t I = 0>
+  static void destroy_array(std::byte* dst) {
+    if constexpr (I < std::extent_v<Arr>) {
+      using element = std::remove_extent_t<Arr>;
+      constexpr std::size_t offset = I * sizeof(element);
+      if constexpr (std::is_array_v<element>) {
+        destroy_array<element>(dst + offset);
+      } else {
+        std::destroy_at(reinterpret_cast<element*>(dst + offset));
+      }
+      destroy_array<Arr, I + 1>(dst);
+    }
+  }
+
  public:
   void emplace(std::byte* base_ptr, type const& val) const {
     static_assert(access_is_aligned,
                   "seek_to: packed layout on a target without unaligned access "
                   "(use meta_wire_iterator, or define META_IOSTREAM_ALLOW_UNALIGNED=1)");
-    ::new (static_cast<void*>(slot(base_ptr))) type{val};
+    if constexpr (std::is_array_v<type>) {
+      construct_array(reinterpret_cast<std::byte*>(slot(base_ptr)), val);
+    } else {
+      ::new (static_cast<void*>(slot(base_ptr))) type{val};
+    }
   }
   void emplace(std::byte* base_ptr, type&& val) const {
     static_assert(access_is_aligned,
                   "seek_to: packed layout on a target without unaligned access "
                   "(use meta_wire_iterator, or define META_IOSTREAM_ALLOW_UNALIGNED=1)");
-    ::new (static_cast<void*>(slot(base_ptr))) type{std::move(val)};
+    if constexpr (std::is_array_v<type>) {
+      construct_array(reinterpret_cast<std::byte*>(slot(base_ptr)), val);
+    } else {
+      ::new (static_cast<void*>(slot(base_ptr))) type{std::move(val)};
+    }
   }
   void destroy(std::byte* base_ptr) const {
     static_assert(access_is_aligned,
                   "seek_to: packed layout on a target without unaligned access "
                   "(use meta_wire_iterator, or define META_IOSTREAM_ALLOW_UNALIGNED=1)");
-    std::destroy_at(slot(base_ptr));
+    if constexpr (std::is_array_v<type>) {
+      destroy_array<type>(reinterpret_cast<std::byte*>(slot(base_ptr)));
+    } else {
+      std::destroy_at(slot(base_ptr));
+    }
   }
 
   std::byte* address_of(std::byte* base_ptr) const noexcept {
@@ -712,8 +759,9 @@ struct seek_to {
 
 // Reference to the object already constructed in the slot: a const base yields
 // const T&, otherwise T&. This subsumes the old get / c_get pair (no c_ variant
-// any more) and always returns a reference; std::launder yields the pointer to
-// the current object when needed. It constructs nothing and starts no lifetime.
+// any more) and always returns a reference; for array types the reference is to
+// the whole array (T (&)[N] / const T (&)[N]). std::launder yields the pointer
+// to the current object when needed. It constructs nothing and starts no lifetime.
   template <class Byte>
     requires std::is_same_v<std::remove_cv_t<Byte>, std::byte>
   auto& get(Byte* base_ptr) const noexcept {
@@ -825,7 +873,7 @@ struct wire_codec {
   }
 
   template <class T>
-  static constexpr void to_bytes(std::byte* p, T v) noexcept {
+  static constexpr void to_bytes(std::byte* p, T const& v) noexcept {
     const auto bytes = std::bit_cast<std::array<std::byte, sizeof(T)>>(v);
     for (std::size_t i = 0; i < sizeof(T); ++i) {
       p[i] = bytes[i];
@@ -848,18 +896,36 @@ struct wire_codec {
   }
 
   template <class T>
-  static constexpr void write(std::byte* p, T v) noexcept {
+  static constexpr void write(std::byte* p, T const& v) noexcept {
     static_assert(std::is_trivially_copyable_v<T>,
                   "wire_codec: only trivially copyable fields can be encoded");
     if constexpr (swap && sizeof(T) > 1 && !std::is_array_v<T>) {
       if constexpr (std::is_integral_v<T> || std::is_enum_v<T> ||
                     std::is_floating_point_v<T>) {
-        v = swapped(v);
+        const T flipped = swapped(v);
+        to_bytes<T>(p, flipped);
+        return;
       }
     }
     to_bytes<T>(p, v);
   }
 };
+
+// By-value form of a cell type. Scalars stay themselves (minus cv); a C array
+// cannot be returned by value, so read() returns its std::array value form
+// (recursively for multi-dimensional arrays). Arrays are copied as raw bytes
+// and never byte-swapped, matching the protocol byte-string rule above.
+template <class T>
+struct wire_value {
+  using type = std::remove_cv_t<T>;
+};
+template <class T, std::size_t N>
+struct wire_value<T[N]> {
+  using element = typename wire_value<T>::type;
+  using type = std::array<element, N>;
+};
+template <class T>
+using wire_value_t = typename wire_value<T>::type;
 
 // One cell: offset + byte order. advance_t is still just an addition (identical
 // to the aligned version); byte order never affects the offset recurrence.
@@ -870,6 +936,7 @@ struct wire_seek_to {
                 "alignment must be 0 (auto = alignof(T)) or a power of two");
 
   using type = from_ins;
+  using value_type = wire_value_t<type>;
   using codec = wire_codec<Wire>;
   static constexpr std::endian order = Wire;
   static constexpr std::size_t align =
@@ -896,12 +963,20 @@ struct wire_seek_to {
 // The type read or written is exactly this cell's field type (type = from_ins)
 // and must not be given again: the offset advances by this cell's sizeof, so
 // reading the cell as another type is an out-of-bounds reinterpretation.
-  constexpr std::remove_cv_t<type> read(std::byte const* base) const noexcept {
-    return codec::template read<std::remove_cv_t<type>>(slot(base));
+// For array cells, read() yields value_type (std::array<...>) and write()
+// accepts both that value_type and the C array itself.
+  constexpr value_type read(std::byte const* base) const noexcept {
+    return codec::template read<value_type>(slot(base));
   }
 
-  constexpr void write(std::byte* base, type v) const noexcept
+  constexpr void write(std::byte* base, value_type const& v) const noexcept
     requires(!std::is_const_v<type>)
+  {
+    codec::template write<value_type>(slot(base), v);
+  }
+
+  constexpr void write(std::byte* base, type const& v) const noexcept
+    requires(std::is_array_v<type> && !std::is_const_v<type>)
   {
     codec::template write<type>(slot(base), v);
   }
