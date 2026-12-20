@@ -553,6 +553,9 @@ template<template<auto> class Fn>
 struct states_executor{
   template<meta_op_bits::u8 Window, meta_op_bits::u64 L, meta_op_bits::u64 U, meta_object_t Obj>
   static constexpr meta_op_bits::u64 value = Fn<Window>::template value<L, U, Obj>;
+
+  template<meta_op_bits::u8 Window, meta_op_bits::u64 L, meta_op_bits::u64 U, meta_object_t Obj>
+  using operand = typename Fn<Window>::template operand<L, U, Obj>;
 };
 
 namespace meta_states_object_details {

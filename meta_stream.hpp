@@ -90,7 +90,7 @@ constexpr u64 node_seed_U(bool flush) noexcept {
 // own bits) plus this Fn. The carrier is not a meta object, so the type-plane
 // protocol never sees a half-usable object (AGENTS.md rule 9).
 template <window_fn_t Fn, bool Advance, bool Flush, bool StopOnUpstreamEnd = true>
-struct node_con_t {
+struct node_con_t : meta_stream64::forward_operand<Fn> {
   static constexpr bool flush = Flush;
   using stream = meta_stream64::stream_cond64<Fn, Advance>;
 
@@ -334,7 +334,7 @@ inline constexpr u64 fold_seed = fold_has_value_bit;
 //   !HAS_VALUE upstream produced nothing -> skip default receive and observation.
 //             Explicit gates still apply.
 template <meta_loop64::window_condition_t Con, u64 Fold>
-struct node_step_cond {
+struct node_step_cond : meta_stream64::forward_operand<typename Con::function> {
   static constexpr bool has_value = pipe_control::fold_has_value(Fold);
   static constexpr bool upstream_died = pipe_control::fold_died(Fold);
   using fn = typename Con::function;

@@ -4,8 +4,8 @@
 // meta_loop64: one round of the new model, plus a bounded driver for tests.
 //
 // A round is four windows. A window that is entered calls `communicate` (which
-// returns the user's final request word) and then applies that one instruction
-// to the looper word. The gates decide whether the generator advances / the
+// returns the user's final request word). EXT can request further instructions
+// in that window. The gates decide whether the generator advances / the
 // receiver runs; the post_rec gates decide whether the loop continues.
 //
 // f_delay_gates stages a gate pulse for a window of the same round: the target
@@ -217,7 +217,75 @@ constexpr u64 finish_round(u64 looper, u8 final_g) noexcept {
   const auto settled_gates = static_cast<u8>(base_g & ~(gates::finish | gates::fwd));
   const u64 settled = lw::with_window(lw::with_gates(looper, settled_gates), 0);
   const u16 next_pos = terminal ? pos : static_cast<u16>(pos + 1);
-  return lw::with_pos(tick(settled), next_pos);
+  return lw::with_pos(tick(settled & ~lw::type_mask), next_pos);
+}
+
+// Only EXT instantiates this path. The register is a type, not a value or a
+// sentinel: void is a valid operand. All control bits live in L.
+template <u64 L, u64 U, class T>
+struct ext_result {
+  static constexpr u64 control = L & ~(lw::ext_mask | lw::fuel_mask);
+  static constexpr u64 request = U;
+  using type = T;
+};
+
+template <u64 L, u64 U, meta_objects::meta_object_t Obj, window_fn_t Fn, class T>
+consteval auto execute_ext() {
+  constexpr u16 mail = uw::mail_v(U);
+  constexpr u8 op = isa::opcode(mail);
+  constexpr u8 window = lw::window_v(L);
+  static_assert(isa::valid(mail), "invalid EXT instruction");
+  using reg = typename decltype([] {
+    if constexpr (op == isa::x_uplcmpt)
+      return std::type_identity<typename Fn::template operand<window, L, U, Obj>>{};
+    else if constexpr (op == isa::x_clrcmpt)
+      return std::type_identity<void>{};
+    else
+      return std::type_identity<T>{};
+  }())::type;
+  constexpr u64 updated = [] {
+    if constexpr (op == isa::x_cmpt) {
+      static_assert(lw::t_ready_v(L), "CMPT requires UPLCMPT in this step");
+      using rhs = typename Fn::template operand<window, L, U, Obj>;
+      return (L & ~lw::t_eq_mask) | lw::t_valid_mask |
+             (meta_core64::mask64(std::is_same_v<T, rhs>) & lw::t_eq_mask);
+    } else if constexpr (op == isa::x_uplcmpt) {
+      return (L & ~lw::type_mask) | lw::t_ready_mask;
+    } else {
+      return L & ~lw::type_mask;
+    }
+  }();
+  if constexpr (!isa::more(mail) || lw::fuel_v(L) == 0) {
+    static_assert(!isa::more(mail), "EXT MORE exhausted window fuel");
+    return ext_result<updated, U, reg>{};
+  } else {
+    constexpr u64 next = lw::with_fuel(updated, lw::fuel_v(L) - 1);
+    constexpr u64 ack = uw::with_mail(U, isa::ack(
+        0, isa::reason_ok, lw::t0_v(next) != 0, lw::t1_v(next) != 0));
+    constexpr u64 reply = Fn::template value<window, next, ack, Obj>;
+    constexpr u16 last = uw::mail_v(reply);
+    if constexpr (isa::is_ext(last)) {
+      return execute_ext<next, reply, Obj, Fn, reg>();
+    } else {
+      static_assert(isa::valid(last), "invalid instruction after EXT");
+      if constexpr (isa::is_ack(last))
+        return ext_result<next, uw::with_mail(reply, mail), reg>{};
+      else
+        return ext_result<next, reply, reg>{};
+    }
+  }
+}
+
+// A condition may constrain effective gates without replacing the request.
+template <window_fn_t Fn, meta_objects::meta_object_t Obj, u16 Seed, u64 L, u64 U>
+consteval u64 constrain_gates(u64 applied) {
+  constexpr u8 window = lw::window_v(L);
+  if constexpr (requires { Fn::template post_drop_gates<window, Seed, L, U, Obj>; }) {
+    constexpr u8 drop = Fn::template post_drop_gates<window, Seed, L, U, Obj>;
+    return lw::with_gates(applied, static_cast<u8>(lw::gates_v(applied) & ~drop));
+  } else {
+    return applied;
+  }
 }
 
 // One window of the round.
@@ -231,18 +299,20 @@ constexpr u64 finish_round(u64 looper, u8 final_g) noexcept {
 // `request` is the raw word the handshake produced (so the step can tell a
 // freshly staged delay); `word` is the settled one the next window inherits.
 template <bool Enter, bool Negotiate, u8 Window, u16 Seed, u64 Looper,
-          u64 PrevRequest, meta_objects::meta_object_t Obj, window_fn_t Fn>
+          u64 PrevRequest, meta_objects::meta_object_t Obj, window_fn_t Fn,
+          class T = void>
 struct window_exchange {
+  using reg = T;
   static constexpr u64 request = PrevRequest;
   static constexpr u64 word    = PrevRequest;
   static constexpr u64 looper  = Looper;
   static constexpr bool staged = false;
 };
 
-template <bool Negotiate, u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
-          meta_objects::meta_object_t Obj, window_fn_t Fn>
-struct window_exchange<true, Negotiate, Window, Seed, Looper, PrevRequest, Obj,
-                       Fn> {
+template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
+          meta_objects::meta_object_t Obj, window_fn_t Fn, class T>
+struct window_exchange<true, true, Window, Seed, Looper, PrevRequest, Obj, Fn, T> {
+  using reg = T;
   static constexpr u64 seed_word = uw::with_mail(PrevRequest, Seed);
   static constexpr u64 request =
       meta_core64::communicate<Looper, seed_word, Obj, Fn>();
@@ -256,24 +326,33 @@ struct window_exchange<true, Negotiate, Window, Seed, Looper, PrevRequest, Obj,
                              : Looper;
     return settle(base, settled);
   }();
-  static constexpr u64 looper = [] {
-    // A condition may constrain effective gates without replacing the request.
-    if constexpr (requires {
-                    Fn::template post_drop_gates<Window, Seed, Looper, word, Obj>;
-                  }) {
-      constexpr u8 drop =
-          Fn::template post_drop_gates<Window, Seed, Looper, word, Obj>;
-      return lw::with_gates(applied, static_cast<u8>(lw::gates_v(applied) & ~drop));
-    } else {
-      return applied;
-    }
-  }();
+  static constexpr u64 looper = constrain_gates<Fn, Obj, Seed, Looper, word>(applied);
   static constexpr bool staged = true;
 };
 
 template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
-          meta_objects::meta_object_t Obj, window_fn_t Fn>
-struct window_exchange<true, false, Window, Seed, Looper, PrevRequest, Obj, Fn> {
+          meta_objects::meta_object_t Obj, window_fn_t Fn, class T>
+  requires (isa::is_ext(uw::mail_v(meta_core64::communicate<
+      Looper, uw::with_mail(PrevRequest, Seed), Obj, Fn>())))
+struct window_exchange<true, true, Window, Seed, Looper, PrevRequest, Obj, Fn, T> {
+  static constexpr u64 initial = meta_core64::communicate<
+      Looper, uw::with_mail(PrevRequest, Seed), Obj, Fn>();
+  static constexpr u64 start = settle(Looper, Seed) | lw::ext_mask | lw::fuel_mask;
+  using execution = decltype(execute_ext<start, initial, Obj, Fn, T>());
+  using reg = typename execution::type;
+  static constexpr u64 request = execution::request;
+  static constexpr u16 settled = settled_mail(uw::mail_v(request), Window, Seed);
+  static constexpr u64 word = uw::with_mail(request, settled);
+  static constexpr u64 applied = isa::is_ext(settled) || settled == Seed
+      ? execution::control : settle(execution::control, settled);
+  static constexpr u64 looper = constrain_gates<Fn, Obj, Seed, Looper, word>(applied);
+  static constexpr bool staged = true;
+};
+
+template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
+          meta_objects::meta_object_t Obj, window_fn_t Fn, class T>
+struct window_exchange<true, false, Window, Seed, Looper, PrevRequest, Obj, Fn, T> {
+  using reg = T;
   static constexpr u64 request = uw::with_mail(PrevRequest, Seed);
   static constexpr u64 word    = request;
   static constexpr u64 looper  = settle(Looper, settled_mail(Seed, Window));
@@ -332,7 +411,7 @@ struct step {
   static constexpr u64 L1 = begin_window(L0a, 1);
   static constexpr u64 U1 = uw::with_mail(R0, seed1);
   using w1 = window_exchange<!fin0, delay_negotiates(delay1, has_delay1, 1), 1,
-                             seed1, L1, U1, gen1, cond>;
+                             seed1, L1, U1, gen1, cond, typename w0::reg>;
   static constexpr u64 R1 = w1::word;
   static constexpr u64 L1a = w1::looper;
   static constexpr u8 g1_raw = lw::gates_v(L1a);
@@ -358,7 +437,7 @@ struct step {
   static constexpr u64 U2 = uw::with_mail(R1, seed2);
   using w2 = window_exchange<!fin0 && !fin1,
                              delay_negotiates(delay2, has_delay2, 2), 2,
-                             seed2, L2, U2, typename S::rec, cond>;
+                             seed2, L2, U2, typename S::rec, cond, typename w1::reg>;
   static constexpr u64 R2 = w2::word;
   static constexpr u64 L2a =
       lw::with_gates(w2::looper,
@@ -385,7 +464,7 @@ struct step {
   static constexpr u64 U3 = uw::with_mail(R2, seed3);
   using w3 = window_exchange<!fin0 && !fin1 && !fin2,
                              delay_negotiates(delay3, has_delay3, 3), 3,
-                             seed3, L3, U3, rec1, cond>;
+                             seed3, L3, U3, rec1, cond, typename w2::reg>;
   static constexpr u64 R3 = w3::word;
   static constexpr u64 L3a = w3::looper;
   static constexpr bool halt2 = !enter3 || (g2 & gates::cont) == 0;

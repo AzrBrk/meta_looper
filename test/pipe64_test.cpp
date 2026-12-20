@@ -95,6 +95,26 @@ static_assert(pc::done(pc::done_value(pc::make(pc::phase_run, 0, 1))));
 static_assert(pipe3::type::index_v == 4, "final view index = rounds run");
 
 namespace c64 = meta_core64;
+struct compare_source {
+  template <c64::u8 W, c64::u64, c64::u64, meta_object_t Obj>
+  using operand = typename decltype([] {
+    if constexpr (W == 1) return std::type_identity<meta_produce_t<Obj>>{};
+    else return std::type_identity<ic0>{};
+  }())::type;
+
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    using namespace meta_stream64;
+    if constexpr (W == 1) return ops::uplcmpt(U);
+    else if constexpr (W == 2 && !c64::lw::ext_v(L)) return ops::cmpt_more(U);
+    else if constexpr (W == 2) return ops::with_rec(U, c64::lw::t_eq_v(L));
+    else return ops::yield(U);
+  }();
+};
+using compared_pipe = meta_pipe<idx3>::all_to<meta_ostream<>, node_con<compare_source, true>>
+    ::run<void>;
+static_assert(std::is_same_v<compared_pipe::type::to_t, exp_utilities::exp_list<ic0>>);
+
 constexpr c64::u64 allocated_pipe_bit = meta_stream64::balloc<bool>(
     c64::u64{0xffff'ffff} << 16, meta_stream64::bit_scope::pipe);
 struct pipe_allocated_state {

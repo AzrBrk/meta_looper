@@ -77,7 +77,7 @@ using meta_objects::states_executor;
 
 // Wrap an executor (a window dispatcher) into a condition Fn.
 template <meta_core64::window_fn_t Executor>
-struct make_condition {
+struct make_condition : meta_stream64::forward_operand<Executor> {
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = Executor::template value<Window, L, U, Obj>;
 };
