@@ -157,7 +157,7 @@ using chained = step<state<S0::L, 0, meta_iterator, gen3, chained_compare>>;
 static_assert(lw::t_valid_v(chained::L3a) && !lw::t_eq_v(chained::L3a));
 static_assert((chained::next::L & lw::type_mask) == 0);
 static_assert(uw::user_v(chained::next::U) == 1);
-static_assert(!isa::valid(isa::ext(3)) && !isa::valid(isa::ext(0) | 0x100));
+static_assert(!isa::valid(isa::ext(4)) && !isa::valid(isa::ext(0) | 0x100));
 
 struct full_budget {
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
@@ -173,5 +173,27 @@ using budget = step<state<S0::L, 0, meta_iterator, gen3, stream_cond64<full_budg
 static_assert(uw::user_v(budget::R0) == 16);
 static_assert((budget::g0 & gates::gen) == 0);
 static_assert(!lw::ext_v(budget::L0a) && lw::fuel_v(budget::L0a) == 0);
+
+struct pop_before_receive {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (lw::pos_v(L) == 0 && W == 0)
+      return ops::pop_gen(U);
+    else if constexpr (lw::pos_v(L) == 0 && W == 3)
+      return ops::delay_gates(U, 2, gates::cont | gates::obs | gates::finish |
+          gates::fwd, false, false, isa::delay_scope::next_round);
+    else {
+      static_assert(lw::pos_v(L) == 0, "preset W2 finishes without a handshake");
+      return U;
+    }
+  }();
+};
+using popped = step<state<S0::L, 0, meta_iterator, gen3, pop_before_receive>>;
+using received = meta_objects::meta_object_invoke<meta_iterator, meta_invoke<gen3>>;
+static_assert(std::same_as<popped::next, single_state<popped::next::L,
+    popped::next::U, received, pop_before_receive>>);
+using after_pop = step<popped::next>;
+static_assert(after_pop::observed && !after_pop::consume && !after_pop::enter3);
+static_assert(std::same_as<typename decltype(after_pop::forward_object())::type, received>);
 
 int main() { return 0; }

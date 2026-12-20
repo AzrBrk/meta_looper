@@ -90,7 +90,7 @@ struct walker<S, true> {
     using st = meta_loop64::step<S>;
     using next = typename st::next;
     if constexpr (st::observed) {
-      using view = stage<typename st::next::rec, typename st::next::gen,
+      using view = stage<typename st::next::rec, typename st::next::source,
                          lw::pos_v(st::next::L) - 1>;
       using R = std::invoke_result_t<F&, view>;
       using D = std::remove_cvref_t<R>;
@@ -153,7 +153,7 @@ struct forward_walker<S, true> {
   static constexpr decltype(auto) run(F&& f, First&& first, Rest&&... rest) {
     using st = meta_loop64::step<S>;
     using next = typename st::next;
-    using view = stage<typename st::next::rec, typename st::next::gen,
+    using view = stage<typename st::next::rec, typename st::next::source,
                        lw::pos_v(st::next::L) - 1>;
     constexpr bool no_more = st::consume && sizeof...(Rest) == 0;
 
@@ -204,7 +204,7 @@ struct forward_walker<S, true> {
 template <meta_loop64::window_fn_t Cond, meta_objects::meta_object_t Rec,
           meta_objects::meta_object_t Gen>
 struct looper {
-  using init = meta_loop64::state<
+  using init = meta_loop64::entry_state<
       lw::make(meta_core64::gates::defaults, 0, 0, 0, 0), 0, Rec, Gen, Cond>;
   using result = drive<init, true>;
 

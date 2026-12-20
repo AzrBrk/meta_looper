@@ -178,9 +178,7 @@ template <class States, class Receiver, class Generator, class Driver = void>
 using meta_states_feed = meta_pack_stream<Receiver, Generator, States>;
 
 // ============================================================================
-// The state carried across chunks: the full two-word state
-// (meta_loop64::state<L, U, Rec, Gen, Fn>). L/U carry the control words that
-// must survive a chunk boundary.
+// Both state<L,U,Rec,Gen,Fn> and single_state<L,U,Rec,Fn> cross chunks intact.
 // ============================================================================
 template <class State>
 struct meta_states_looper_state {};
@@ -205,9 +203,9 @@ struct meta_states_looper_step {
   using next   = typename st::next;
   using condition = typename next::fn;
   using receiver  = typename next::rec;
-  using generator = typename next::gen;
+  using generator = typename next::source;
 
-  using stage = meta_pack_stream<typename next::rec, typename next::gen, next>;
+  using stage = meta_pack_stream<receiver, generator, next>;
   using forwarded_object = typename decltype(st::forward_object())::type;
 };
 
@@ -814,8 +812,8 @@ struct meta_states_looper {
     using driver = flags_driver<
         flags_driver_mso<meta_states_looper_budget, DriverPolicy>,
         meta_states_looper_state<
-            meta_loop64::state<seed_looper, seed_user, Receiver,
-                               Generator, typename Condition::function>>,
+            meta_loop64::entry_state<seed_looper, seed_user, Receiver,
+                                     Generator, typename Condition::function>>,
         Args...>;
     using type = typename driver::type;
 

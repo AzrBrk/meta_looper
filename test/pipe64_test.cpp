@@ -95,6 +95,19 @@ static_assert(pc::done(pc::done_value(pc::make(pc::phase_run, 0, 1))));
 static_assert(pipe3::type::index_v == 4, "final view index = rounds run");
 
 namespace c64 = meta_core64;
+struct detach_source {
+  template <c64::u8 W, c64::u64 L, c64::u64 U, meta_object_t Obj>
+  static constexpr c64::u64 value = [] {
+    if constexpr (c64::lw::pos_v(L) != 0)
+      static_assert(W >= 2, "fold must not reconnect a popped generator");
+    if constexpr (W == 1) return meta_stream64::ops::pop_gen(U);
+    else return meta_stream64::ops::yield(U);
+  }();
+};
+using detached = meta_pipe<idx3>::all_to<meta_istream_list<int, char>,
+    node_con<detach_source, true>>::all_to<meta_ostream<>>::run<void>;
+static_assert(std::same_as<detached::type::to_t, exp_utilities::exp_list<int, char>>);
+
 struct compare_source {
   template <c64::u8 W, c64::u64, c64::u64, meta_object_t Obj>
   using operand = typename decltype([] {

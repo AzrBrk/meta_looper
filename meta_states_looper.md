@@ -4,7 +4,7 @@
 
 ## 1. 这个库是做什么的
 
-`meta_states_looper` 用模板实例化展开循环。每轮有四个监控窗口：
+`meta_states_looper` 用模板实例化展开循环。双槽执行四个窗口，单槽只执行③④，编号不变：
 
 | 窗口 | 公开常量 | 观察对象 |
 |---|---|---|
@@ -40,7 +40,7 @@
 | 3 / 4 | 入口生成器 / 接收器有 initializer 但不能无参初始化 |
 | 5 | `round_plan`（整轮计划启用） |
 | 6 | `forward_direction`（置位型，`G_FORWARD` 产物前插） |
-| 7 | 空闲 |
+| 7 | `pop_gen`（本轮结束后移除生成器，切换时清零） |
 
 ### 3.1 控制位
 
@@ -120,13 +120,14 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 ### 5.1 EXT：轮内类型比较与显式续谈
 
 `MAIL` 的 FAMILY 6 是 `EXT`：低 3 位为族，位 3..7 是 opcode，位 8..14 保留为零，
-位 15 是 `MORE`。FAMILY 7 仍保留。`meta_stream64::ops` 的三个构造器都保留 `USER`：
+位 15 是 `MORE`。FAMILY 7 仍保留。`meta_stream64::ops` 的以下构造器都保留 `USER`：
 
 | opcode | 调用 | 效果 |
 |---|---|---|
 | 0 | `uplcmpt(U)` | 用当前 `operand` 覆盖类型寄存器，置 `T_READY`，清除旧比较结果 |
 | 1 | `cmpt(U)` | 用 `std::is_same_v` 精确比较寄存器与当前 `operand`，置 `T_VALID` 并更新 `T_EQ`，不消耗类型 |
 | 2 | `clrcmpt(U)` | 清空寄存器和三个类型标志，不读取 `operand` |
+| 3 | `pop_gen(U)` | 请求轮尾移除生成器，不读取 `operand`，不改变本轮比较结果 |
 
 上传和比较时才实例化 `Fn::operand<W,L,U,Obj>`。这里 `L` 是执行本指令前的窗口状态
 （已应用种子并进入 EXT），`U` 是带这条指令的请求字，不是交给 `value` 的 ACK。
@@ -178,10 +179,28 @@ struct receive_int {
 
 ## 7. Receiver 和 Generator 是什么
 
-两者满足元对象协议。生成器默认是 `meta_empty_o`；推进用 `meta_invoke`，
+两者满足元对象协议。双槽中生成器推进用 `meta_invoke`，
 接收用 `meta_object_invoke`。普通接收器按协议取得输入产物，MSO 接收器观察完整对象。
 值面条件本身总是观察传入的完整对象；它可能还未初始化，不应无条件读取 `Obj::type`。
 只读产出使用 `meta_objects::meta_produce_t<Obj>`，调用协议见 [元对象说明](meta_objects.md)。
+
+### 7.1 单槽入口与 `POP_GEN`
+
+省略生成器或显式传入 `meta_empty_o` 时，`run`、`looper` 和 `stream_run` 从第一轮就用
+`single_state<L, U, Rec, Fn>`。没有 `gen` 成员，也不实例化 W0/W1。W2 的 `REC` 触发
+`meta_invoke<Rec>`，不再传入空对象的产物；`INIT` 仍优先。W3 观察更新后的同一对象。
+自定义条件若原来只在 W0/W1 停机，必须同时支持 W2/W3。单槽的可选 `round_entry` 和
+`round_entry_looper` 钩子接收 `<L, U, Rec>`，不再传入第四个类型。
+
+双槽任一握手窗口可以返回 `meta_stream64::ops::pop_gen(U)`。本轮仍按原来的双槽规则执行，
+包括尚未完成的推进、接收和转发。轮尾只保留更新后的 Receiver，下一轮起复用同一个单槽
+执行路径，跨 chunk 不会恢复生成器。单槽再次弹出无操作。若要在同一窗口继续发指令，
+用 `pop_gen(U, true)`。清 `GEN` 只抑制一次推进，不会移除槽位。
+
+切换时 `stream_cond64` 按当前 Receiver 刷新入口标志并置 `no_generator`，W3 负责判断
+产物是否结束。轮号、用户区和计时器照常结算。下一轮预置若目标为 W0/W1，按已到达
+目标的规则在首个实际窗口 W2 生效。管道节点弹出后不再绑定上游对象，但节点存活和
+发射仍由管道调度器决定，弹出不等于删除节点。
 
 ## 8. run / looper 的区别
 
@@ -236,7 +255,8 @@ pipe 的观察和参数消费另见 §18。
 | `value()` / `target_type()` | 接收器产物的值（若适用）/ `typeid` |
 | `left()` / `object()` | `exp_size<from>` / 默认构造一个 `to_cache` |
 
-终态可能包括最后一次未观察的停止检查；它不一定是最后一次回调看到的视图。
+视图使用轮尾状态。单槽（包括刚执行完 `POP_GEN` 的轮尾）的 `from` 与 `to` 都指向
+更新后的 Receiver。终态可能包括最后一次未观察的停止检查；它不一定是最后一次回调看到的视图。
 
 ### 初始化／重置指令
 
@@ -553,7 +573,7 @@ pipe 有独立的 `META_PIPE_BUDGET`（默认 64，范围 1..255）、调度寄�
 
 ## 22. 内部实现要点
 
-`meta_core64.hpp` 负责位域、指令与握手，`meta_loop64.hpp` 实现四窗口单步，
+`meta_core64.hpp` 负责位域、指令与握手，`meta_loop64.hpp` 实现双槽和单槽单步，
 `meta_states_looper.hpp` 在单步之上处理分块与回调，`meta_stream64.hpp` 提供流规则。
-`meta_stream.hpp` 复用四窗口单步，但独立调度节点、上下游发射及存活位图。
+`meta_stream.hpp` 复用单步，但独立调度节点、上下游发射及存活位图。
 类型面元对象与这些值面条件保持分离。

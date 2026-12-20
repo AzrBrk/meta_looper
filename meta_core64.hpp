@@ -94,6 +94,7 @@ constexpr u64 with_fuel(u64 w, u8 fuel) noexcept {
 inline constexpr u16 pos_max          = 0xFFFF;
 inline constexpr u8  forward_direction = u8{1} << 6;
 inline constexpr u8  forward_direction_bit = forward_direction;
+inline constexpr u8  pop_gen = u8{1} << 7;
 
 constexpr u64 make(u8 gates_v, u8 window_v, u8 t0_v, u8 t1_v, u16 pos_v) noexcept {
   return (u64{gates_v} << gates_shift) | (u64{window_v} << window_shift) |
@@ -224,6 +225,7 @@ inline constexpr u8 f_ext = f_ext_first;
 inline constexpr u8 x_uplcmpt = 0;
 inline constexpr u8 x_cmpt = 1;
 inline constexpr u8 x_clrcmpt = 2;
+inline constexpr u8 x_pop_gen = 3;
 
 inline constexpr u8 reason_ok    = 0;
 inline constexpr u8 reason_rec   = 1;
@@ -322,7 +324,7 @@ constexpr bool valid(u16 mail) noexcept {
   const u8 cnt8  = static_cast<u8>(arg & 0xFF);
   const u8 cnt2  = static_cast<u8>((arg >> 11) & 0x3);
   const bool gates_hi_zero = (arg >> (g_args_shift + 1)) == 0;
-  if (is_ext(mail)) return opcode(mail) <= x_clrcmpt && (mail & 0x7F00) == 0;
+  if (is_ext(mail)) return opcode(mail) <= x_pop_gen && (mail & 0x7F00) == 0;
   const bool known = family <= f_delay_gates;
 
   return ((!is_nop(mail)) | (arg == 0)) &
