@@ -95,4 +95,83 @@ consteval bool pos_overflow_halts() {
 }
 static_assert(pos_overflow_halts());
 
+struct compare_windows {
+  template <u8 W, u64, u64, meta_objects::meta_object_t Obj>
+    requires (W == 1 || W == 2)
+  using operand = void;
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 1) {
+      static_assert(!lw::ext_v(L) && !lw::t_ready_v(L));
+      return ops::uplcmpt(ops::user(U, 42));
+    } else if constexpr (W == 2) {
+      static_assert(lw::t_ready_v(L) && uw::user_v(U) == 42);
+      if constexpr (!lw::ext_v(L))
+        return ops::cmpt_more(U);
+      else {
+        static_assert(lw::fuel_v(L) == 14 && isa::is_ack(uw::mail_v(U)));
+        static_assert(lw::t_valid_v(L) && lw::t_eq_v(L));
+        return ops::with_rec(U, false);
+      }
+    } else if constexpr (W == 3) {
+      static_assert(!lw::ext_v(L) && lw::fuel_v(L) == 0 && lw::t_eq_v(L));
+      return ops::clrcmpt(U);
+    } else {
+      return U;
+    }
+  }();
+};
+
+using comparison = step<state<S0::L, 0, meta_iterator, gen3, stream_cond64<compare_windows>>>;
+static_assert((comparison::g2 & gates::rec) == 0);
+static_assert((comparison::L3a & lw::type_mask) == 0);
+
+struct chained_compare {
+  template <u8, u64, u64 U, meta_objects::meta_object_t Obj>
+  using operand = std::integral_constant<u64, uw::user_v(U)>;
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 0)
+      return ops::uplcmpt(U);
+    else if constexpr (W == 1)
+      return ops::delay_gates(U, 2, gates::defaults & ~gates::rec, false, false);
+    else if constexpr (W == 3) {
+      if constexpr (!lw::ext_v(L))
+        return ops::cmpt_more(U);
+      else if constexpr (lw::fuel_v(L) == 14) {
+        static_assert(lw::t_eq_v(L));
+        return ops::cmpt_more(ops::user(U, 1));
+      } else {
+        static_assert(lw::fuel_v(L) == 13 && lw::t_valid_v(L) && !lw::t_eq_v(L));
+        return ops::cmpt(U);
+      }
+    } else {
+      static_assert(W != 2, "non-negotiating window must preserve the register");
+      return U;
+    }
+  }();
+};
+using chained = step<state<S0::L, 0, meta_iterator, gen3, chained_compare>>;
+static_assert(lw::t_valid_v(chained::L3a) && !lw::t_eq_v(chained::L3a));
+static_assert((chained::next::L & lw::type_mask) == 0);
+static_assert(uw::user_v(chained::next::U) == 1);
+static_assert(!isa::valid(isa::ext(3)) && !isa::valid(isa::ext(0) | 0x100));
+
+struct full_budget {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W != 0) return U;
+    else if constexpr (!lw::ext_v(L) || lw::fuel_v(L) != 0)
+      return ops::clrcmpt(ops::user(U, uw::user_v(U) + 1), true);
+    else
+      return ops::user(U, uw::user_v(U) + 1);
+  }();
+};
+using budget = step<state<S0::L, 0, meta_iterator, gen3, stream_cond64<full_budget>>>;
+static_assert(uw::user_v(budget::R0) == 16);
+static_assert((budget::g0 & gates::gen) == 0);
+static_assert(!lw::ext_v(budget::L0a) && lw::fuel_v(budget::L0a) == 0);
+
 int main() { return 0; }

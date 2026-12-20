@@ -35,6 +35,20 @@ using meta_core64::window_fn_t;
 
 namespace ops {
 
+constexpr u64 uplcmpt(u64 word, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::ext(isa::x_uplcmpt, more));
+}
+constexpr u64 cmpt(u64 word, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::ext(isa::x_cmpt, more));
+}
+constexpr u64 cmpt_more(u64 word) noexcept { return cmpt(word, true); }
+constexpr u64 clrcmpt(u64 word, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::ext(isa::x_clrcmpt, more));
+}
+
 // Build a GATES instruction, keeping the 48 user bits. A direction bit already
 // present on the word is carried along (it is set-only in the ISA).
 constexpr u64 gates(u64 word, u8 g) noexcept {
@@ -308,9 +322,17 @@ consteval u64 balloc(u64 occupied_bits_mask, bit_scope scope = bit_scope::stream
   }
 }
 
+// Keep the optional type outlet lazy even when Fn has no operand alias.
+template <window_fn_t Fn>
+struct forward_operand {
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj,
+            window_fn_t Source = Fn>
+  using operand = typename Source::template operand<W, L, U, Obj>;
+};
+
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
 template <window_fn_t Fn = unchanged, bool Advance = true>
-struct stream_cond64 {
+struct stream_cond64 : forward_operand<Fn> {
   template <meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
   static constexpr u8 seed_looper_flags() {
     return details::stream_seed<Gen, Rec>();
@@ -419,6 +441,8 @@ struct stream_cond64 {
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
     constexpr u64 word = request<Window, L, U, Obj>;
+    if constexpr (meta_core64::isa::is_ext(meta_core64::uw::mail_v(word)))
+      return word;
     const u8 base = ops::gates_of(word);
     const u8 m = details::drop_mask<Window, Obj>(L, word);
     const u8 g = static_cast<u8>(base & ~m);
@@ -426,6 +450,11 @@ struct stream_cond64 {
     // GATES_ARM survive. A fired rule rewrites it into GATES.
     return select64(m == 0, word, details::override_gates(word, g));
   }();
+
+  // Rewriting EXT to GATES would discard the operation before it executes.
+  template <u8 Window, u16, u64 L, u64 U, meta_objects::meta_object_t Obj>
+    requires (meta_core64::isa::is_ext(meta_core64::uw::mail_v(U)))
+  static constexpr u8 post_drop_gates = details::drop_mask<Window, Obj>(L, U);
 };
 
 // Observe exactly one round (POS == I) and end the walk at the next one. Every

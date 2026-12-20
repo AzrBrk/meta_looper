@@ -28,7 +28,7 @@
 
 | 字 | 字段（从低到高） |
 |---|---|
-| looper word `L` | `GATES` 0..7、`WINDOW` 8..9、`TARGET0` 10..12、`TARGET1` 13..15、`T0C` 16..23、`T1C` 24..31、`POS` 32..47、`FLAGS` 48..55、保留 56..63 |
+| looper word `L` | `GATES` 0..7、`WINDOW` 8..9、`TARGET0` 10..12、`TARGET1` 13..15、`T0C` 16..23、`T1C` 24..31、`POS` 32..47、`FLAGS` 48..55、`T_READY / T_VALID / T_EQ` 56..58、`EXT` 59、`FUEL` 60..63 |
 | user word `U` | `MAIL` 0..15、`USER` 16..63 |
 
 `FLAGS` 的 8 位布局（`stream_cond64` 的位连续贴低端，剩余位连续）：
@@ -113,9 +113,57 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 ```
 
 `make_condition<Executor>` 仍是值面 Fn，不是可以直接传给 `run` 的载体。
-握手期间同一窗口可能调用 Fn 多次：它以 `ACK` 交付 `U` 和当前投影的 `L`；
+普通握手期间同一窗口可能调用 Fn 多次：它以 `ACK` 交付 `U` 和当前投影的 `L`；
 返回收到的原字表示接受，重复同一请求也会收敛。状态更新宜写成幂等操作。
 无效指令或超出握手预算仍未收敛会在编译时报错。
+
+### 5.1 EXT：轮内类型比较与显式续谈
+
+`MAIL` 的 FAMILY 6 是 `EXT`：低 3 位为族，位 3..7 是 opcode，位 8..14 保留为零，
+位 15 是 `MORE`。FAMILY 7 仍保留。`meta_stream64::ops` 的三个构造器都保留 `USER`：
+
+| opcode | 调用 | 效果 |
+|---|---|---|
+| 0 | `uplcmpt(U)` | 用当前 `operand` 覆盖类型寄存器，置 `T_READY`，清除旧比较结果 |
+| 1 | `cmpt(U)` | 用 `std::is_same_v` 精确比较寄存器与当前 `operand`，置 `T_VALID` 并更新 `T_EQ`，不消耗类型 |
+| 2 | `clrcmpt(U)` | 清空寄存器和三个类型标志，不读取 `operand` |
+
+上传和比较时才实例化 `Fn::operand<W,L,U,Obj>`。这里 `L` 是执行本指令前的窗口状态
+（已应用种子并进入 EXT），`U` 是带这条指令的请求字，不是交给 `value` 的 ACK。
+用 `states_executor<Exec>` 时对应 `Exec<W>::operand<L,U,Obj>`。`void` 也是合法类型；
+未上传就比较会编译报错。以下示例在 W1 上传生成器产物，W2 只接收 `int`：
+
+```cpp
+#include "meta_stream64.hpp"
+using namespace meta_core64;
+using namespace meta_stream64;
+
+struct receive_int {
+  template <u8 W, u64, u64, meta_objects::meta_object_t Obj>
+  using operand = decltype([] {
+    if constexpr (W == 1) return std::type_identity<meta_objects::meta_produce_t<Obj>>{};
+    else return std::type_identity<int>{};
+  }())::type;
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (W == 1) return ops::uplcmpt(U);
+    else if constexpr (W == 2 && !lw::ext_v(L)) return ops::cmpt_more(U);
+    else if constexpr (W == 2) return ops::with_rec(U, lw::t_eq_v(L));
+    else return ops::yield(U);
+  }();
+};
+```
+
+默认执行后**立即结束本窗口通讯**，不再生成 ACK。第二参数传 `true` 才继续；
+`cmpt_more(U)` 即 `cmpt(U, true)`。每次 `MORE` 消耗一次窗口预算（初值 15），
+用更新后的 `L` 和 ACK 再调用一次 `value`，重复指令也照常执行。此时 `lw::ext_v(L)`
+为真，`lw::fuel_v(L)` 是剩余次数；耗尽后再要求续谈会编译报错。返回 ACK 表示接受，
+返回普通指令则结算该指令并结束，不再进入普通握手。普通路径的 Fuel 和收敛规则不变。
+
+`MORE` 不控制窗口或轮次的推进。EXT 本身不重建门位，流规则仍可压制门位。
+`EXT / FUEL` 在窗口结束时清除；类型寄存器及 `lw::t_ready_v`、`lw::t_valid_v`、
+`lw::t_eq_v` 可供本轮后续窗口读取，轮尾清除。跳过握手的窗口不会读取类型操作数。
 
 ## 6. 如何创建条件对象
 
@@ -388,7 +436,8 @@ upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效�
 `seed_looper_flags` 与 `round_entry_looper` 钩子写入/更新 `L.FLAGS`；`stream_run` 和
 `run<stream_states_co<>, ...>` 使用同一套入口种子。预填事实参与初始化检查：例如无源
 且未初始化的接收器不能无参初始化时在窗口③停止。
-流规则无额外的初始化失败标志；触发规则时可改写 `MAIL` 为 `GATES`。需要保留
+流规则无额外的初始化失败标志；触发规则时可改写普通 `MAIL` 为 `GATES`。
+`EXT` 请求不被改写，窗口结算后再压制相应门位。需要保留
 装表或预置指令时，要考虑此窗口是否会触发流规则。
 
 ## 14. 进阶：手工拼 flags

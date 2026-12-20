@@ -5,7 +5,7 @@
 //
 // Two words, no class-type 128-bit value, no composite values:
 //   looper word : GATES(8) WINDOW(2) TARGET0(3) TARGET1(3) T0C(8) T1C(8)
-//                 POS(16) FLAGS(8) reserved(8)
+//                 POS(16) FLAGS(8) TYPE(3) EXT(1) FUEL(4)
 //   user word   : MAIL(16) USER(48)
 //
 // Hard rule (deliberate, readability is the casualty): every value that crosses
@@ -72,6 +72,22 @@ inline constexpr u64 t0_mask      = u64{0xFF} << t0_shift;
 inline constexpr u64 t1_mask      = u64{0xFF} << t1_shift;
 inline constexpr u64 pos_mask     = u64{0xFFFF} << pos_shift;
 inline constexpr u64 flags_mask   = u64{0xFF} << flags_shift;
+inline constexpr u64 t_ready_mask = u64{1} << 56;
+inline constexpr u64 t_valid_mask = u64{1} << 57;
+inline constexpr u64 t_eq_mask    = u64{1} << 58;
+inline constexpr u64 type_mask    = t_ready_mask | t_valid_mask | t_eq_mask;
+inline constexpr u64 ext_mask     = u64{1} << 59;
+inline constexpr std::size_t fuel_shift = 60;
+inline constexpr u64 fuel_mask = u64{15} << fuel_shift;
+
+constexpr bool t_ready_v(u64 w) noexcept { return (w & t_ready_mask) != 0; }
+constexpr bool t_valid_v(u64 w) noexcept { return (w & t_valid_mask) != 0; }
+constexpr bool t_eq_v(u64 w) noexcept { return (w & t_eq_mask) != 0; }
+constexpr bool ext_v(u64 w) noexcept { return (w & ext_mask) != 0; }
+constexpr u8 fuel_v(u64 w) noexcept { return static_cast<u8>(w >> fuel_shift); }
+constexpr u64 with_fuel(u64 w, u8 fuel) noexcept {
+  return (w & ~fuel_mask) | (u64{fuel} << fuel_shift);
+}
 
 // Flags byte (bits 48..55). Stream-owned bits stay at the low edge so the
 // remaining bits form one contiguous field.
@@ -204,6 +220,10 @@ inline constexpr u8 f_gates_arm = 3;
 inline constexpr u8 f_ack       = 4;
 inline constexpr u8 f_delay_gates = 5;
 inline constexpr u8 f_ext_first = 6;
+inline constexpr u8 f_ext = f_ext_first;
+inline constexpr u8 x_uplcmpt = 0;
+inline constexpr u8 x_cmpt = 1;
+inline constexpr u8 x_clrcmpt = 2;
 
 inline constexpr u8 reason_ok    = 0;
 inline constexpr u8 reason_rec   = 1;
@@ -235,6 +255,14 @@ constexpr bool is_timer(u16 m) noexcept { return family_of(m) == f_timer; }
 constexpr bool is_ga(u16 m)    noexcept { return family_of(m) == f_gates_arm; }
 constexpr bool is_ack(u16 m)   noexcept { return family_of(m) == f_ack; }
 constexpr bool is_delay(u16 m) noexcept { return family_of(m) == f_delay_gates; }
+
+// EXT: opcode(5), reserved operand(7), MORE(1). Other families keep their layout.
+constexpr bool is_ext(u16 m) noexcept { return family_of(m) == f_ext; }
+constexpr u8 opcode(u16 m) noexcept { return static_cast<u8>(arg_of(m) & 31); }
+constexpr bool more(u16 m) noexcept { return is_ext(m) && (m & 0x8000) != 0; }
+constexpr u16 ext(u8 op, bool next = false) noexcept {
+  return encode(f_ext, static_cast<u16>(op | (u16{next} << 12)));
+}
 
 constexpr u16 gates_mail(u8 g, bool set_direction = false) noexcept {
   return encode(f_gates, static_cast<u16>(u16{g} |
@@ -294,7 +322,8 @@ constexpr bool valid(u16 mail) noexcept {
   const u8 cnt8  = static_cast<u8>(arg & 0xFF);
   const u8 cnt2  = static_cast<u8>((arg >> 11) & 0x3);
   const bool gates_hi_zero = (arg >> (g_args_shift + 1)) == 0;
-  const bool known = family <= f_delay_gates;   // 0..5 (ACK is family 4)
+  if (is_ext(mail)) return opcode(mail) <= x_clrcmpt && (mail & 0x7F00) == 0;
+  const bool known = family <= f_delay_gates;
 
   return ((!is_nop(mail)) | (arg == 0)) &
          ((!is_gates(mail)) | (gates_hi_zero & gates::consistent(g))) &
@@ -367,6 +396,7 @@ constexpr bool ack_t1_active(u16 m) noexcept { return ((m >> 14) & 1) != 0; }
 
 // Request identity: same key means the same request.
 constexpr u32 key_of(u16 mail) noexcept {
+  if (is_ext(mail)) return (u32{f_ext} << 24) | mail;
   const u64 d = decode(mail);
   const u8 target_code = static_cast<u8>(
       d_target_v(d) | (static_cast<u8>(d_forward_direction_v(d)) << 7));
@@ -468,7 +498,11 @@ template <u64 L, u64 U, class Obj, window_fn_t UFun, std::size_t Fuel = 2,
           u32 PrevKey = 0xFFFF'FFFF>
 consteval u64 communicate() {
   constexpr u16 mail = uw::mail_v(U);
-  if constexpr (isa::is_ack(mail)) {
+  if constexpr (isa::is_ext(mail)) {
+    // The loop owns the type register. Never negotiate an EXT a second time.
+    static_assert(isa::valid(mail), "communicate: invalid EXT instruction");
+    return U;
+  } else if constexpr (isa::is_ack(mail)) {
     return U;
   } else {
     static_assert(isa::valid(mail),
