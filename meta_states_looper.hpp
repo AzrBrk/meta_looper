@@ -158,6 +158,11 @@ struct meta_pack_stream {
   using cache  = meta_produce_t<Generator>;
   using to_cache = meta_produce_t<Receiver>;
   using states = States;
+  using memory_type = typename States::memory_type;
+  static constexpr auto memory = States::memory;
+  static constexpr std::size_t memory_size = States::memory_size;
+  static constexpr u8 memory_segment = States::memory_segment;
+  static constexpr u64 memory_value = States::memory_value;
 
   consteval std::size_t index() {
     // POS is bumped at the round tail; minus one is "this round's index".
@@ -783,7 +788,8 @@ struct flags_driver {
 // ========================================================================
 // Public entries; the shapes are unchanged.
 // ========================================================================
-template<meta_core64::window_fn_t Fn, meta_object_t Rec, meta_object_t Gen>
+template<meta_core64::window_callable_t Fn, meta_object_t Rec,
+         meta_object_t Gen>
 consteval u64 looper_seed_word() {
   if constexpr (requires {
                   Fn::template seed_looper_flags<Rec, Gen>();
@@ -800,12 +806,19 @@ template<meta_loop64::window_condition_t Condition, meta_object_t Receiver,
          class DriverPolicy = default_driver_policy<meta_states_looper_budget>>
 struct meta_states_looper {
   using main_condition = Condition;
+  using condition_fn = typename Condition::function;
   // The condition carries its own initial user word (`seed`) and its window Fn
   // (`function`); the entry does not take a separate u64. This is the value
   // plane: the carrier is deliberately not a meta object (AGENTS.md rule 9).
   static constexpr u64 seed_user = Condition::seed;
+  static constexpr auto initial_memory =
+      meta_loop64::initial_window_memory<condition_fn>();
+  static_assert(
+      (meta_loop64::window_memory_size_v<decltype(initial_memory)> == 0) ==
+          !meta_core64::window_memory_fn_t<condition_fn>,
+      "window function must provide value<W,L,U,Obj,u64 Memory> iff Fn::memory exists");
   static constexpr u64 seed_looper =
-      looper_seed_word<typename Condition::function, Receiver, Generator>();
+      looper_seed_word<condition_fn, Receiver, Generator>();
 
   template<class... Args>
   struct apply {
@@ -813,7 +826,7 @@ struct meta_states_looper {
         flags_driver_mso<meta_states_looper_budget, DriverPolicy>,
         meta_states_looper_state<
             meta_loop64::entry_state<seed_looper, seed_user, Receiver,
-                                     Generator, typename Condition::function>>,
+                                     Generator, condition_fn, initial_memory>>,
         Args...>;
     using type = typename driver::type;
 

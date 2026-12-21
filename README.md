@@ -28,6 +28,7 @@ C++23 纯头文件的**编译期循环 / 状态机**框架：一轮循环由"元
 | `meta_utilities.hpp` | `exp_list`、`exp_select` / `exp_select_from`、`take`、`exp_size`、`length_*`、`value_is` 等基础件 |
 | `meta_debug_type_name.hpp` | 调试用可读类型名：`type_name<T>()`（constexpr）、`META_TYPE_NAME` / `META_SHOW_TYPE` 宏、`demangle`（还原 `typeid().name()`） |
 | `meta_execution_context.hpp` | 手写换栈的运行时上下文：换栈实现在 `assemble/`（SysV x64 / AAPCS64 / Win64 GNU as / Win64 MASM 各一份，头文件不依赖 naked 函数）；`swap_context` / `stack_arena` / `fiber`，在真正的 CPU 栈上任意点挂起，`restart_with` 换入口复用同一块栈；参见 [运行时执行上下文](meta_execution_context.md) |
+| `fiber_socket.hpp` | Linux epoll 单线程 reactor：固定连接槽、`EPOLLONESHOT` 等待、超时堆与 connection fiber 复用（`restart_with`）；参见 [fiber socket 设计](design/10_fiber_socket.md) |
 
 `meta_stream` 的部分在本仓库里只保留管道（`meta_stream.hpp`）：它不再把
 `(To, From)` 塞进一个 meta object。管道在扁平的节点槽和模板参数之间传递状态，
@@ -71,9 +72,14 @@ static_assert(observed() == 1);
 ```
 
 条件是值面函数 `value<Window, L, U, Obj>`，返回新的 **user word**。窗口号是 0..3，
-`L` 是引擎维护的 looper word（门位、窗口、计时器目标和计数、32 位位置），
+`L` 是引擎维护的 looper word（门位、窗口、计时器目标和计数、16 位位置），
 `U` 是用户字（低 16 位 `MAIL` 指令、高 48 位 `USER`）。条件不返回 `L`，也不是
 `meta_states_object`；独立条件用 `meta_loop64::window_condition<Seed, Fn>` 装载。
+窗口函数还可声明 `u64 memory[N]`（静态 `constexpr` 或默认可构造成员数组），改用五参
+`value<..., u64 Memory>` 与 `memory_value` 钩子；入口读取该数组作为初始内存，
+`value` 只看到当前选中段，
+换段用 `EXT.MEM.SEL`；修改指令用段号、段内字节偏移和位宽寻址，详见
+[looper 使用手册 §5.2](meta_states_looper.md)。
 若按窗口号写特化，使用 `meta_states::states_executor`，未定制的窗口可继承 `ret_origin<Window>`。
 
 ### 执行契约
@@ -108,6 +114,9 @@ static_assert(observed() == 1);
 bits 0..15（整个 `U` 的 bits 16..31）保留给 `round_plan` 的 16 位结束位置。
 `meta_stream64::balloc<T>(occupied_mask)` 可在完整 `U` 字中分配避开这两段保留位的连续字段；
 传 `bit_scope::pipe` 还会避开 pipe 位，详见 [流状态说明](meta_states_looper.md#13-可运行的有限流示例)。
+窗口函数内要动态申请 U 位时，可把窗口内存的一段用作占位 bitmap，调用
+`window_balloc<T>(Memory)` 并用 `window_balloc_commit` + `memory_value` 回写，
+无需手写 occupied_mask（手册 §5.3）。
 `meta_ios::stream_run<Receiver, [Generator], Args..., [Condition]>` 将满足 `window_condition_t`
 的末尾参数当作显式条件，原样使用其种子。流状态由 `stream_cond64` 的
 `seed_looper_flags` / `round_entry_looper` 钩子写入 `L.FLAGS`；例如可写
@@ -207,8 +216,9 @@ device u32 / timestamp u64 / value double / length u32`），客户端用
 （alignof 布局），测试里两个都有断言。
 
 `examples/fiber_socket_smoke.cpp` 是同一协议的**零依赖 epoll + fiber** 版本：单线程
-reactor，accept 和每条连接各跑一个换栈 fiber，固定槽位数组 + `restart_with` 复用栈；
-设计与边界见 [design/10_fiber_socket.md](design/10_fiber_socket.md)。
+reactor 在 `fiber_socket.hpp` 里，accept 和每条连接各跑一个换栈 fiber，固定槽位数组 +
+`restart_with` 复用栈；示例只保留协议编解码和连接业务。设计与边界见
+[design/10_fiber_socket.md](design/10_fiber_socket.md)。
 
 ### Benchmark
 

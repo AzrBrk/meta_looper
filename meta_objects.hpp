@@ -552,7 +552,13 @@ concept flags_operator_type = meta_op_bits::is_flags_operator_v<T>;
 template<template<auto> class Fn>
 struct states_executor{
   template<meta_op_bits::u8 Window, meta_op_bits::u64 L, meta_op_bits::u64 U, meta_object_t Obj>
-  static constexpr meta_op_bits::u64 value = Fn<Window>::template value<L, U, Obj>;
+  static constexpr meta_op_bits::u64 value = [] {
+    static_assert(!(requires { Fn<Window>::memory; }),
+                  "states_executor does not support window memory");
+    static_assert(!(requires { typename Fn<Window>::memory_source; }),
+                  "states_executor does not support window memory");
+    return Fn<Window>::template value<L, U, Obj>;
+  }();
 
   template<meta_op_bits::u8 Window, meta_op_bits::u64 L, meta_op_bits::u64 U, meta_object_t Obj>
   using operand = typename Fn<Window>::template operand<L, U, Obj>;
