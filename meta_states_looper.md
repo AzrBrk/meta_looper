@@ -31,6 +31,10 @@
 | looper word `L` | `GATES` 0..7、`WINDOW` 8..9、`TARGET0` 10..12、`TARGET1` 13..15、`T0C` 16..23、`T1C` 24..31、`POS` 32..47、`FLAGS` 48..55、`T_READY / T_VALID / T_EQ` 56..58、`EXT` 59、`FUEL` 60..63 |
 | user word `U` | `MAIL` 0..15、`USER` 16..63 |
 
+窗口函数还可以声明一份可选的扩展内存（`Fn::memory`）：它是一组 `u64` 段（1..32 段），由
+`meta_states_looper` 随 `L` / `U` 一起维护，不占 `L` / `U` 的位。窗口函数每次只看到
+当前选中段的 `u64`，换段要用 `EXT.MEM.SEL` 指令（见 §5.2）。
+
 `FLAGS` 的 8 位布局（`stream_cond64` 的位连续贴低端，剩余位连续）：
 
 | `FLAGS` 位 | 含义 |
@@ -119,8 +123,10 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 
 ### 5.1 EXT：轮内类型比较与显式续谈
 
-`MAIL` 的 FAMILY 6 是 `EXT`：低 3 位为族，位 3..7 是 opcode，位 8..14 保留为零，
-位 15 是 `MORE`。FAMILY 7 仍保留。`meta_stream64::ops` 的以下构造器都保留 `USER`：
+`MAIL` 的 FAMILY 6 是 `EXT`：低 3 位为族，位 3..7 是 opcode，位 8..14 是 7 位操作数
+（opcode 0..3 必须为零；opcode 20 使用低 5 位作段号，高 2 位必须为零），位 15 是
+`MORE`。FAMILY 7 是 `EXT.MEM` 的修改指令（编码与用法见 §5.2）。
+`meta_stream64::ops` 的以下构造器都保留 `USER`：
 
 | opcode | 调用 | 效果 |
 |---|---|---|
@@ -128,6 +134,7 @@ using condition = meta_ios::stream_states_co<make_condition<states_executor<exec
 | 1 | `cmpt(U)` | 用 `std::is_same_v` 精确比较寄存器与当前 `operand`，置 `T_VALID` 并更新 `T_EQ`，不消耗类型 |
 | 2 | `clrcmpt(U)` | 清空寄存器和三个类型标志，不读取 `operand` |
 | 3 | `pop_gen(U)` | 请求轮尾移除生成器，不读取 `operand`，不改变本轮比较结果 |
+| 20 | `mem_sel(U, seg, more)` | 切换 `value` 可见的当前段；不修改内存，见 §5.2 |
 
 上传和比较时才实例化 `Fn::operand<W,L,U,Obj>`。这里 `L` 是执行本指令前的窗口状态
 （已应用种子并进入 EXT），`U` 是带这条指令的请求字，不是交给 `value` 的 ACK。
@@ -166,9 +173,133 @@ struct receive_int {
 `EXT / FUEL` 在窗口结束时清除；类型寄存器及 `lw::t_ready_v`、`lw::t_valid_v`、
 `lw::t_eq_v` 可供本轮后续窗口读取，轮尾清除。跳过握手的窗口不会读取类型操作数。
 
+### 5.2 窗口扩展内存与 EXT.MEM
+
+窗口函数可以声明一份可选的 `u64` 段内存：
+
+```cpp
+struct count_rounds {
+  u64 memory[1] = {0};  // 也可以写成 static constexpr
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Memory>
+  static constexpr u64 value = [] {
+    if constexpr (W == 3)
+      return meta_stream64::ops::mem_set(
+          U, 0, 0, meta_core64::isa::mem_width::bits64);
+    else
+      return meta_stream64::ops::yield(U);
+  }();
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Memory>
+  static constexpr u64 memory_value = Memory + 1;
+};
+```
+
+`Fn::memory` 可以是静态 `constexpr u64` 数组，也可以是默认可构造窗口函数里的非静态
+`u64` 数组成员；段数 1..32。`meta_states_looper` 入口（以及 `run` / `looper`）直接读取
+这个数组的元素作为初始内存，不会从零另建一份初值，初始选中段固定为 0。如果窗口函数由
+`stream_states_co<Fn>` / `stream_cond64<Fn>` 包装，包装器通过 `memory_source`
+把内层 Fn 交给入口追溯内存。`make_condition`、`states_executor` 和 `meta_pipe`
+节点条件不支持内存转发；带内存声明的条件在这些入口会被状态协议拒绝。
+
+`value` 和 `memory_value` 的第 5 个参数都是**当前选中段**的 `u64`，不是整张数组，
+也不是段号；Fn 若要记录当前段，需自己跟踪发过的 `SEL`。段号只保存在引擎状态里，
+`state::memory_segment` 和 `pack_stream::memory_segment` 可读。
+
+EXT.MEM 的修改指令使用 FAMILY 7，`MAIL` 布局如下：
+
+| 位 | 字段 |
+|---|---|
+| 0..2 | FAMILY = 7 |
+| 3..4 | 操作：SET / OR / AND / XOR |
+| 5..6 | 位宽码 0..3 → 8/16/32/64 位 |
+| 7..11 | 段号 0..31（5 位） |
+| 12..14 | 段内字节偏移 0..7 |
+| 15 | `MORE` |
+
+`MEM.SEL` 是 FAMILY 6 的 opcode 20：7 位操作数的低 5 位是段号，高 2 位必须为 0，
+`MORE` 仍是位 15；它没有段内偏移字段。`isa::valid` 拒绝字段越界组合。合法修改要求
+`offset*8 + width <= 64`：
+8 位宽可用 offset 0..7（整段 8 个字节位置都能用），16 位宽 0..6，32 位宽 0..4，
+64 位宽只能 0。这样段内不会只剩最低几位可用。
+
+构造器是 `ops::mem_set/or/and/xor(word, segment, offset, width, more)`；`offset` 是
+字节号，`width` 是 `meta_core64::isa::mem_width`（`bits8` / `bits16` / `bits32` /
+`bits64`），`segment` 是 0..31 的 `u8`。`ops::mem_sel(word, segment, more)` 切换选中段。
+
+修改类指令用 `Fn::memory_value<W,L,U,Obj,Memory>` 取得原始 `u64` 操作数，引擎先按
+width 取低位，再左移 `offset*8`：
+
+- `SET`：目标字段替换成操作数；
+- `OR` / `AND` / `XOR`：目标字段与操作数按位运算；
+- 目标字段之外的位保持不变；width=64 时是整段。
+
+`memory_value` 的 `L` 是执行本指令前的窗口状态，`U` 是带该请求字的 EXT 指令；
+它只看到当前选中段的 `u64`，**看不到非选中目标段的旧字段值**。需要读改写字段时先发
+`MEM.SEL` 选中目标段。修改类指令不改变选中段；只有 `MEM.SEL` 改变选中段，且不读取
+`memory_value`。
+
+`MEM.SEL` 和修改类指令都检查段号小于声明的段数、字段不越过 64 位边界，越界是编译期
+错误。没有声明内存却执行 EXT.MEM、或修改类指令缺少 `memory_value`、或内存型 Fn 只
+提供四参 `value`，也都会在编译期报错。EXT.MEM 保留类型寄存器及 `T_READY/T_VALID/T_EQ`，
+不重建门位；
+带 `MORE` 时可以连续执行，后续 `value` / `memory_value` 会看到更新后的选中段/段值，
+FUEL 规则与普通 EXT 相同。
+
+内存和选中段随状态跨窗口、跨轮、跨 chunk 传递；`G_INITIALIZE`、`POP_GEN` 不重置它们。
+`run::type`、`pack_stream` 和 `state` 公开 `memory`（`window_memory_state<N>`，
+含 `.bank.segments[i]` 与 `.selected`）、`memory_size`、`memory_segment`、
+`memory_value`（当前选中段值）。未声明内存时 `memory_size == 0`，旧四参窗口函数
+完全按原路径运行。整张 bank 只存在于 loop state，不会传进 `value` 或通讯。
+窗口结构体里的数组只提供初值，不会被回写；循环中更新后的当前内存要从上述 state /
+视图读取（编译期引擎需要保存当前值的快照）。
+
+### 5.3 stream_states_co 的窗口内 U 位分配
+
+`stream_states_co` 的窗口函数可以用窗口内存保存一份 U 的占位 bitmap，在 `value` 内
+申请 USER 位，不再手写 `occupied_mask`。约定 bitmap 放在窗口内存的一段（默认第 0 段，
+初始选中段就是 0）：bit=1 表示该 U 位已分配，完整 U 字位号与 `U` 相同；段内预置的
+bitmap 会直接生效。
+
+在窗口函数里：
+
+```cpp
+// value<W, L, U, Obj, Memory>
+constexpr u64 mask = meta_stream64::window_balloc<u8>(Memory);
+// mask 是完整 U 字位号；若要操作 USER 相对位号，右移 uw::user_shift
+constexpr u64 user_mask = mask >> meta_core64::uw::user_shift;
+
+// 用 mask 读写 U 的 USER 位后，返回提交指令
+return meta_stream64::window_balloc_commit(
+    meta_stream64::ops::user(U, new_user));
+
+// memory_value 钩子返回同一个掩码
+template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Memory>
+static constexpr u64 memory_value = meta_stream64::window_balloc<u8>(Memory);
+```
+
+`window_balloc<T>(Memory, scope)` 把 `Memory` 中置位的位点当作已占用，返回一段连续空
+字段的完整 U 掩码；MAIL、`round_plan` 的 16 位按旧 `balloc` 规则自动排除，pipe 范围
+还会排除 pipe 状态位。它不直接改内存。`window_balloc_commit<Segment = 0>(word, more)`
+生成一条对 bitmap 段做 `MEM.OR`（整段 64 位、offset 0）的指令；窗口函数必须返回这条
+指令，并由 `memory_value` 返回同一掩码，引擎执行时才会把占位写回 bitmap。两次
+`window_balloc` 都读同一个指令执行前的 `Memory`，因此掩码一致。
+
+默认使用第 0 段；`window_balloc` 读取当前选中段，所以调用时当前段必须就是该 bitmap 段
+（初始为 0，换过段要先切回）。其他段可继续放数据；若 bitmap 放在别的段，把该段号传给
+`window_balloc_commit<Segment>` 并确保已选中它。一次 `value` 内申请多段时，后续调用
+传入 `Memory | 已有 mask`，`memory_value` 返回所有新掩码的并集；后续窗口/轮次通过
+更新后的 `Memory` 看到新 bitmap，因此每次不带保护地调用都会申请新位。
+
+这只是 stream 层 helper，looper 不参与分配逻辑；旧的编译期
+`meta_stream64::balloc<T>(occupied_mask, scope)` 仍可用于固定字段布局。`meta_ios`
+也导出了这两个名字。
+
 ## 6. 如何创建条件对象
 
-- `meta_loop64::window_condition<Seed, Fn>`：独立条件，只携带 `seed` 和 `function`。
+- `meta_loop64::window_condition<Seed, Fn>`：独立条件，只携带 `seed` 和 `function`；
+  窗口函数若有 `memory`，`meta_states_looper` 从 `function`（经 `memory_source`）加载，
+  条件载体本身不另存一份。
 - `meta_ios::stream_states_co<Fn, Seed>`：为窗口函数加上流规则。两个参数均可省略。
 - `meta_ios::stream_run<Receiver, [Generator], Args..., [Condition]>`：直接返回可用
   `::type` 和 `::for_each` 的执行类型。先从末尾取出满足 `window_condition_t` 的条件，
@@ -251,6 +382,8 @@ pipe 的观察和参数消费另见 §18。
 | `to_t` / `from_t` | `get_type` 投影的 payload，不一定等于元对象产物 |
 | `cache` / `to_cache` | `meta_produce_t<from>` / `meta_produce_t<to>` |
 | `states::L` / `states::U` | 轮尾两字状态，计时器已递减 |
+| `memory` / `memory_size` | 轮尾内存载体 / 段数（无内存为 0） |
+| `memory_segment` / `memory_value` | 当前选中段号 / 选中段的 `u64` |
 | `index()` | 轮尾 `POS - 1`；通常是刚结算的轮号 |
 | `value()` / `target_type()` | 接收器产物的值（若适用）/ `typeid` |
 | `left()` / `object()` | `exp_size<from>` / 默认构造一个 `to_cache` |
@@ -451,6 +584,8 @@ constexpr auto count_shift = std::countr_zero(count_mask);
 所有字段掩码 OR 后传为 `occupied_bits_mask`。MAIL 和 stream 保留的 `round_plan` 16 位自动排除；
 默认 `bit_scope::stream` 可使用 pipe 专用位，`bit_scope::pipe` 则额外排除 pipe 的
 upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效时编译报错。
+窗口函数内的动态 U 位申请（无需手写 occupied_mask）见 §5.3 的 `window_balloc` /
+`window_balloc_commit`，占位 bitmap 存放在窗口内存。
 
 流状态位（无源、未初始化、无参初始化失败、整轮计划）现由 `stream_cond64` 的
 `seed_looper_flags` 与 `round_entry_looper` 钩子写入/更新 `L.FLAGS`；`stream_run` 和
@@ -502,6 +637,10 @@ upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效�
   （低位 `round_plan` 16 位、pipe 高位）中的保留位。
 - `G_FINISH` 不等于 `stop`，返回的载体也不等于回调视图。
 - 区分 `to_t`（payload）和 `meta_produce_t<to>`（按协议投影的产物）。
+- 窗口内存的 `value` / `memory_value` 只拿当前选中段的 `u64`，不要传整张数组；换段只用
+  `EXT.MEM.SEL`，读改写其他段前先发 `SEL`。修改指令的 `offset` 是段内字节号，必须满足
+  `offset*8 + width <= 64`（8 位宽可用满 8 个字节位置）。只有 `meta_states_looper` 入口加载内存，
+  `make_condition`、`states_executor` 和 pipe 节点条件不支持内存转发。
 
 ## 17. 常用工具
 
@@ -513,6 +652,8 @@ upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效�
 | `args_at<I>(args...)` | 用节省握手的 FINISH 路径选第 `I` 个实参，保留值类别 |
 | `ops::gates` / `ops::set_gates` | 生成或调整完整门位请求 |
 | `ops::delay_gates` | 为本轮后续窗口预置门位（§12.5） |
+| `ops::mem_*` / `ops::mem_sel` | 修改/选择窗口扩展内存（§5.2） |
+| `window_balloc` / `window_balloc_commit` | 用窗口内存 bitmap 在 `value` 内申请 U 位（§5.3） |
 
 ## 18. meta_pipe（编译期管道）
 
@@ -551,8 +692,8 @@ pipe 对节点做 fold，每个节点用 `meta_loop64::step` 跑自己的两个�
 
 `META_STATES_LOOPER_BUDGET` 默认为 64，范围 1..256。driver 是独立于窗口条件的 MSO，
 其默认 flags 为单个 `u64`：bits 0..7 是 `remaining`（种子为 `Budget - 1`），
-bits 8..15 是 `phase`（`run` / `more` / `done`）。续跑保留接收器、生成器及 `L` / `U`，
-补足预算后开启下一段。边界不改变回调或实参消费语义。
+bits 8..15 是 `phase`（`run` / `more` / `done`）。续跑保留接收器、生成器、`L` / `U`
+与窗口内存，补足预算后开启下一段。边界不改变回调或实参消费语义。
 底层自定义 driver policy 通过 `round`、`more`、`decide` 处理这三个阶段，不属于 `run`
 的公开参数。
 
@@ -576,4 +717,6 @@ pipe 有独立的 `META_PIPE_BUDGET`（默认 64，范围 1..255）、调度寄�
 `meta_core64.hpp` 负责位域、指令与握手，`meta_loop64.hpp` 实现双槽和单槽单步，
 `meta_states_looper.hpp` 在单步之上处理分块与回调，`meta_stream64.hpp` 提供流规则。
 `meta_stream.hpp` 复用单步，但独立调度节点、上下游发射及存活位图。
+窗口内存由 `meta_loop64::window_memory_state<N>` 随 `L` / `U` 传递，`meta_states_looper`
+入口负责从 `Fn::memory` 加载初值；`value` / `memory_value` 只接收选中段 `u64`。
 类型面元对象与这些值面条件保持分离。

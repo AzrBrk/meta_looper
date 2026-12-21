@@ -32,6 +32,7 @@ using meta_core64::mask64;
 using meta_core64::select8;
 using meta_core64::select64;
 using meta_core64::window_fn_t;
+using meta_core64::window_callable_t;
 
 namespace ops {
 
@@ -52,6 +53,46 @@ constexpr u64 cmpt_more(u64 word) noexcept { return cmpt(word, true); }
 constexpr u64 clrcmpt(u64 word, bool more = false) noexcept {
   using namespace meta_core64;
   return uw::with_mail(word, isa::ext(isa::x_clrcmpt, more));
+}
+
+// EXT.MEM: modify a field inside a window-memory section, or switch the
+// section visible to `value`. `offset` is a byte offset 0..7. All preserve the
+// USER bits.
+constexpr u64 mem_set(u64 word, u8 segment, u8 offset,
+                      meta_core64::isa::mem_width width,
+                      bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(
+      word, isa::mem_ext(isa::mem_op_set, static_cast<u8>(width), segment,
+                         offset, more));
+}
+constexpr u64 mem_or(u64 word, u8 segment, u8 offset,
+                     meta_core64::isa::mem_width width,
+                     bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(
+      word, isa::mem_ext(isa::mem_op_or, static_cast<u8>(width), segment,
+                         offset, more));
+}
+constexpr u64 mem_and(u64 word, u8 segment, u8 offset,
+                      meta_core64::isa::mem_width width,
+                      bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(
+      word, isa::mem_ext(isa::mem_op_and, static_cast<u8>(width), segment,
+                         offset, more));
+}
+constexpr u64 mem_xor(u64 word, u8 segment, u8 offset,
+                      meta_core64::isa::mem_width width,
+                      bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(
+      word, isa::mem_ext(isa::mem_op_xor, static_cast<u8>(width), segment,
+                         offset, more));
+}
+constexpr u64 mem_sel(u64 word, u8 segment, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::mem_sel_ext(segment, more));
 }
 
 // Build a GATES instruction, keeping the 48 user bits. A direction bit already
@@ -332,17 +373,109 @@ consteval u64 balloc(u64 occupied_bits_mask, bit_scope scope = bit_scope::stream
   }
 }
 
+// Window-local U allocation for stream_states_co conditions. The occupancy
+// bitmap lives in window memory (the current selected segment, conventionally
+// segment 0); a set bit means that U bit position is already allocated. Unlike
+// balloc, the caller passes the current bitmap word instead of manually
+// accumulating an occupied mask.
+template <std::unsigned_integral T, bit_scope Scope = bit_scope::stream>
+consteval u64 window_balloc(u64 bitmap) {
+  return balloc<T>(bitmap, Scope);
+}
+
+// Return a user word carrying the EXT.MEM.OR instruction that writes the
+// freshly allocated mask back into the selected bitmap segment. The window Fn
+// must return this word and return the same mask from its memory_value hook
+// (window_balloc<T>(Memory) gives the same value for the same pre-instruction
+// Memory). Segment defaults to 0 and must be the segment selected when
+// window_balloc was called.
+template <u8 Segment = 0>
+constexpr u64 window_balloc_commit(u64 word, bool more = false) noexcept {
+  return ops::mem_or(word, Segment, 0,
+                     meta_core64::isa::mem_width::bits64, more);
+}
+
 // Keep the optional type outlet lazy even when Fn has no operand alias.
-template <window_fn_t Fn>
+template <window_callable_t Fn>
 struct forward_operand {
+  using memory_source = Fn;
+
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj,
-            window_fn_t Source = Fn>
+            window_callable_t Source = Fn>
   using operand = typename Source::template operand<W, L, U, Obj>;
+
+  template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Memory>
+    requires requires {
+      Fn::template memory_value<W, L, U, Obj, Memory>;
+    }
+  static constexpr u64 memory_value =
+      Fn::template memory_value<W, L, U, Obj, Memory>;
+};
+
+namespace details {
+// Shared by the four- and five-argument stream value providers below. The
+// EXT bypass and the drop-mask blending are independent of window memory.
+template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Word>
+constexpr u64 stream_value_word() noexcept {
+  using namespace meta_core64;
+  if constexpr (isa::is_ext(uw::mail_v(Word))) return Word;
+  const u8 base = ops::gates_of(Word);
+  const u8 m = drop_mask<Window, Obj>(L, Word);
+  const u8 g = static_cast<u8>(base & ~m);
+  // No rule fired: keep the user's instruction verbatim so TIMER / GATES_ARM
+  // survive. A fired rule rewrites it into GATES.
+  return select64(m == 0, Word, override_gates(Word, g));
+}
+}  // namespace details
+
+// Choose the value/request signature from the inner Fn's protocol. A memory
+// Fn exposes only the five-argument form; a plain Fn keeps the four-argument
+// one. They cannot both be named `value` (variable templates cannot overload on
+// their template parameter lists), hence the two base specializations.
+template <window_callable_t Fn, bool Advance, bool HasMemory>
+struct stream_cond_value_base;
+
+template <window_callable_t Fn, bool Advance>
+struct stream_cond_value_base<Fn, Advance, false> {
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 request = [] {
+    using namespace meta_core64;
+    if constexpr (Advance && Window == 0 && std::same_as<Fn, unchanged>) {
+      if constexpr (lw::pos_v(L) != 0 && lw::t0_v(L) == 0 &&
+                    lw::t1_v(L) == 0 &&
+                    meta_iostream::finite_istream_detail::next_is_non_eol<Obj>) {
+        return ops::delay_gates(U, 1, gates::defaults, false, false);
+      }
+    }
+    return meta_core64::window_value_call<Fn, false, 0>
+        ::template value<Window, L, U, Obj>;
+  }();
+
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
+  static constexpr u64 value = details::stream_value_word<
+      Window, L, U, Obj, request<Window, L, U, Obj>>();
+};
+
+template <window_callable_t Fn, bool Advance>
+struct stream_cond_value_base<Fn, Advance, true> {
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj,
+            u64 Memory>
+  static constexpr u64 request =
+      meta_core64::window_value_call<Fn, true, Memory>
+          ::template value<Window, L, U, Obj>;
+
+  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj,
+            u64 Memory>
+  static constexpr u64 value = details::stream_value_word<
+      Window, L, U, Obj, request<Window, L, U, Obj, Memory>>();
 };
 
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
-template <window_fn_t Fn = unchanged, bool Advance = true>
-struct stream_cond64 : forward_operand<Fn> {
+template <window_callable_t Fn = unchanged, bool Advance = true>
+struct stream_cond64
+    : forward_operand<Fn>,
+      stream_cond_value_base<Fn, Advance,
+                             meta_core64::window_memory_fn_t<Fn>> {
   template <u64 L, meta_objects::meta_object_t Rec>
   static constexpr u64 single_looper = meta_core64::lw::with_flags(
       L, static_cast<u8>((meta_core64::lw::flags_v(L) & ~details::stream_flags_mask) |
@@ -438,32 +571,6 @@ struct stream_cond64 : forward_operand<Fn> {
     } else {
       return U;
     }
-  }();
-
-  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
-  static constexpr u64 request = [] {
-    using namespace meta_core64;
-    if constexpr (Advance && Window == 0 && std::same_as<Fn, unchanged>) {
-      if constexpr (lw::pos_v(L) != 0 && lw::t0_v(L) == 0 &&
-                    lw::t1_v(L) == 0 &&
-                    meta_iostream::finite_istream_detail::next_is_non_eol<Obj>) {
-        return ops::delay_gates(U, 1, gates::defaults, false, false);
-      }
-    }
-    return Fn::template value<Window, L, U, Obj>;
-  }();
-
-  template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
-  static constexpr u64 value = [] {
-    constexpr u64 word = request<Window, L, U, Obj>;
-    if constexpr (meta_core64::isa::is_ext(meta_core64::uw::mail_v(word)))
-      return word;
-    const u8 base = ops::gates_of(word);
-    const u8 m = details::drop_mask<Window, Obj>(L, word);
-    const u8 g = static_cast<u8>(base & ~m);
-    // No rule fired: keep the user's instruction verbatim so TIMER /
-    // GATES_ARM survive. A fired rule rewrites it into GATES.
-    return select64(m == 0, word, details::override_gates(word, g));
   }();
 
   // Rewriting EXT to GATES would discard the operation before it executes.

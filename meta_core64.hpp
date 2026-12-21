@@ -222,10 +222,30 @@ inline constexpr u8 f_ack       = 4;
 inline constexpr u8 f_delay_gates = 5;
 inline constexpr u8 f_ext_first = 6;
 inline constexpr u8 f_ext = f_ext_first;
+inline constexpr u8 f_ext_mem = 7;
 inline constexpr u8 x_uplcmpt = 0;
 inline constexpr u8 x_cmpt = 1;
 inline constexpr u8 x_clrcmpt = 2;
 inline constexpr u8 x_pop_gen = 3;
+inline constexpr u8 x_mem_sel = 20;  // FAMILY 6 opcode used by MEM.SEL
+
+// EXT.MEM (FAMILY 7):
+//   bits 3..4   operation (SET/OR/AND/XOR)
+//   bits 5..6   width code (0..3 -> 8/16/32/64 bits)
+//   bits 7..11  segment (0..31)
+//   bits 12..14 byte offset within the segment (0..7)
+//   bit 15      MORE
+// MEM.SEL stays in FAMILY 6 (opcode 20) with a 5-bit segment operand.
+inline constexpr u8 mem_op_set = 0;
+inline constexpr u8 mem_op_or = 1;
+inline constexpr u8 mem_op_and = 2;
+inline constexpr u8 mem_op_xor = 3;
+inline constexpr std::size_t mem_op_shift = 3;
+inline constexpr std::size_t mem_width_shift = 5;
+inline constexpr std::size_t mem_segment_shift = 7;
+inline constexpr std::size_t mem_offset_shift = 12;
+
+enum class mem_width : u8 { bits8 = 0, bits16 = 1, bits32 = 2, bits64 = 3 };
 
 inline constexpr u8 reason_ok    = 0;
 inline constexpr u8 reason_rec   = 1;
@@ -258,12 +278,61 @@ constexpr bool is_ga(u16 m)    noexcept { return family_of(m) == f_gates_arm; }
 constexpr bool is_ack(u16 m)   noexcept { return family_of(m) == f_ack; }
 constexpr bool is_delay(u16 m) noexcept { return family_of(m) == f_delay_gates; }
 
-// EXT: opcode(5), reserved operand(7), MORE(1). Other families keep their layout.
-constexpr bool is_ext(u16 m) noexcept { return family_of(m) == f_ext; }
+// EXT (FAMILY 6): opcode(5), operand(7), MORE(1). EXT.MEM is FAMILY 7.
+constexpr bool is_ext_type(u16 m) noexcept { return family_of(m) == f_ext; }
+constexpr bool is_ext_mem(u16 m) noexcept { return family_of(m) == f_ext_mem; }
+constexpr bool is_ext(u16 m) noexcept {
+  return is_ext_type(m) || is_ext_mem(m);
+}
 constexpr u8 opcode(u16 m) noexcept { return static_cast<u8>(arg_of(m) & 31); }
 constexpr bool more(u16 m) noexcept { return is_ext(m) && (m & 0x8000) != 0; }
 constexpr u16 ext(u8 op, bool next = false) noexcept {
   return encode(f_ext, static_cast<u16>(op | (u16{next} << 12)));
+}
+
+constexpr u8 mem_op(u16 m) noexcept {
+  return static_cast<u8>((m >> mem_op_shift) & 0x3);
+}
+constexpr u8 mem_width_code(u16 m) noexcept {
+  return static_cast<u8>((m >> mem_width_shift) & 0x3);
+}
+constexpr bool is_mem_sel(u16 m) noexcept {
+  return is_ext_type(m) && opcode(m) == x_mem_sel;
+}
+constexpr u8 mem_segment(u16 m) noexcept {
+  return is_mem_sel(m)
+      ? static_cast<u8>((m >> 8) & 0x1F)
+      : static_cast<u8>((m >> mem_segment_shift) & 0x1F);
+}
+constexpr u8 mem_offset(u16 m) noexcept {
+  return static_cast<u8>((m >> mem_offset_shift) & 0x7);
+}
+constexpr u8 mem_width_bits(u8 code) noexcept {
+  return static_cast<u8>(8u << (code & 0x3));
+}
+constexpr u64 mem_mask(u8 width_code) noexcept {
+  return ~u64{0} >> (64 - mem_width_bits(width_code));
+}
+constexpr bool mem_field_valid(u8 width_code, u8 offset) noexcept {
+  return static_cast<unsigned>(offset) * 8u + mem_width_bits(width_code) <= 64u;
+}
+constexpr bool is_mem(u16 m) noexcept { return is_ext_mem(m); }
+// op_index: 0 SET, 1 OR, 2 AND, 3 XOR; width_code 0..3 -> 8/16/32/64 bits;
+// offset is a byte offset 0..7 inside the target section.
+constexpr u16 mem_ext(u8 op_index, u8 width_code, u8 segment, u8 offset,
+                      bool next = false) noexcept {
+  return encode(f_ext_mem, static_cast<u16>(
+      static_cast<u16>(op_index & 0x3) |
+      static_cast<u16>(static_cast<u16>(width_code & 0x3) << 2) |
+      static_cast<u16>(static_cast<u16>(segment & 0x1F) << 4) |
+      static_cast<u16>(static_cast<u16>(offset & 0x7) << 9) |
+      static_cast<u16>(u16{next} << 12)));
+}
+constexpr u16 mem_sel_ext(u8 segment, bool next = false) noexcept {
+  return encode(f_ext, static_cast<u16>(
+      u16{x_mem_sel} |
+      static_cast<u16>(static_cast<u16>(segment & 0x1F) << 5) |
+      static_cast<u16>(u16{next} << 12)));
 }
 
 constexpr u16 gates_mail(u8 g, bool set_direction = false) noexcept {
@@ -324,7 +393,13 @@ constexpr bool valid(u16 mail) noexcept {
   const u8 cnt8  = static_cast<u8>(arg & 0xFF);
   const u8 cnt2  = static_cast<u8>((arg >> 11) & 0x3);
   const bool gates_hi_zero = (arg >> (g_args_shift + 1)) == 0;
-  if (is_ext(mail)) return opcode(mail) <= x_pop_gen && (mail & 0x7F00) == 0;
+  if (is_ext(mail)) {
+    if (is_ext_mem(mail)) {
+      return mem_field_valid(mem_width_code(mail), mem_offset(mail));
+    }
+    if (opcode(mail) == x_mem_sel) return (mail & 0x6000) == 0;
+    return opcode(mail) <= x_pop_gen && (mail & 0x7F00) == 0;
+  }
   const bool known = family <= f_delay_gates;
 
   return ((!is_nop(mail)) | (arg == 0)) &
@@ -398,7 +473,7 @@ constexpr bool ack_t1_active(u16 m) noexcept { return ((m >> 14) & 1) != 0; }
 
 // Request identity: same key means the same request.
 constexpr u32 key_of(u16 mail) noexcept {
-  if (is_ext(mail)) return (u32{f_ext} << 24) | mail;
+  if (is_ext(mail)) return (u32{family_of(mail)} << 24) | mail;
   const u64 d = decode(mail);
   const u8 target_code = static_cast<u8>(
       d_target_v(d) | (static_cast<u8>(d_forward_direction_v(d)) << 7));
@@ -488,6 +563,56 @@ struct window_probe_object {
 template <class Fn>
 concept window_fn_t = requires {
   Fn::template value<u8{0}, u64{0}, u64{0}, details::window_probe_object>;
+};
+
+// Optional memory-aware protocol: value receives the currently selected
+// section's u64 as its fifth template argument. The bank itself never crosses
+// this boundary; switching sections is an EXT.MEM.SEL instruction.
+template <class Fn>
+concept window_memory_fn_t = requires {
+  Fn::template value<u8{0}, u64{0}, u64{0}, details::window_probe_object,
+                     u64{0}>;
+};
+
+template <class Fn>
+concept window_callable_t = window_fn_t<Fn> || window_memory_fn_t<Fn>;
+
+// Write value hook used by EXT.MEM.SET / OR / AND / XOR. It sees the same
+// selected-section u64 that `value` saw, not the target section.
+template <class Fn, u64 Memory>
+concept window_memory_value_fn_t = requires {
+  Fn::template memory_value<u8{0}, u64{0}, u64{0},
+                            details::window_probe_object, Memory>;
+};
+
+// Call a window Fn. HasMemory=false instantiates only the four-argument form;
+// HasMemory=true prefers the five-argument form and falls back to four so a
+// memory-less inner Fn can still be composed under a memory-aware wrapper.
+template <class Fn, bool HasMemory, u64 Memory>
+struct window_value_call {
+  template <u8 Window, u64 L, u64 U, class Obj>
+  static constexpr u64 value = [] {
+    if constexpr (HasMemory) {
+      if constexpr (requires {
+                      Fn::template value<Window, L, U, Obj, Memory>;
+                    }) {
+        return Fn::template value<Window, L, U, Obj, Memory>;
+      } else {
+        return Fn::template value<Window, L, U, Obj>;
+      }
+    } else {
+      return Fn::template value<Window, L, U, Obj>;
+    }
+  }();
+};
+
+// Four-argument view of the call for core64::communicate, whose protocol has
+// no memory parameter.
+template <class Fn, bool HasMemory, u64 Memory>
+struct window_value_adapter {
+  template <u8 Window, u64 L, u64 U, class Obj>
+  static constexpr u64 value =
+      window_value_call<Fn, HasMemory, Memory>::template value<Window, L, U, Obj>;
 };
 
 // ===== communicate: bounded handshake, one u64 out =====

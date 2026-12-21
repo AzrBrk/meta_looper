@@ -20,13 +20,16 @@
 #include "meta_states.hpp"
 
 namespace meta_ios {
+using meta_stream64::window_balloc;
+using meta_stream64::window_balloc_commit;
+
 // stream_states_co<Fn> is the value-plane condition carrier: a seed user word
 // plus the plain window Fn (the stream rules live in
 // meta_stream64::stream_cond64). It is NOT a meta object, so the type-plane
 // protocol can never mistake it for one (AGENTS.md rule 9). The stream state
 // block lives in L.FLAGS (L bits 48..53); stream_cond64 seeds and updates it
 // through its looper hooks, while Seed stays the initial USER word.
-template <meta_core64::window_fn_t Fn = meta_stream64::unchanged,
+template <meta_core64::window_callable_t Fn = meta_stream64::unchanged,
           meta_core64::u64 Seed = meta_core64::u64{0}>
 using stream_states_co =
     meta_loop64::window_condition<Seed, meta_stream64::stream_cond64<Fn>>;

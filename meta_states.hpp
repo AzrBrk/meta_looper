@@ -16,6 +16,10 @@
 //
 //   template <u8 Window, u64 L, u64 U, class Obj>
 //   static constexpr u64 value;
+// Window functions may also declare a `u64 memory[N]` (static constexpr or a
+// default-constructible member) and use the five-argument
+// `value<Window, L, U, Obj, u64 Memory>` protocol plus
+// `memory_value`; see meta_states_looper.md §5.2.
 //
 // where L is the looper word (GATES/WINDOW/T0C/T1C/POS) and U is the user word
 // (MAIL/USER). The engine drives windows 0..3 through meta_core64::communicate;

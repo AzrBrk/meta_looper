@@ -55,6 +55,13 @@
      像现在的两字模型），而不是塞进结构体。
      允许的载体只有一个 `u64` 值本身，以及协议里包着这个值的 `flags_operator<u64>` /
      `meta_states_object<u64, Fn>`——它们不是一个字段集合，仍然只有一份位图。
+   - **窗口扩展内存是受控的数据面例外**：窗口函数可声明
+     `u64 memory[N]`（静态 `constexpr` 或默认可构造成员，N 为 1..32），由
+     `meta_states_looper` 读取它作为初值并加载为
+     `window_memory_state<N>`（`segment_bank<N>` + 当前选中段号），随 `L` / `U`
+     一起跨窗口、跨轮、跨 chunk 传递。它只承载数据，不得存放门位或控制状态；
+     控制仍只走 `L` / `U`。整张 bank 不进入 `value` 参数：`value` 和
+     `memory_value` 只接收当前选中段的 `u64`，换段必须通过 `EXT.MEM.SEL` 指令。
 3. **禁止 `std::conditional_t` 这类“两个分支都要实例化”的类型选择**：未选中的分支一旦
    本身不合法，编译就会炸。用 `select_if_t`（惰性 thunk）、`if constexpr` 或偏特化。
 4. **修改前先读 `meta_states_looper.md` 的使用说明**；发现文档和实际行为不符，先改文档；
@@ -170,6 +177,13 @@
      都构造不出来（别名替换阶段软失败），所以“半 MSO”不会再出现。`meta_states_looper` /
      `meta_states::run` 只接受 `window_condition_t`，接线用 `meta_ios::stream_states_co` /
      `meta_ios::node_con` 这类现成别名。
+   - 窗口函数另有可选的内存协议：`window_memory_fn_t` 为
+     `value<u8 Window, u64 L, u64 U, class Obj, u64 Memory>` 的形式，第 5 个参数是当前
+     选中段的 `u64`；`window_callable_t` 接受四参或五参任一，`window_fn_t` 仍只表示四参。
+     有窗口内存（`window_memory_state<N>`，N>0）时必须用 `window_memory_fn_t`，无内存时
+     必须用 `window_fn_t`。EXT.MEM 的写值由 `Fn::memory_value<W,L,U,Obj,Memory>` 提供。
+     包装器用 `memory_source` 暴露内层 Fn，以便入口追溯 `Fn::memory`；不支持该协议的
+     包装器/管道入口会被状态协议拒绝。
    - 以下位置**无法**用 concept 表达，必须在声明处写注释说明，不得当成漏约束：
      `meta_core64::communicate` 的 `Obj` 在本层只透传给 Fn、从不检查（core64 不依赖
      `meta_objects`），真实对象由 `meta_loop64` / `meta_states_looper` 绑定时约束；
@@ -268,7 +282,8 @@
   `examples/meta_abi_range_smoke.cpp`、`examples/abi_switch_smoke.cpp`、`examples/execution_context_smoke.cpp`、
   `examples/type_name_smoke.cpp`、`examples/pipe_smoke.cpp`、
   `examples/fiber_socket_smoke.cpp`（Linux epoll，构建带 `-pthread`，并链接目标对应的
-  `assemble/meta_execution_context_*.s`；其它平台编译为提示桩）。
+  `assemble/meta_execution_context_*.s`；reactor 头文件为 `fiber_socket.hpp`；其它平台
+  编译为提示桩）。
   `examples/abi_switch_smoke.cpp` 只在 Windows x64 上能编，且要一起链接
   `assemble/abi_switch_win64.s`（换栈器）与 `assemble/abi_switch_probe_win64.s`（测试探针）。
   `examples/execution_context_smoke.cpp` 的换栈实现在 `assemble/`：Linux/Android 构建
