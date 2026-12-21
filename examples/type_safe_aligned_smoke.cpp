@@ -71,7 +71,7 @@ void test_aligned_generator() {
   type_safe_aligned::destroy_range(r);
 
   using packed_range = type_safe_aligned_range<4, char, aligned_child, short, char, int>;
-  using filtered = meta_states::run<stream_states_co<aligned_filter>, meta_iterator,
+  using filtered = meta_states::run<stream_states_co<aligned_filter>,
                                     packed_range::generator>;
   count = 0;
   filtered::for_each_void([&](auto stream) {

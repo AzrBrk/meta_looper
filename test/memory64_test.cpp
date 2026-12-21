@@ -92,12 +92,14 @@ static_assert(select_memory.selected == 0);
 static_assert(select_memory.selected_value() == 0x1111'2222'3333'4444ULL);
 
 using select_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                           meta_iterator, gen3, select_second, select_memory>;
+                           meta_ios::transform<identity_fn>, gen3, select_second, select_memory>;
 using select_step = step<select_state>;
 static_assert(select_step::next::memory_segment == 1);
 static_assert(select_step::next::memory.bank.segments[0] ==
               0x1111'2222'3333'4444ULL);
 static_assert(select_step::next::memory.bank.segments[1] ==
+              0x5555'6666'7777'8888ULL);
+static_assert(select_step::next::memory_bank.segments[1] ==
               0x5555'6666'7777'8888ULL);
 
 
@@ -132,7 +134,7 @@ struct chain_sel_modify {
 
 inline constexpr auto chain_memory = initial_window_memory<chain_sel_modify>();
 using chain_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                          meta_iterator, gen3, chain_sel_modify, chain_memory>;
+                          meta_ios::transform<identity_fn>, gen3, chain_sel_modify, chain_memory>;
 using chain_step = step<chain_state>;
 static_assert(chain_step::next::memory_segment == 1);
 static_assert(chain_step::next::memory.bank.segments[0] == 0xAAAAULL);
@@ -169,7 +171,7 @@ template <u8 OpIndex, isa::mem_width Width, u8 Offset, u64 Initial, u64 Operand>
 constexpr bool check_modify() {
   using Fn = modify_section<OpIndex, Width, Offset, Initial, Operand>;
   constexpr auto Mem = initial_window_memory<Fn>();
-  using S = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+  using S = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>,
                   gen3, Fn, Mem>;
   using st = step<S>;
   constexpr u8 code = static_cast<u8>(Width);
@@ -258,7 +260,7 @@ struct mem_pop_gen {
 
 inline constexpr auto pop_memory = initial_window_memory<mem_pop_gen>();
 using pop_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                        meta_iterator, gen3, mem_pop_gen, pop_memory>;
+                        meta_ios::transform<identity_fn>, gen3, mem_pop_gen, pop_memory>;
 using pop_step = step<pop_state>;
 static_assert(pop_step::next::memory_size == 1);
 static_assert(pop_step::next::memory.bank.segments[0] == 0xABULL);
@@ -296,7 +298,7 @@ struct type_then_mem {
 
 inline constexpr auto type_memory = initial_window_memory<type_then_mem>();
 using type_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                         meta_iterator, gen3, type_then_mem, type_memory>;
+                         meta_ios::transform<identity_fn>, gen3, type_then_mem, type_memory>;
 using type_step = step<type_state>;
 static_assert(type_step::next::memory.bank.segments[0] == 0xFF00ULL);
 
@@ -327,7 +329,7 @@ struct cross_round_sel {
 
 inline constexpr auto cross_memory = initial_window_memory<cross_round_sel>();
 using cross_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                          meta_iterator, gen3, cross_round_sel, cross_memory>;
+                          meta_ios::transform<identity_fn>, gen3, cross_round_sel, cross_memory>;
 using cross_run = meta_loop64::run<cross_state, 2>;
 static_assert(cross_run::state::memory_segment == 1);
 static_assert(cross_run::state::memory_value == 0x20ULL);
@@ -350,7 +352,7 @@ struct round_counter {
 };
 
 using counter_condition = meta_ios::stream_states_co<round_counter>;
-using counter_loop = meta_states::run<counter_condition, meta_iterator, gen3>;
+using counter_loop = meta_states::run<counter_condition, meta_ios::transform<identity_fn>, gen3>;
 static_assert(counter_loop::type::memory_size == 1);
 static_assert(counter_loop::type::memory_value == 4);
 static_assert(counter_loop::type::memory_segment == 0);
@@ -380,7 +382,7 @@ struct direct_mem {
 };
 
 using direct_condition = window_condition<u64{0}, direct_mem>;
-using direct_loop = meta_states::run<direct_condition, meta_iterator, gen3>;
+using direct_loop = meta_states::run<direct_condition, meta_ios::transform<identity_fn>, gen3>;
 static_assert(direct_loop::type::memory_value == 0x0FULL);
 
 // ---- non-static member array is read as the initial bank --------------------
@@ -409,7 +411,7 @@ static_assert(member_memory.selected_value() == 0x1122'3344'5566'7788ULL);
 static_assert(initial_window_memory<meta_stream64::stream_cond64<member_memory_fn>>()
                   .bank.segments[1] == 0x99AA'BBCC'DDEE'FF00ULL);
 using member_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                           meta_iterator, gen3, member_memory_fn, member_memory>;
+                           meta_ios::transform<identity_fn>, gen3, member_memory_fn, member_memory>;
 using member_step = step<member_state>;
 static_assert(member_step::next::memory.bank.segments[0] ==
               0x1122'3344'ABCD'7788ULL);
@@ -447,7 +449,7 @@ struct allocate_u_byte {
 
 inline constexpr auto alloc_memory = initial_window_memory<allocate_u_byte>();
 using alloc_state = state<lw::make(gates::defaults, 0, 0, 0, 0), 0,
-                          meta_iterator, gen3, allocate_u_byte, alloc_memory>;
+                          meta_ios::transform<identity_fn>, gen3, allocate_u_byte, alloc_memory>;
 using alloc_step1 = step<alloc_state>;
 static_assert(alloc_step1::next::memory_segment == 0);
 static_assert(alloc_step1::next::memory.bank.segments[0] ==
@@ -487,9 +489,11 @@ struct stream_alloc_once {
 
 using stream_alloc_condition = meta_ios::stream_states_co<stream_alloc_once>;
 using stream_alloc_loop =
-    meta_states::run<stream_alloc_condition, meta_iterator,
+    meta_states::run<stream_alloc_condition, meta_ios::transform<identity_fn>,
                      index_sequence_istream<1>>;
 static_assert(stream_alloc_loop::type::memory.bank.segments[0] ==
+              (u64{0xFF} << 32));
+static_assert(stream_alloc_loop::type::memory_bank.segments[0] ==
               (u64{0xFF} << 32));
 
 int main() {

@@ -1,5 +1,6 @@
 #include "../meta_stream_control.hpp"
 #include "../meta_iostream.hpp"
+#include "../meta_stream_algorithms.hpp"
 
 #include <cstdio>
 
@@ -24,7 +25,7 @@ using receiver = meta_ostream<type_list<>>;
 #elif BENCH_KIND == 3
 using receiver = meta_aligned_iterator<>;
 #else
-using receiver = meta_iterator;
+using receiver = meta_ios::transform<identity_fn>;
 #endif
 
 using execution = meta_states::run<stream_states_co<>, receiver,

@@ -6,13 +6,11 @@
 //
 // A user Fn returns the user word itself (choice A):
 //   template <u8 Window, u64 L, u64 U, class Obj> static constexpr u64 value;
-// It may return any instruction; the stream wrapper only overrides it when a
-// stream rule fires (end of stream, first-round generator delay, exhausted
-// timer, receiver initialization failure).
+// It may return any instruction. The stream wrapper checks lifecycle stops
+// before invoking it, then applies nonterminal stream rules to its request.
 //
-// AGENTS.md 2/3 again: the wrapper never uses `?:` or if/else to pick a value.
-// Each window yields one drop mask; the gates are blended with & and ~, and the
-// final word is chosen with select64.
+// Stream rules produce drop masks; gate updates use bit operations. The
+// terminal branch must be lazy so the child is not instantiated on end-of-stream.
 // ============================================================================
 
 #include "meta_core64.hpp"
@@ -229,6 +227,16 @@ inline constexpr u8 stream_flags_mask =
 // The round plan's 16-bit end POS lives at the low edge of USER (USER bits
 // 0..15, full-U bits 16..31); balloc reserves it so user fields stay contiguous.
 inline constexpr u64 plan_user_mask = 0xFFFF;
+// A generator needing arguments cannot participate in a finite round plan.
+inline constexpr u64 received_bit = u64{1} << (meta_core64::uw::user_shift + 15);
+inline constexpr u64 delay_seed_bit = received_bit >> 1;
+inline constexpr u64 receive_mask = received_bit | delay_seed_bit;
+inline constexpr u64 receiver_expired_bit = delay_seed_bit >> 1;
+
+constexpr bool needs_receive_check(u64 L) noexcept {
+  constexpr u8 flags = gen_uninit_flag | gen_no_arg_flag;
+  return (meta_core64::lw::flags_v(L) & (flags | no_generator_flag)) == flags;
+}
 inline constexpr u64 pipe_upstream_died_bit = u64{1} << 45;
 inline constexpr u64 pipe_emit_bit = u64{1} << 46;
 inline constexpr u64 pipe_flush_bit = u64{1} << 47;
@@ -274,10 +282,9 @@ constexpr u8 drop(u8 g, u8 bits) noexcept { return static_cast<u8>(g & ~bits); }
 
 // Per-window drop mask. The `if constexpr` chain dispatches on the object's
 // *type* (that cannot be a mask), but every branch only returns a mask; the
-// blending happens at the call site. L is the looper word (window 0 reads POS,
-// window 3 reads window 2's latched gates byte); U is the user word (the 8-bit
-// stream state block lives in its USER field).
-template <u8 Window, meta_object_t Obj>
+// blending happens at the call site. Only post-settlement callers (pipe)
+// have the original W2 gates in L at W3.
+template <u8 Window, meta_object_t Obj, bool CheckReceive = true>
 constexpr u8 drop_mask(meta_core64::u64 L, meta_core64::u64) noexcept {
   if constexpr (Window == 0) {
     if constexpr (meta_timer_object_t<Obj>) {
@@ -330,9 +337,27 @@ constexpr u8 drop_mask(meta_core64::u64 L, meta_core64::u64) noexcept {
     // itself never initialized (a meta object invoking an uninitialized one
     // stays uninitialized). G_INITIALIZE's deferred receiver is a normal
     // re-initialize, not this failure, so it is gated on `was_receive`.
-    stop = stop || (was_receive && gen_failed);
+    stop = stop || (CheckReceive && was_receive && gen_failed);
     return select8(stop, stop_mask, u8{0});
   }
+}
+
+template <u8 Window, meta_object_t Obj>
+constexpr u8 lifecycle_stop_mask(u64 L, u64 U) noexcept {
+  u8 current = drop_mask<Window, Obj, false>(L, U);
+  if constexpr (Window == 3 && uninitialized_meta_object_t<Obj>) {
+    current |= drop_mask<2, Obj>(L, U);
+    if (needs_receive_check(L) && (U & received_bit) != 0)
+      current |= stop_mask;
+  }
+  return current;
+}
+
+constexpr u64 stop_word(u64 L, u64 U, u8 mask) noexcept {
+  const u8 base = select8(
+      meta_core64::isa::is_ack(meta_core64::uw::mail_v(U)),
+      meta_core64::lw::gates_v(L), ops::gates_of(U));
+  return ops::gates(U, static_cast<u8>(base & ~mask));
 }
 
 // Rewrite the user's word into a GATES instruction with the given gates.
@@ -413,18 +438,112 @@ struct forward_operand {
 };
 
 namespace details {
+constexpr bool skips_window(u16 mail, u8 target) noexcept {
+  using namespace meta_core64;
+  return isa::is_delay(mail) && !isa::delay_communicate(mail) &&
+         (isa::delay_stage(mail) == target ||
+          (isa::delay_keep(mail) && isa::delay_stage(mail) < target));
+}
+
+constexpr bool skips_receive(u16 mail) noexcept {
+  return skips_window(mail, 2) &&
+         (meta_core64::isa::delay_gates(mail) & meta_core64::gates::rec) == 0;
+}
+
+template <u64 L, u64 U, meta_object_t Rec, meta_object_t Gen>
+consteval u64 stream_entry() {
+  using namespace meta_core64;
+  constexpr u16 mail = uw::mail_v(U);
+  if constexpr (isa::delay_next_round(mail) && !isa::delay_communicate(mail)) {
+    if constexpr (!meta_empty_object_t<Gen>) {
+      if constexpr (skips_window(mail, 0))
+        static_assert(drop_mask<0, Gen>(L, U) == 0,
+                      "stream_states_co: DELAY_GATES bypasses generator start check");
+      if constexpr (skips_window(mail, 1))
+        static_assert(meta_iostream::finite_istream_detail::next_is_non_eol<Gen>,
+                      "stream_states_co: DELAY_GATES bypasses generator EOL check");
+    }
+    if constexpr (skips_window(mail, 2))
+      static_assert((!needs_receive_check(L) || skips_receive(mail)) &&
+                    drop_mask<2, Rec>(L, U) == 0,
+                    "stream_states_co: DELAY_GATES bypasses W2 receive check");
+    if constexpr (skips_window(mail, 3))
+      static_assert((!needs_receive_check(L) || skips_receive(mail)) &&
+                    (!meta_empty_object_t<Gen> ||
+                    meta_iostream::finite_istream_detail::next_is_non_eol<Rec>),
+                    "stream_states_co: DELAY_GATES bypasses W3 receive check");
+  }
+  if constexpr (meta_empty_object_t<Gen>) return U;
+  // W0/W1 see the generator, not the timer that W2 would check.
+  constexpr u64 word = needs_receive_check(L) ? U & ~receive_mask : U;
+  return (word & ~receiver_expired_bit) |
+         (mask64(drop_mask<2, Rec>(L, U) != 0) & receiver_expired_bit);
+}
+
+// A future delay leaves the current seed in force. Its second ACK can
+// already mirror the future gates, so retain the first decision across it.
+constexpr u64 mark_receive(u64 L, u64 U, u64 word) noexcept {
+  using namespace meta_core64;
+  const u16 mail = uw::mail_v(word);
+  const bool future = isa::delay_next_round(mail) ||
+                      (isa::is_delay(mail) && isa::delay_stage(mail) > 2);
+  const bool pending = (U & delay_seed_bit) != 0;
+  const u8 g = lw::gates_v(future ? L : meta_core64::apply(L, mail));
+  const bool receive = pending && (future || isa::is_ack(mail))
+      ? (U & received_bit) != 0
+      : (g & (gates::rec | gates::init)) == gates::rec;
+  const u64 marked = (word & ~receive_mask) | (mask64(receive) & received_bit) |
+                     (mask64(future || (pending && isa::is_ack(mail))) & delay_seed_bit);
+  // Changing USER on an ACK would return ACK as MAIL
+  // instead of accepting the seed. Reissue its effective gates in that case.
+  if (isa::is_ack(mail) && marked != U && !lw::ext_v(L))
+    return ops::gates(marked, g);
+  return marked;
+}
+
 // Shared by the four- and five-argument stream value providers below. The
 // EXT bypass and the drop-mask blending are independent of window memory.
 template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Word>
 constexpr u64 stream_value_word() noexcept {
   using namespace meta_core64;
-  if constexpr (isa::is_ext(uw::mail_v(Word))) return Word;
-  const u8 base = ops::gates_of(Word);
-  const u8 m = drop_mask<Window, Obj>(L, Word);
-  const u8 g = static_cast<u8>(base & ~m);
-  // No rule fired: keep the user's instruction verbatim so TIMER / GATES_ARM
-  // survive. A fired rule rewrites it into GATES.
-  return select64(m == 0, Word, override_gates(Word, g));
+  constexpr u16 mail = uw::mail_v(Word);
+  constexpr u8 m = drop_mask<Window, Obj, false>(L, Word);
+  constexpr u64 request = [] {
+    if constexpr (Window < 2 && !lw::flag_v(L, round_plan_flag)) {
+      constexpr u64 reserved = receiver_expired_bit |
+          (needs_receive_check(L) ? receive_mask : u64{0});
+      return (Word & ~reserved) | (U & reserved);
+    } else {
+      return Word;
+    }
+  }();
+  if constexpr (m != 0 && !isa::is_ext(mail))
+    return override_gates(request, drop(ops::gates_of(request), m));
+  if constexpr (isa::is_delay(mail) && !isa::delay_next_round(mail) &&
+                !isa::delay_communicate(mail) && m == 0) {
+    if constexpr (Window == 0 && skips_window(mail, 1))
+      static_assert(meta_iostream::finite_istream_detail::next_is_non_eol<Obj>,
+                    "stream_states_co: DELAY_GATES bypasses generator EOL check");
+    if constexpr (Window < 2 && skips_window(mail, 2)) {
+      static_assert((U & receiver_expired_bit) == 0,
+                    "stream_states_co: DELAY_GATES bypasses receiver timer check");
+      static_assert(!needs_receive_check(L) || skips_receive(mail),
+                    "stream_states_co: DELAY_GATES bypasses W2 receive marking");
+    }
+    if constexpr (Window < 3 && skips_window(mail, 3)) {
+      static_assert(!needs_receive_check(L) || (Window < 2 && skips_receive(mail)),
+                    "stream_states_co: DELAY_GATES bypasses W3 receive check");
+      if constexpr (Window == 2 && lw::flag_v(L, no_generator_flag) &&
+                    (lw::gates_v(L) & (gates::rec | gates::init)) == gates::rec)
+        static_assert(!exp_utilities::eol<meta_produce_t<meta_invoke<Obj>>>,
+                      "stream_states_co: DELAY_GATES bypasses receiver EOL check");
+    }
+  }
+  if constexpr (needs_receive_check(L)) {
+    if constexpr (Window == 2) return mark_receive(L, U, Word);
+    if constexpr (Window == 3) return (Word & ~receive_mask) | (U & receive_mask);
+  }
+  return request;
 }
 }  // namespace details
 
@@ -452,8 +571,14 @@ struct stream_cond_value_base<Fn, Advance, false> {
   }();
 
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
-  static constexpr u64 value = details::stream_value_word<
-      Window, L, U, Obj, request<Window, L, U, Obj>>();
+  static constexpr u64 value = [] {
+    constexpr u8 mask = details::lifecycle_stop_mask<Window, Obj>(L, U);
+    if constexpr ((mask & meta_core64::gates::cont) != 0)
+      return details::stop_word(L, U, mask);
+    else
+      return details::stream_value_word<Window, L, U, Obj,
+                                        request<Window, L, U, Obj>>();
+  }();
 };
 
 template <window_callable_t Fn, bool Advance>
@@ -466,8 +591,14 @@ struct stream_cond_value_base<Fn, Advance, true> {
 
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj,
             u64 Memory>
-  static constexpr u64 value = details::stream_value_word<
-      Window, L, U, Obj, request<Window, L, U, Obj, Memory>>();
+  static constexpr u64 value = [] {
+    constexpr u8 mask = details::lifecycle_stop_mask<Window, Obj>(L, U);
+    if constexpr ((mask & meta_core64::gates::cont) != 0)
+      return details::stop_word(L, U, mask);
+    else
+      return details::stream_value_word<
+          Window, L, U, Obj, request<Window, L, U, Obj, Memory>>();
+  }();
 };
 
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
@@ -533,8 +664,7 @@ struct stream_cond64
   }();
 
   template <u64 L, u64 U, meta_objects::meta_object_t Rec,
-            meta_objects::meta_object_t Gen>
-    requires (Advance && std::same_as<Fn, unchanged>)
+            meta_objects::meta_object_t Gen = meta_objects::meta_empty_o>
   static constexpr u64 round_entry = [] {
     using namespace meta_core64;
     constexpr u8 cur = lw::flags_v(L);
@@ -545,7 +675,11 @@ struct stream_cond64
         select8(meta_objects::meta_empty_object_t<Gen>,
                 details::no_generator_flag, u8{0}));
     constexpr u64 user = uw::user_v(U);
-    if constexpr (pos == 0) {
+    if constexpr (!Advance || !std::same_as<Fn, unchanged> ||
+                  meta_objects::meta_empty_object_t<Gen> ||
+                  details::needs_receive_check(L) || isa::delay_next_round(uw::mail_v(U))) {
+      return details::stream_entry<L, U, Rec, Gen>();
+    } else if constexpr (pos == 0) {
       constexpr auto end =
           meta_iostream::finite_istream_detail::planned_rounds<Gen>;
       constexpr bool can_plan =

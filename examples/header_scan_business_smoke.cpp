@@ -40,7 +40,7 @@ struct stats {
 
 stats scan(std::byte const* in, std::byte* out) {
   stats st;
-  using walk = run<stream_states_co<>, meta_iterator, header_layout::generator>;
+  using walk = run<stream_states_co<>, header_layout::generator>;
 
   walk::for_each_void([&](auto stream) {
     auto cursor = stream.object();

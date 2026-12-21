@@ -193,7 +193,7 @@ earlier assignments or calls.
 ## Stage Loop and Call Walk
 
 `series::stage_loop<Begin>` is only a type alias of
-`meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
+`meta_states::run<meta_ios::stream_states_co<>, meta_ios::transform<identity_fn>,
 meta_iostream::index_sequence_istream<sizeof...(F) - Begin>>`; there is no extra
 runtime wrapper around it.
 
@@ -297,7 +297,7 @@ no-arguments sentinel, so both receivers must reject that probe. The public fork
 API uses two small receiver adapters rather than directly accepting a pair of
 layout cursors. Repeated argument selection can add compile-time work and
 should be profiled for very large packs before introducing another abstraction.
-Execution uses the existing finite index stream and `meta_iterator`; callback
+Execution uses the existing finite index stream and `meta_ios::transform<identity_fn>`; callback
 indices must come from the receiver (`to_t`), since the generator (`from_t`) has
 already advanced. This implementation changes none of those core protocols.
 

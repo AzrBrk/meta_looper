@@ -150,7 +150,7 @@ using meta_states_condition_funtion_detail::post_rec_exec;
 // no data.
 // ============================================================================
 template <meta_object_t Receiver, meta_object_t Generator, class States>
-struct meta_pack_stream {
+struct meta_pack_stream : meta_loop64::window_memory_bank_holder<States::memory> {
   using from   = Generator;
   using to     = Receiver;
   using to_t   = get_type<to>;

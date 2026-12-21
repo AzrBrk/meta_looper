@@ -6,16 +6,17 @@
 using namespace meta_isa32;
 using namespace meta_looper;
 using namespace meta_iostream;
+using exp_utilities::exp_list;
 
 using gen2 = index_sequence_istream<2>;
 
 // The condition is a plain MSO: its flags are the USER word, its Fn is the
 // stream wrapper. No looper word anywhere in the condition.
 using cond = meta_objects::meta_states_object<
-    meta_stream_ufco::seed_word<gen2, meta_iterator>(),
+    meta_stream_ufco::seed_word<gen2, meta_ostream<>::meta_set<exp_list<>>>(),
     meta_stream_ufco::stream_cond<>>;
 
-using S = state<meta_ufco::control_o, cond, meta_iterator, gen2>;
+using S = state<meta_ufco::control_o, cond, meta_ostream<>::meta_set<exp_list<>>, gen2>;
 
 using st0 = step<S>;
 // Round 0: the "started" bit was clear -> generator held (the old delay).

@@ -103,7 +103,7 @@ struct filter_int {
 };
 
 using filtered = meta_pipe<meta_istream_list<int, double, int, char>>
-                     ::all_to<meta_iterator, con<node_con<filter_int, true>>>
+                     ::all_to<meta_ios::transform<identity_fn>, con<node_con<filter_int, true>>>
                      ::run<meta_ostream<>>;
 // filter 吞掉非 int：下游只收 int。源 4 元素中 int 出现 2 次（int / double /
 // int / char），所以下游累积 exp_list<int, int>。第 5 轮源死 → 默认 con
@@ -126,7 +126,7 @@ struct kill_at_one {
 
 using stopped = meta_pipe<meta_istream_list<int, double, int>>
                     ::all_to<meta_aligned_iterator<>>
-                    ::all_to<meta_iterator, con<node_con<kill_at_one, false>>>
+                    ::all_to<meta_ios::transform<identity_fn>, con<node_con<kill_at_one, false>>>
                     ::run<meta_ostream<>>;
 static_assert(exp_utilities::exp_size<typename stopped::type::to_t> == 1);
 

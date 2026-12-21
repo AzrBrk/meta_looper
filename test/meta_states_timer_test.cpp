@@ -1,6 +1,7 @@
 // §6.3 — the redesigned timer/tool helpers in meta_states.hpp (two-word model).
 // D7: the timer *count* lives in the looper word's T0C/T1C; the *target* is a
 // type, so the word stays a plain u64.
+#include "meta_ios.hpp"
 #include "meta_states.hpp"
 
 #include <string>
@@ -75,7 +76,7 @@ constexpr u64 L_obs_suppressed =
 
 using timer_gen = meta_iostream::index_sequence_istream<2>;
 using S_obs_timer = meta_loop64::state<L_obs_suppressed, 0,
-                                       meta_iostream::meta_iterator, timer_gen,
+                                       meta_ios::transform<identity_fn>, timer_gen,
                                        meta_stream64::unchanged>;
 using st_timer = meta_loop64::step<S_obs_timer>;
 static_assert(!st_timer::observed);   // OBS 被计时器吃掉

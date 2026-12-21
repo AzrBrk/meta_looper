@@ -583,10 +583,10 @@ bool ready(Components const&... components) {
   bool result = ((components.bound_count() ==
       std::remove_cvref_t<Components>::argument_count) && ...);
   using types = exp_list<std::remove_cvref_t<Components>...>;
-  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
+  meta_states::run<meta_ios::stream_states_co<>, meta_ios::transform<identity_fn>,
       meta_iostream::index_sequence_istream<sizeof...(Components)>>::for_each(
       [&](auto stream) {
-    constexpr auto index = decltype(stream)::to_t::value;
+    constexpr auto index = stream.index();
     if constexpr (index > 0) {
       using previous = typename exp_select<index - 1, types>::return_type;
       using current = exp_select<index, types>;

@@ -1,5 +1,71 @@
 # meta_looper 开发约定
 
+## 先建立心智模型：这是编译期抽象机，不是经典 TMP 套路
+
+本库故意不走“把状态塞进模板形参、到处收集类型列表再展开”的经典 TMP 路线。先按下面
+这台机器理解问题，再读硬性规则；否则很容易把 receiver 已经给出的信息再造一遍。
+
+- **`L` / `U` flags 是控制状态的唯一载体。** 轮次、窗口、门位、预算这些会变的东西
+  只在 flags 位域里；模板形参只带类型或一次性的编译期外形（规则 2）。
+- **receiver 是带静态类型的游标，窗口函数收得到完整 `Obj`。** 正常走到 W3（`post_rec`）
+  时，`Obj` 已经是本轮接收后的 receiver，其 payload 用 `meta_produce_t<Obj>` 取出。
+  以 `meta_aligned_iterator` 为例：
+
+  ```cpp
+  using cell = meta_produce_t<Obj>;        // seek_to<Start, T, Alignment>
+  using field_type = typename cell::type;  // 当前字段 T
+  constexpr auto offset = cell::value;     // 对齐后的起始偏移
+  constexpr auto next = cell::advance_t::value;  // 下一游标
+  ```
+
+  类型、偏移、下一游标都在 receiver 的 payload 里，不需要另外收表或再跑一遍布局；
+  `args...` 只负责提供值，不要拿 `pos → args_at<pos>` 反推一个已经携带的类型。
+  用 `meta_produce_t` 取 payload，不要手拆 `Obj::type` 再调用（规则 5）。
+- **generator / stream 负责推进状态和按协议路由。** 不要假设元对象里有列表，也不要为了
+  拿一个最终状态先把中间结果收集成 `exp_list` 再 `back`；只有整包列表本身就是下游
+  输入、或收集本来就是某个元对象的职责时才收集（规则 5、8）。
+- **元对象种类不等于槽位角色。** `meta_object` 和 `meta_ret_object` 都是元对象；
+  后者额外提供 `ret` 产出映射。`meta_object` 可以作为 generator 产出，`meta_ret_object`
+  也可以作为 receiver。双槽模型先推进 generator 槽，再通过 `meta_object_invoke`
+  将其产物交给 receiver 槽；这是调度顺序，不是对对象种类的限制。调用与产出投影规则
+  见 `meta_objects.md` 和 `meta_object_invoke`。
+- **`window_memory_state<N>` / `u64 memory[N]` 是数据面存储。** 它只存数据，不存门位或
+  控制状态；窗口函数只收到当前选中段的 `Memory`，换段用 `EXT.MEM.SEL`（规则 2）。
+  字节里没有运行时类型标签不等于机器没有类型：类型在 receiver 的 payload 和状态的
+  类型里，就像编译后的程序不在 RAM 里放类型标签。`Memory` 加带类型的 receiver 游标
+  合起来才是当前左值。
+
+把经典 TMP 的直觉换成这里的对应物：
+
+| 经典 TMP 直觉 | 本库里应先想到的 |
+| --- | --- |
+| 需要信息就再做一轮类型递归，或先收成 `exp_list` 再 `back` | 先读当前 `Obj` 的 payload 和 `L`/`U`；流处理期间当前状态已经在那里 |
+| 轮次由类型层展开，所以业务逻辑也写进类型层 | 轮次由类型实例化展开，业务用普通语句写在窗口函数或 `for_each` 回调体里（规则 8） |
+| 布局自己算：手写 offset 数组/递归，再按 `pos` 查表 | 用 `meta_aligned_iterator` 等现成 receiver；类型和偏移从 payload 来，不再另造一份 |
+| 对齐就是 `max(align, alignof(T))` | 先读定义：`meta_aligned_iterator<A>` 的 `A == 0` 才按 `alignof(T)`，非零 `A` 是固定槽边界（1 = packed），不是下界 |
+| 状态用 `size_t`/`bool` 模板形参或 `constexpr struct` 带 | 控制状态进 `L`/`U` 位域，数据进 memory，类型信息走 receiver/元对象（规则 2） |
+
+### 动手前的硬检查
+
+1. **先读状态，再造类型层。** 写 `if constexpr (W == ...)`、`pos`、`args_at<...>` 或
+   用 `exp_list` 之前，先问：`Obj` 的 payload、`L`/`U` 位域、`stream.to_t`/`from_t`
+   是不是已经给出了答案？按窗口阶段分支是窗口函数的本职；把已经携带的字段类型/偏移
+   再编码成查表或模式匹配则不是。
+2. **不要为了拿最终状态绕一圈再 `back`。** 例如 `seek_to` 已经带着 `value` 和
+   `advance_t`；最后一次的 `advance_t::value` 就是总大小。为它搭一条
+   `meta_pipe → ostream → 收集 → back`，再把同一套布局在真实循环里跑一遍，是重复造轮子。
+3. **`memory` 的容量是进入循环前就定下的外形。** `Fn::memory[N]` 的 `N`（1..32）、
+   `memory_count` 不能依赖本轮 W3 才知道的结果。需要总大小时，要么用受控的固定容量
+   并校验，要么单独做一次纯类型层面的布局推导；不能借此在窗口函数里再跑一遍收集流水线。
+4. **验证覆盖边界，而不只是 happy path。** 用户/文档给出的输入就是验收用例：例如布局
+   示例里的 `<2, 10, 'k', 20>` 必须编过并跑通，只验证 `<4>` 和 `<8>` 不能宣布通过。
+   改 `meta_aligned_iterator` 用法时，至少覆盖 `A == 0`（按各字段 `alignof(T)`）以及
+   `A` 小于、等于、大于各字段 `alignof(T)` 的情况，并检查最后一个字段是否跨段；若跨段
+   不在支持范围，必须显式报错，不能把 `A` 偷换成 `max(A, alignof(T))`。
+5. **判断某能力是否存在，以定义和编译器的真实实例化类型为准。** 例如
+   `meta_aligned_iterator` 的产物是不是带类型，去看 `seek_to` 的定义和报错里展开的
+   `Obj`，不要凭“底层只是 `u64` 数组”的印象下结论。
+
 ## 硬性规则（优先级最高）
 
 1. **禁止 `std::tuple` 及其组件**（`tuple_cat` / `make_tuple` / `std::apply` / 用 tuple 当

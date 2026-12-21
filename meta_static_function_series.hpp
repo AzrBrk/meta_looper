@@ -78,7 +78,7 @@ template <std::size_t Index, class... Args>
 decltype(auto) select_argument(Args&&... args) {
   return meta_states::run<
       meta_ios::stream_states_co<argument_condition<Index>>,
-      meta_iostream::meta_iterator,
+      meta_ios::transform<identity_fn>,
       meta_iostream::index_sequence_istream<sizeof...(Args)>>::for_each_forward(
           [](auto, auto&& value) -> decltype(auto) {
             return std::forward<decltype(value)>(value);
@@ -488,7 +488,7 @@ class series<Storage, exp_list<P...>, F...> {
   // helper. Rationale: README section "meta_static_function_series.hpp".
   template <std::size_t Begin = 0>
   using stage_loop = meta_states::run<
-      meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
+      meta_ios::stream_states_co<>, meta_ios::transform<identity_fn>,
       meta_iostream::index_sequence_istream<sizeof...(F) - Begin>>;
 
   template <std::size_t Index>
@@ -533,7 +533,7 @@ class series<Storage, exp_list<P...>, F...> {
   template <class Layout, std::size_t Count>
   static void destroy(std::byte* base, std::size_t& live) noexcept {
     if constexpr (Count > 0) {
-      meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
+      meta_states::run<meta_ios::stream_states_co<>, meta_ios::transform<identity_fn>,
           meta_iostream::index_sequence_istream<Count>>::for_each(
           [base, &live](auto stream) {
         constexpr auto reverse = Count - 1 - stream.index();

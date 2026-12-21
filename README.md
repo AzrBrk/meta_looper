@@ -58,7 +58,7 @@ struct select_second {
 
 constexpr unsigned observed() {
   using loop = meta_states::run<meta_ios::stream_states_co<select_second>,
-                                meta_iostream::meta_iterator,
+                                meta_ios::transform<identity_fn>,
                                 meta_iostream::index_sequence_istream<3>>;
   unsigned calls = 0;
   loop::for_each([&](auto stream) {
@@ -78,7 +78,9 @@ static_assert(observed() == 1);
 窗口函数还可声明 `u64 memory[N]`（静态 `constexpr` 或默认可构造成员数组），改用五参
 `value<..., u64 Memory>` 与 `memory_value` 钩子；入口读取该数组作为初始内存，
 `value` 只看到当前选中段，
-换段用 `EXT.MEM.SEL`；修改指令用段号、段内字节偏移和位宽寻址，详见
+换段用 `EXT.MEM.SEL`；修改指令用段号、段内字节偏移和位宽寻址。结果视图
+（`run::type` / `for_each` 的 `stream`）用 `memory_bank.segments[i]` 暴露完整内存，
+`memory_value` 是当前选中段值，详见
 [looper 使用手册 §5.2](meta_states_looper.md)。
 若按窗口号写特化，使用 `meta_states::states_executor`，未定制的窗口可继承 `ret_origin<Window>`。
 
@@ -105,14 +107,16 @@ static_assert(observed() == 1);
 ## Stream Conditions
 
 通用 looper 不自动判断流结束。`meta_ios::stream_states_co<Fn, Seed>` 将用户窗口函数
-与流规则组合，默认 `Fn` 请求默认门位，默认 `Seed` 为零。包装器**先调用 `Fn`，再应用流规则**：
+与流规则组合，默认 `Fn` 请求默认门位，默认 `Seed` 为零。包装器先检查流终止条件，
+未终止时才调用 `Fn` 并应用其余流规则：
 普通已初始化生成器的首轮保留现值，空源不推进，`post_gen` 检查生成器产物的 `eol`；
 无生成器时还在 `post_rec` 检查接收器产物的 `eol`。规则触发时可把用户指令改写成 `GATES`。
 `meta_timer_object` 则通过 `::timer::value` 在各自的 **pre** 窗口判断耗尽，避免再次推进已耗尽对象。
 
 流包装器的状态位位于 looper word 的 `FLAGS` 低 6 位（L bits 48..53）；`USER` 相对
-bits 0..15（整个 `U` 的 bits 16..31）保留给 `round_plan` 的 16 位结束位置。
-`meta_stream64::balloc<T>(occupied_mask)` 可在完整 `U` 字中分配避开这两段保留位的连续字段；
+bits 0..15（整个 `U` 的 bits 16..31）保留给整轮计划或接收标记。
+只有通过 `balloc` / `window_balloc` 分配的位才保证不被流条件改写。
+`meta_stream64::balloc<T>(occupied_mask)` 可在完整 `U` 字中分配避开保留位的连续字段；
 传 `bit_scope::pipe` 还会避开 pipe 位，详见 [流状态说明](meta_states_looper.md#13-可运行的有限流示例)。
 窗口函数内要动态申请 U 位时，可把窗口内存的一段用作占位 bitmap，调用
 `window_balloc<T>(Memory)` 并用 `window_balloc_commit` + `memory_value` 回写，
@@ -131,13 +135,14 @@ bits 0..15（整个 `U` 的 bits 16..31）保留给 `round_plan` 的 16 位结�
 | 适配器 | 契约 |
 |---|---|
 | `transform<Fn>` | 每次接收输出 `meta_invoke<Fn, Input>`，Fn 是一元元函数 |
-| `filter<Pred, Receiver=meta_iterator>` + `filter_con<Advance=false>` | 只对实际收到的输入调用一元 Pred；不通过时不更新内部 Receiver，也不发射，源仍推进 |
-| `take<N, Receiver=meta_iterator>` + `take_con<Advance=false>` | 最多实际接收 N 次；计数属于 receiver 的独立 u64，不使用轮数或调度器 position |
+| `filter<Pred, Receiver>` + `filter_con<Advance=false>` | 只对实际收到的输入调用一元 Pred；不通过时不更新内部 Receiver，也不发射，源仍推进 |
+| `take<N, Receiver>` + `take_con<Advance=false>` | 最多实际接收 N 次；计数属于 receiver 的独立 u64，不使用轮数或调度器 position |
 | `fold<Initial, Fn>` | 以 `meta_invoke<Fn, State, Input>` 累积；每次接收仍输出当前累计结果 |
 | `collect<List=exp_list<>>` | 保留到达顺序及 List 模板，将每个产物作为一个元素收集（不自动展开列表） |
 
 显式条件放在源的第一个节点时须设 `Advance=true`，中间节点保持默认 false。
-filter / take 的 Receiver 须为已初始化、按 payload 接收的非 MSO 元对象；
+filter / take 必须显式指定 Receiver；只需逐项透传时可用 `transform<identity_fn>`。
+Receiver 须为已初始化、按 payload 接收的非 MSO 元对象；
 MSO 的“接收完整对象”协议不能由这些 payload 包装器模拟，约束会拒绝它，
 此类需求应直接使用原生 MSO 节点/自定义条件。产物按 Receiver 协议投影给下游，
 内部 `::type` 保存包装状态。filter 在接收边界惰性调用 Pred，通过才更新 Receiver，
@@ -155,7 +160,8 @@ struct doubled {
 };
 using result = meta_ios::meta_pipe<meta_iostream::index_sequence_istream<3>>
     ::all_to<meta_ios::transform<doubled>>
-    ::all_to<meta_ios::take<2>, meta_ios::con<meta_ios::take_con<>>>
+    ::all_to<meta_ios::take<2, meta_ios::transform<identity_fn>>,
+             meta_ios::con<meta_ios::take_con<>>>
     ::run<meta_ios::collect<>>
     ::type::to_t;
 static_assert(std::is_same_v<result, exp_utilities::exp_list<
@@ -177,7 +183,7 @@ static_assert(std::is_same_v<result, exp_utilities::exp_list<
 #include "meta_ios.hpp"
 
 using pipeline = meta_ios::meta_pipe<meta_iostream::index_sequence_istream<3>>
-    ::all_to<meta_iostream::meta_iterator>
+    ::all_to<meta_ios::transform<identity_fn>>
     ::run<meta_ios::collect<>>;
 static_assert(exp_utilities::exp_size<pipeline::type::to_t> == 3);
 ```
@@ -276,7 +282,7 @@ bench/wire_decode_bench.cpp`。
 #include "meta_ios.hpp"
 
 using p = meta_ios::meta_pipe<meta_iostream::index_sequence_istream<3>>
-    ::all_to<meta_iostream::meta_iterator>
+    ::all_to<meta_ios::transform<identity_fn>>
     ::fork<meta_ios::collect<>>
     ::run<>;
 static_assert(p::type::forked);
@@ -370,9 +376,8 @@ void visit(range const& r) {
 }
 ```
 
-上例是无独立生成器的单对象模式。也可以写
-`run<stream_states_co<Fn>, meta_iterator, Range::generator>`，把游标产物交给接收器；
-使用 `meta_iterator` 时回调写法不变。布局随对象推进，不占用条件的 `USER` 位域。
+上例是无独立生成器的单对象模式；需要独立接收器时也可以把游标放在 generator 槽，
+并通过元对象调用协议将产物送给接收器。布局随对象推进，不占用条件的 `USER` 位域。
 
 #### Fiber 中的无异常接口
 
@@ -805,8 +810,9 @@ GB/s 用"每记录字节数 / 每记录纳秒数"算，它表示"这个布局实
 #### W1 快路径的历史基准与 `f_delay_gates`
 
 2026-12-09 在 Linux x86-64（AMD EPYC 9V74、GCC 16.2.0）重测
-[`bench/istream_compile_bench.cpp`](bench/istream_compile_bench.cpp)：向 `meta_iterator`
-送入预先生成的 N 个不同类型，保留默认 chunk 长度 64，不生成目标代码。每种配置串行
+[`bench/istream_compile_bench.cpp`](bench/istream_compile_bench.cpp)：当时向已移除的
+`meta_iterator` 送入预先生成的 N 个不同类型；当前基准改用 `transform<identity_fn>`，
+以下为旧实现数据，不代表迁移后的重测结果。保留默认 chunk 长度 64，不生成目标代码。每种配置串行
 交错跑三次，表中为墙钟时间 / GNU `time` 峰值 RSS（各取中位数），不是上表的模板实例化内存。
 
 | 列表长度 | 全握手（显式空 Fn） | 默认条件（自动跳过 `post_gen`） | 手动跳过 `post_gen` 至 `post_rec` |
@@ -1031,12 +1037,12 @@ s.drive();        // 每段一轮，driver 推进/分块
 s.run_loop(5, [&](auto results) { ... });   // 重复 5 次，回调拿本次返回 range
 ```
 
-`drive()` / `for_each()` 走的是标准 looper，用 `meta_iterator` 保留当前产物：
+`drive()` / `for_each()` 走的是标准 looper，用透传接收器保留当前产物：
 
 ```cpp
 using loop = meta_states::run<
     meta_ios::stream_states_co<>,
-    meta_iostream::meta_iterator,
+    meta_ios::transform<identity_fn>,
     meta_iostream::index_sequence_istream<stage_count>>;
 loop::for_each(...);   // drive() / for_each() 共用同一个 series_loop
 ```

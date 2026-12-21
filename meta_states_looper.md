@@ -249,8 +249,10 @@ FUEL 规则与普通 EXT 相同。
 内存和选中段随状态跨窗口、跨轮、跨 chunk 传递；`G_INITIALIZE`、`POP_GEN` 不重置它们。
 `run::type`、`pack_stream` 和 `state` 公开 `memory`（`window_memory_state<N>`，
 含 `.bank.segments[i]` 与 `.selected`）、`memory_size`、`memory_segment`、
-`memory_value`（当前选中段值）。未声明内存时 `memory_size == 0`，旧四参窗口函数
-完全按原路径运行。整张 bank 只存在于 loop state，不会传进 `value` 或通讯。
+`memory_value`（当前选中段值）；声明了内存时还直接公开 `memory_bank`（完整的
+`segment_bank<N>`，可读 `.segments[i]`），未声明内存时不提供该成员。未声明内存时
+`memory_size == 0`，旧四参窗口函数完全按原路径运行。整张 bank 只存在于 loop state，
+不会传进 `value` 或通讯。
 窗口结构体里的数组只提供初值，不会被回写；循环中更新后的当前内存要从上述 state /
 视图读取（编译期引擎需要保存当前值的快照）。
 
@@ -278,8 +280,8 @@ template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj, u64 Memory>
 static constexpr u64 memory_value = meta_stream64::window_balloc<u8>(Memory);
 ```
 
-`window_balloc<T>(Memory, scope)` 把 `Memory` 中置位的位点当作已占用，返回一段连续空
-字段的完整 U 掩码；MAIL、`round_plan` 的 16 位按旧 `balloc` 规则自动排除，pipe 范围
+`window_balloc<T, Scope>(Memory)` 把 `Memory` 中置位的位点当作已占用，返回一段连续空
+字段的完整 U 掩码；MAIL、流保留区的 16 位按 `balloc` 规则自动排除，pipe 范围
 还会排除 pipe 状态位。它不直接改内存。`window_balloc_commit<Segment = 0>(word, more)`
 生成一条对 bitmap 段做 `MEM.OR`（整段 64 位、offset 0）的指令；窗口函数必须返回这条
 指令，并由 `memory_value` 返回同一掩码，引擎执行时才会把占位写回 bitmap。两次
@@ -383,6 +385,7 @@ pipe 的观察和参数消费另见 §18。
 | `cache` / `to_cache` | `meta_produce_t<from>` / `meta_produce_t<to>` |
 | `states::L` / `states::U` | 轮尾两字状态，计时器已递减 |
 | `memory` / `memory_size` | 轮尾内存载体 / 段数（无内存为 0） |
+| `memory_bank` | 完整 `segment_bank<N>`（声明了内存时可用，`.segments[i]`） |
 | `memory_segment` / `memory_value` | 当前选中段号 / 选中段的 `u64` |
 | `index()` | 轮尾 `POS - 1`；通常是刚结算的轮号 |
 | `value()` / `target_type()` | 接收器产物的值（若适用）/ `typeid` |
@@ -558,15 +561,25 @@ int main() {
 
 ### 流停止规则
 
-`stream_states_co` 在每次握手中先调用用户 Fn，再施加流规则。普通已初始化生成器
-在 `POS == 0` 保留初始产物；窗口②用 `eol<meta_produce_t<Obj>>` 检查产物。
-无源时不推进生成器，窗口④也检查接收器产物是否到达 `eol`。
+`stream_states_co` 在握手窗口先检查流的终止条件；若已终止，则不实例化该窗口的
+用户 Fn，保留当前有效门位中的其他位并关闭流的停止位。正常窗口仍先调用用户 Fn，
+再施加非终止流规则。普通已初始化生成器在 `POS == 0` 保留初始产物；
+窗口②用 `eol<meta_produce_t<Obj>>` 检查产物。
+无源时不推进生成器，窗口④也检查接收器产物是否到达 `eol`；无参初始化不可用而在
+窗口③停机时，窗口④同样不会将未初始化的接收器交给用户 Fn。
+双槽中实际执行接收但生成器初始化失败时，窗口④同样停机且不调用用户 Fn；
+若接收门位关闭或初始化门位优先，则不把它当作接收失败。
 生成器或接收器是 `meta_timer_object` 时分别在各自的 **pre** 窗口通过 `::timer::value`
 检查耗尽（包括 `meta_break_signal`），而不是再推进已经耗尽的对象。
+需要自行观察或处理终止对象时，使用自行管理生命周期的窗口条件。
 
-流包装器的 6 个状态位位于 `L.FLAGS` 低 6 位，不再占用 `USER`。`USER` 相对
-bits 0..15（完整 `U` 的 bits 16..31）由 `round_plan` 保存 16 位结束 `POS`，
-`balloc` 会自动排除这段。为窗口条件分配自己的字段时，可用
+流包装器的 6 个状态位位于 `L.FLAGS` 低 6 位。`USER` 相对 bits 0..15（完整
+`U` 的 bits 16..31）是流保留区。整轮计划用它保存结束 `POS`；不能无参初始化的
+未初始化生成器不会启用整轮计划，此时窗口③用 `USER` 位 15 记录接收决定，
+位 14 标识发往未来窗口的预置，避免重试时把未来门位当作当前门位。窗口④从
+`U` 读取，不从新窗口的 ACK 反推上一窗口门位。非计划双槽还可用位 13 标识接收器
+计时器耗尽，避免预置绕过窗口③的检查。只有通过 `balloc` 或 `window_balloc`
+分配的位才保证不被流条件改写。为窗口条件分配自己的字段时，可用
 `meta_stream64::balloc<T>(occupied_bits_mask, scope)`：
 
 ```cpp
@@ -591,9 +604,12 @@ upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效�
 `seed_looper_flags` 与 `round_entry_looper` 钩子写入/更新 `L.FLAGS`；`stream_run` 和
 `run<stream_states_co<>, ...>` 使用同一套入口种子。预填事实参与初始化检查：例如无源
 且未初始化的接收器不能无参初始化时在窗口③停止。
-流规则无额外的初始化失败标志；触发规则时可改写普通 `MAIL` 为 `GATES`。
-`EXT` 请求不被改写，窗口结算后再压制相应门位。需要保留
-装表或预置指令时，要考虑此窗口是否会触发流规则。
+非终止规则触发时可改写普通 `MAIL` 为 `GATES`。
+`stream_states_co` 对会跳过必要流检查的 `DELAY_GATES` 编译报错，例如跳过
+接收失败标记或其检查、跳过不能证明非 EOL 的产出检查。可改用 `communicate=1`
+或在目标窗口直接发指令。此限制不改变通用 looper 的指令语义。
+正常窗口的 `EXT` 请求不被改写，窗口结算后再压制相应门位。pipe 节点使用独立的
+原始请求和门位压制路径；不握手窗口仍按 §12 的预置语义执行。
 
 ## 14. 进阶：手工拼 flags
 
@@ -622,7 +638,8 @@ upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效�
 
 `meta_ostream<TL>` 追加；`meta_jostream<TL>` 追加且摊平列表输入；`meta_rostream<TL>`
 前插。另有 `meta_filter_ostream`、`meta_transform_ostream`、`meta_forward_ostream`，
-以及只保留当前输入的 `meta_iterator`。`meta_ios::collect<TL>` 按输入逐个追加，不摊平。
+`meta_ios::collect<TL>` 按输入逐个追加，不摊平；需要透传接收器时可用
+`meta_ios::transform<identity_fn>`。
 对齐地址和线格式可分别用 `meta_aligned_iterator<Alignment>` 和 `meta_wire_iterator`。
 
 ### 15.3 流的协议形状与实现约定
@@ -661,7 +678,7 @@ upstream-death、emit 和 flush 位。没有足够连续空位或 scope 无效�
 #include "meta_ios.hpp"
 
 using pipeline = meta_ios::meta_pipe<meta_iostream::index_sequence_istream<3>>
-    ::all_to<meta_iostream::meta_iterator>
+    ::all_to<meta_ios::transform<identity_fn>>
     ::run<meta_ios::collect<>>;
 static_assert(exp_utilities::exp_size<pipeline::type::to_t> == 3);
 ```
@@ -718,5 +735,6 @@ pipe 有独立的 `META_PIPE_BUDGET`（默认 64，范围 1..255）、调度寄�
 `meta_states_looper.hpp` 在单步之上处理分块与回调，`meta_stream64.hpp` 提供流规则。
 `meta_stream.hpp` 复用单步，但独立调度节点、上下游发射及存活位图。
 窗口内存由 `meta_loop64::window_memory_state<N>` 随 `L` / `U` 传递，`meta_states_looper`
-入口负责从 `Fn::memory` 加载初值；`value` / `memory_value` 只接收选中段 `u64`。
+入口负责从 `Fn::memory` 加载初值；`value` / `memory_value` 只接收选中段 `u64`，
+结果视图通过 `memory_bank` 暴露完整内存。
 类型面元对象与这些值面条件保持分离。

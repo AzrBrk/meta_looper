@@ -85,6 +85,16 @@ struct window_memory_state<0> {
   constexpr u64 selected_value() const noexcept { return 0; }
 };
 
+// Expose the complete bank on state / result views with declared memory.
+template <auto Memory, class = void>
+struct window_memory_bank_holder {};
+
+template <auto Memory>
+struct window_memory_bank_holder<Memory, std::void_t<decltype(Memory.bank)>> {
+  using memory_bank_type = std::remove_cvref_t<decltype(Memory.bank)>;
+  static constexpr auto memory_bank = Memory.bank;
+};
+
 template <class Memory>
 struct window_memory_size : std::integral_constant<std::size_t, 0> {};
 template <std::size_t N>
@@ -185,7 +195,7 @@ template <u64 Lv, u64 Uv, meta_objects::meta_object_t Rec,
           meta_objects::meta_object_t Gen, class Fn,
           auto Memory = window_memory_state<0>{}>
   requires window_fn_for_memory_t<Fn, Memory>
-struct state {
+struct state : window_memory_bank_holder<Memory> {
   static constexpr u64 L = Lv;
   static constexpr u64 U = Uv;
   using rec = Rec;
@@ -204,7 +214,7 @@ struct state {
 template <u64 Lv, u64 Uv, meta_objects::meta_object_t Rec, class Fn,
           auto Memory = window_memory_state<0>{}>
   requires window_fn_for_memory_t<Fn, Memory>
-struct single_state {
+struct single_state : window_memory_bank_holder<Memory> {
   static constexpr u64 L = Lv;
   static constexpr u64 U = Uv;
   using rec = Rec;

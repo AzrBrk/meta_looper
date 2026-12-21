@@ -1,4 +1,5 @@
 #include "meta_stream.hpp"
+#include "meta_stream_algorithms.hpp"
 
 #include <bit>
 #include <cstdio>
@@ -23,7 +24,7 @@ static_assert(std::is_same_v<pipe3::type::to_t, expect>,
               "pipe3 should collect 0,1,2");
 
 // --- 2) two nodes: iterator then rolling ostream (reversed) -------------------
-using chain = meta_pipe<idx3>::all_to<meta_iterator>::all_to<meta_rostream<>>::run<void>;
+using chain = meta_pipe<idx3>::all_to<meta_ios::transform<identity_fn>>::all_to<meta_rostream<>>::run<void>;
 using chain_expect = exp_utilities::exp_list<ic2, ic1, ic0>;
 static_assert(std::is_same_v<chain::type::to_t, chain_expect>,
               "chained pipe should collect reversed types");
@@ -42,11 +43,11 @@ static_assert(last_idx == 2, "last observed index should be 2");
 // --- 5) run<Rec> builds a single node; run<Rec> after all_to appends ----------
 using run1 = meta_pipe<idx3>::run<meta_ostream<>>;
 static_assert(std::is_same_v<run1::type::to_t, expect>, "run<Rec> single node");
-using run2 = meta_pipe<idx3>::all_to<meta_iterator>::run<meta_ostream<>>;
+using run2 = meta_pipe<idx3>::all_to<meta_ios::transform<identity_fn>>::run<meta_ostream<>>;
 static_assert(std::is_same_v<run2::type::to_t, expect>, "all_to + run appends node");
 
 // --- 6) three nodes: iterator -> iterator -> ostream, death propagates --------
-using three = meta_pipe<idx3>::all_to<meta_iterator>::all_to<meta_iterator>
+using three = meta_pipe<idx3>::all_to<meta_ios::transform<identity_fn>>::all_to<meta_ios::transform<identity_fn>>
                   ::run<meta_ostream<>>;
 static_assert(std::is_same_v<three::type::to_t, expect>,
               "three-node chain should collect 0,1,2");
@@ -68,7 +69,7 @@ struct swallow_fn {
         w, meta_core64::uw::user_v(w) & ~meta_stream_details::pipe_emit_bit);
   }();
 };
-using swallow_pipe = meta_pipe<idx3>::all_to<meta_iterator, con<node_con<swallow_fn, true>>>
+using swallow_pipe = meta_pipe<idx3>::all_to<meta_ios::transform<identity_fn>, con<node_con<swallow_fn, true>>>
                          ::all_to<meta_ostream<>::meta_set<exp_utilities::exp_list<>>>::run<void>;
 static_assert(std::is_same_v<swallow_pipe::type::to_t, exp_utilities::exp_list<>>,
               "swallowed values must not reach downstream");
@@ -136,7 +137,7 @@ struct pipe_allocated_state {
 };
 using allocated_source_node = meta_stream_details::pipe_node_step<
     node_con<pipe_allocated_state, true>, c64::lw::make(0, 0, 0, 0, 0),
-    meta_stream_details::node_seed_U(false), meta_iterator, idx3, pc::fold_seed>;
+    meta_stream_details::node_seed_U(false), meta_ios::transform<identity_fn>, idx3, pc::fold_seed>;
 static_assert((allocated_source_node::out_U & allocated_pipe_bit) != 0);
 static_assert(allocated_source_node::emitted);
 static_assert((c64::uw::user_v(allocated_source_node::out_U) &
@@ -144,7 +145,7 @@ static_assert((c64::uw::user_v(allocated_source_node::out_U) &
 
 using default_source_node = meta_stream_details::pipe_node_step<
     node_con<meta_stream64::unchanged, true>,
-    c64::lw::make(0, 0, 0, 0, 1), 0, meta_iterator, idx3, pc::fold_seed>;
+    c64::lw::make(0, 0, 0, 0, 1), 0, meta_ios::transform<identity_fn>, idx3, pc::fold_seed>;
 static_assert(!default_source_node::st::w1::staged);
 static_assert(default_source_node::st::w2::staged &&
               default_source_node::st::w3::staged);
@@ -165,9 +166,9 @@ struct forward_the_flush {
 };
 
 using forwarded_flush = meta_pipe<idx3>
-    ::all_to<meta_iterator, wait_for_end_advance_con<>>
-    ::all_to<meta_iterator, node_con<forward_the_flush>>
-    ::run<meta_iterator>;
+    ::all_to<meta_ios::transform<identity_fn>, wait_for_end_advance_con<>>
+    ::all_to<meta_ios::transform<identity_fn>, node_con<forward_the_flush>>
+    ::run<meta_ios::transform<identity_fn>>;
 static_assert(std::is_same_v<forwarded_flush::type::to_t, ic2>);
 static_assert(forwarded_flush::type::index_v == 5);
 
@@ -198,8 +199,8 @@ struct arm_on_idle {
 
 template <bool WithGates>
 using timed_pipe = meta_pipe<idx3>
-    ::all_to<meta_iterator, node_con<swallow_first, true>>
-    ::template run<meta_iterator, node_con<arm_on_idle<WithGates>>>;
+    ::all_to<meta_ios::transform<identity_fn>, node_con<swallow_first, true>>
+    ::template run<meta_ios::transform<identity_fn>, node_con<arm_on_idle<WithGates>>>;
 
 template <class Pipe>
 consteval unsigned observed_rounds() {
@@ -217,9 +218,9 @@ struct stop_on_flush {
       W == 3 && pipe_upstream_died(U) ? ops::stop(U) : ops::yield(U);
 };
 
-using flush_source = meta_pipe<idx3>::all_to<meta_iterator, wait_for_end_advance_con<>>;
-using observed_flush = flush_source::run<meta_iterator>;
-using stopped_flush = flush_source::run<meta_iterator, node_con<stop_on_flush>>;
+using flush_source = meta_pipe<idx3>::all_to<meta_ios::transform<identity_fn>, wait_for_end_advance_con<>>;
+using observed_flush = flush_source::run<meta_ios::transform<identity_fn>>;
+using stopped_flush = flush_source::run<meta_ios::transform<identity_fn>, node_con<stop_on_flush>>;
 static_assert(observed_rounds<observed_flush>() == (1u << 3));
 static_assert(observed_rounds<stopped_flush>() == 0);
 static_assert(std::is_same_v<stopped_flush::type::to_t, ic2>);
@@ -286,12 +287,12 @@ struct request_idle_receive {
 
 template <c64::u8 Family, c64::u8 DelayStage = 2>
 using idle_builder = meta_pipe<idx3>
-    ::all_to<meta_iterator, node_con<swallow_first, true>>
+    ::all_to<meta_ios::transform<identity_fn>, node_con<swallow_first, true>>
     ::template all_to<meta_object<ic0, tick_on_receive>,
                       node_con<request_idle_receive<Family, DelayStage>>>;
 
 template <c64::u8 Family, c64::u8 DelayStage = 2>
-using idle_pipe = typename idle_builder<Family, DelayStage>::template run<meta_iterator>;
+using idle_pipe = typename idle_builder<Family, DelayStage>::template run<meta_ios::transform<identity_fn>>;
 
 template <c64::u8 Family, c64::u8 DelayStage = 2>
 using idle_observer = typename idle_builder<Family, DelayStage>::template run<>;

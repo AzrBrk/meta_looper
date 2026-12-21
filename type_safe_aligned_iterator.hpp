@@ -24,8 +24,9 @@
 //
 //   - The slot generator advances the type stream and layout iterator together.
 //     The public generator descends into child slots; top-level cursor types and
-//     offsets are collected with G_FORWARD + for_each (the last observed round
-//     returns the accumulated result). Reverse order uses forward_direction.
+//     offsets are collected with G_FORWARD + for_each in a single-slot receiver
+//     loop (the last observed round returns the accumulated result). Reverse
+//     order uses forward_direction.
 //   - Total size rounds the final seek_to's advance_t by the layout alignment.
 //   - type_mask: a direct pack fold over const_convertible, packed into two u64 halves
 //     (low = bits 0..63, high = 64..127). The old class-type 128-bit MSO bitmap is retired (D1);
@@ -282,7 +283,7 @@ struct advance_layout {
 template <class Spec>
 using layout_generator = meta_ret_object<advance_layout<Spec>, end_of_ret<seek_result>>;
 
-// Layout extraction condition. G_FORWARD at post_gen publishes the cursor
+// Layout extraction condition. G_FORWARD at post_rec publishes the cursor
 // produced by this round; only the last round observes the callback, so its
 // product pack is the complete slot sequence. Reverse sets forward_direction
 // (GATES A8, set-only), which makes for_each prepend each product instead.
@@ -296,7 +297,7 @@ struct offset_extract_condition {
         pos == Last ? gates::defaults
                     : static_cast<u8>(gates::defaults & ~gates::obs));
     constexpr u8 g = static_cast<u8>(
-        base | ((W == post_gen_exec) ? gates::fwd : u8{0}));
+        base | ((W == post_rec_exec) ? gates::fwd : u8{0}));
     u64 word = meta_stream64::ops::gates(U, g);
     if constexpr (Reverse)
       word = meta_stream64::ops::set_forward_direction(word);
@@ -307,7 +308,7 @@ struct offset_extract_condition {
 template <u16 Last, bool Reverse, class Spec>
 using offset_extract_run = meta_states::run<
     meta_ios::stream_states_co<offset_extract_condition<Last, Reverse>>,
-    meta_iostream::meta_iterator, layout_generator<Spec>>;
+    layout_generator<Spec>>;
 
 template <bool Reverse, class Spec>
 consteval auto offset_type_identity() {
@@ -399,9 +400,24 @@ struct flatten_layout {
   using apply = meta_ret_object<advance_leaves<Slots>, end_of_ret<seek_result>>;
 };
 
-template <class Spec, pure_meta_object_t Output>
+template <u16 Last>
+struct layout_end_condition {
+  template <u8 W, u64 L, u64 U, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    using namespace meta_core64;
+    if constexpr (W == post_rec_exec && lw::pos_v(L) == Last)
+      return meta_stream64::ops::stop(U);
+    else
+      return meta_stream64::ops::yield(U);
+  }();
+};
+
+template <class Spec>
 using layout_result = meta_produce_t<
-    typename run<stream_states_co<>, Output, layout_generator<Spec>>::type::to>;
+    typename run<
+        stream_states_co<
+            layout_end_condition<static_cast<u16>(Spec::slot_count - 1)>>,
+        layout_generator<Spec>>::type::to>;
 
 template <class T, class Key = std::remove_cv_t<T>>
 struct leaf_types {
@@ -456,7 +472,7 @@ consteval std::size_t field_size() {
   static_assert(Alignment == 0 || std::has_single_bit(Alignment),
                 "field_size alignment must be 0 or a power of two");
   using spec = layout_details::layout_spec<Alignment, Ty...>;
-  using end_seek = layout_details::layout_result<spec, meta_iterator>;
+  using end_seek = layout_details::layout_result<spec>;
   constexpr std::size_t raw_end = end_seek::advance_t::value;
   constexpr std::size_t align = spec::alignment;
   return raw_end + ((0 - raw_end) & (align - 1));
@@ -1591,8 +1607,7 @@ template <std::size_t Count, std::size_t Alignment, class... Ty>
 void destroy_constructed(std::byte* data) {
   using source =
       meta_iostream::meta_istream<reverse_aligned_offset_stream<Alignment, Ty...>>;
-  meta_states::run<meta_ios::stream_states_co<>, meta_iostream::meta_iterator,
-                   source>::for_each_void([data](auto ptr_stream) {
+  meta_states::run<meta_ios::stream_states_co<>, source>::for_each_void([data](auto ptr_stream) {
     if constexpr (ptr_stream.index() >= sizeof...(Ty) - Count) {
       ptr_stream.object().destroy(data);
     }
@@ -1609,7 +1624,7 @@ struct initialize_arguments {
   template <u8 Window, u64 L, u64 U, meta_object_t Obj>
   static constexpr u64 value = [] {
     using namespace meta_core64;
-    if constexpr (Window == post_rec_exec && initialized_meta_object_t<Obj>) {
+    if constexpr (Window == post_rec_exec) {
       using cursor = meta_produce_t<Obj>;
       constexpr auto user = uw::user_v(U);
       constexpr auto end = (user & end_mask) +
@@ -1633,7 +1648,7 @@ void initialize_nested(type_safe_aligned_range<Alignment, Ty...> const& range,
                        Args&&... args) noexcept(Checked) {
   using source = typename type_safe_aligned_range<Alignment, Ty...>::slot_generator;
   using condition = stream_states_co<initialize_arguments>;
-  meta_states::run<condition, meta_iterator, source>::for_each_void(
+  meta_states::run<condition, source>::for_each_void(
       [data = range.data()](auto stream, auto&&... values) noexcept(Checked) {
         using cursor = decltype(stream.object());
         using T = typename cursor::type;
@@ -1710,7 +1725,6 @@ void destroy_range(type_safe_aligned_range<Alignment, Ty...>const& range) {
   using source = meta_iostream::meta_istream<reverse_aligned_offset_stream<Alignment, Ty...>>;
   meta_states::run<
     meta_ios::stream_states_co<>,
-    meta_iostream::meta_iterator,
     source>
     ::for_each_void([&](auto ptr_stream){
       ptr_stream.object().destroy(range.data());
