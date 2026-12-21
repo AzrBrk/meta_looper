@@ -35,6 +35,11 @@ using meta_core64::window_fn_t;
 
 namespace ops {
 
+constexpr u64 pop_gen(u64 word, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::ext(isa::x_pop_gen, more));
+}
+
 constexpr u64 uplcmpt(u64 word, bool more = false) noexcept {
   using namespace meta_core64;
   return uw::with_mail(word, isa::ext(isa::x_uplcmpt, more));
@@ -164,13 +169,13 @@ inline constexpr u8 stop_mask =
 // stream_cond64's own bits live at the low edge of lw::FLAGS (L bits 48..53).
 // They are seeded once at entry from the generator/receiver types, then updated
 // on the looper word through the round-entry hook; drop_mask reads them from L.
-//   flag bit 0  no_generator   generator is meta_empty_o (kept live per round)
+//   flag bit 0  no_generator   receiver advances without a generator
 //   flag bit 1  gen_uninit     generator is an uninitialized meta object
 //   flag bit 2  rec_uninit     receiver is an uninitialized meta object
 //   flag bit 3  gen_no_arg     generator's initialize cannot run with no args
 //   flag bit 4  rec_no_arg     receiver's initialize cannot run with no args
 //   flag bit 5  round_plan     full-round plan active
-// flag bit 6 is forward_direction (core-owned); bit 7 stays free.
+// Bits 6 and 7 are core-owned (forward_direction and pop_gen).
 inline constexpr u8 no_generator_flag = u8{1} << 0;
 inline constexpr u8 gen_uninit_flag   = u8{1} << 1;
 inline constexpr u8 rec_uninit_flag   = u8{1} << 2;
@@ -199,24 +204,29 @@ inline constexpr bool steady_receiver<meta_object<Payload, Fn>> = true;
 // type traits the drop mask used to re-evaluate per window into plain bits:
 // "uninitialized" and "cannot no-arg initialize" are type facts, so they are
 // computed here, once, and never again inside the wrapper.
-template <meta_object_t Gen, meta_object_t Rec>
-constexpr u8 stream_seed() {
-  constexpr bool gen_has_init = has_initializer<typename Gen::function>;
-  constexpr bool gen_can_noarg =
-      meta_objects::initialize_details::no_arguments_initializable<
-          typename Gen::function>;
+template <meta_object_t Rec>
+constexpr u8 receiver_seed() {
   constexpr bool rec_has_init = has_initializer<typename Rec::function>;
   constexpr bool rec_can_noarg =
       meta_objects::initialize_details::no_arguments_initializable<
           typename Rec::function>;
-  constexpr bool gen_no_arg = gen_has_init && !gen_can_noarg;
   constexpr bool rec_no_arg = rec_has_init && !rec_can_noarg;
   return static_cast<u8>(
-      select64(meta_empty_object_t<Gen>, no_generator_flag, u64{0}) |
-      select64(uninitialized_meta_object_t<Gen>, gen_uninit_flag, u64{0}) |
       select64(uninitialized_meta_object_t<Rec>, rec_uninit_flag, u64{0}) |
-      select64(gen_no_arg, gen_no_arg_flag, u64{0}) |
       select64(rec_no_arg, rec_no_arg_flag, u64{0}));
+}
+
+template <meta_object_t Gen, meta_object_t Rec>
+constexpr u8 stream_seed() {
+  if constexpr (meta_empty_object_t<Gen>) {
+    return receiver_seed<Rec>() | no_generator_flag;
+  } else {
+    constexpr bool gen_no_arg = has_initializer<typename Gen::function> &&
+        !meta_objects::initialize_details::no_arguments_initializable<typename Gen::function>;
+    return static_cast<u8>(receiver_seed<Rec>() |
+        select8(uninitialized_meta_object_t<Gen>, gen_uninit_flag, u8{0}) |
+        select8(gen_no_arg, gen_no_arg_flag, u8{0}));
+  }
 }
 
 constexpr u8 drop(u8 g, u8 bits) noexcept { return static_cast<u8>(g & ~bits); }
@@ -333,6 +343,11 @@ struct forward_operand {
 // stream_cond64<Fn>: the stream wrapper, usable as a user Fn in `communicate`.
 template <window_fn_t Fn = unchanged, bool Advance = true>
 struct stream_cond64 : forward_operand<Fn> {
+  template <u64 L, meta_objects::meta_object_t Rec>
+  static constexpr u64 single_looper = meta_core64::lw::with_flags(
+      L, static_cast<u8>((meta_core64::lw::flags_v(L) & ~details::stream_flags_mask) |
+                         details::no_generator_flag | details::receiver_seed<Rec>()));
+
   template <meta_objects::meta_object_t Rec, meta_objects::meta_object_t Gen>
   static constexpr u8 seed_looper_flags() {
     return details::stream_seed<Gen, Rec>();
@@ -461,7 +476,7 @@ struct stream_cond64 : forward_operand<Fn> {
 // window re-issues a whole GATES instruction, so no window depends on what the
 // previous one left behind:
 //   - POS == I              -> emit_bits (the observed round)
-//   - POS == I + 1, window 0 -> stop (OBS only: no CONT/REC/GEN), end the walk
+//   - POS == I + 1, pre_gen or pre_rec -> stop, including receiver-only walks
 //   - otherwise             -> keep_bits
 // The defaults reproduce the plain "observe round I only" walk. A FINISH-heavy
 // pair (keep = finish|cont|consume, emit = defaults|finish) makes every round
@@ -486,7 +501,7 @@ struct exactly_at {
     constexpr meta_core64::u16 pos = meta_core64::lw::pos_v(L);
     if constexpr (pos == I) {
       return w | emit_gates_instruct;
-    } else if constexpr (pos == I + 1 && W == 0) {
+    } else if constexpr (pos == I + 1 && (W == 0 || W == 2)) {
       return ops::stop(w);
     } else {
       return w | keep_gates_instruct;

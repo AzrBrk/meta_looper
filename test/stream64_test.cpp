@@ -118,6 +118,72 @@ constexpr u64 user_mark = u64{1} << 40;
 using observe_last = meta_ios::stream_states_co<ignore_rounds<0, 1, gates::obs>,
                                                 uw::make(0, user_mark)>;
 using receiver_only_run = meta_ios::stream_run<receiver_only, int, observe_last>;
+template <class State>
+concept has_generator_slot = requires { typename State::gen; };
+
+struct unary_only {
+  template <class N>
+  using apply = std::integral_constant<int, N::value + 1>;
+};
+using counter = meta_object<std::integral_constant<int, 0>, unary_only>;
+struct single_windows {
+  template <u8 W, u64 Lw, u64 Uw, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    if constexpr (std::same_as<Obj, meta_empty_o>)
+      static_assert(W >= 2, "no generator windows");
+    if constexpr (W == 2 && lw::pos_v(Lw) == 2) return ops::stop(Uw);
+    else return ops::yield(Uw);
+  }();
+};
+using single_run = meta_states::run<meta_ios::stream_states_co<single_windows>, counter>;
+static_assert(std::same_as<single_run, meta_states::run<
+    meta_ios::stream_states_co<single_windows>, counter, meta_empty_o>>);
+static_assert([] {
+  int calls = 0;
+  single_run::for_each_void([&](auto s) {
+    using view = decltype(s);
+    static_assert(!has_generator_slot<typename view::states>);
+    static_assert(std::same_as<typename view::from, typename view::to>);
+    static_assert(view::to_t::value == s.index() + 1);
+    ++calls;
+  });
+  return calls == 2;
+}());
+
+struct pop_on_second {
+  template <u8 W, u64 Lw, u64 Uw, meta_object_t Obj>
+  static constexpr u64 value = [] {
+    constexpr auto pos = lw::pos_v(Lw);
+    if constexpr (pos >= 2) {
+      static_assert(W >= 2);
+      static_assert(lw::flag_v(Lw, meta_stream64::details::no_generator_flag));
+      static_assert(!lw::flag_v(Lw, lw::pop_gen));
+    }
+    if constexpr (pos == 1 && W == 1 && !lw::ext_v(Lw))
+      return ops::pop_gen(Uw, true);
+    else if constexpr (pos == 1 && W == 1) {
+      static_assert(lw::flag_v(Lw, lw::pop_gen));
+      return ops::user(Uw, 77);
+    } else if constexpr (pos == 2 && W == 2) {
+      static_assert(uw::user_v(Uw) == 77);
+      return ops::delay_gates(Uw, 3, gates::defaults & ~gates::obs, false, false);
+    } else return ops::yield(Uw);
+  }();
+};
+using transition = meta_states::run<meta_ios::stream_states_co<pop_on_second>,
+    meta_istream_list<int, char, float, double>, gen3>;
+static_assert([] {
+  unsigned calls = 0;
+  transition::for_each_forward_void([&](auto s, int arg) {
+    using view = decltype(s);
+    static_assert(has_generator_slot<typename view::states> == (s.index() == 0));
+    if constexpr (s.index() == 3) {
+      static_assert(std::same_as<typename view::to_cache, double>);
+      if (arg == 4) ++calls;
+    } else ++calls;
+  }, 1, 2, 3, 4);
+  return calls == 3;
+}());
 static_assert(std::same_as<receiver_only_run,
                           meta_states::run<observe_last, receiver_only, meta_empty_o, int>>);
 static_assert(std::same_as<meta_ios::stream_run<meta_iterator, gen3, int, observe_last>,

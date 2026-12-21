@@ -3,7 +3,8 @@
 // ============================================================================
 // meta_loop64: one round of the new model, plus a bounded driver for tests.
 //
-// A round is four windows. A window that is entered calls `communicate` (which
+// A round uses W0-W3 with a generator or W2-W3 alone without one.
+// A window that is entered calls `communicate` (which
 // returns the user's final request word). EXT can request further instructions
 // in that window. The gates decide whether the generator advances / the
 // receiver runs; the post_rec gates decide whether the loop continues.
@@ -51,8 +52,38 @@ struct state {
   static constexpr u64 U = Uv;
   using rec = Rec;
   using gen = Gen;
+  using source = Gen;
   using fn  = Fn;
 };
+
+template <u64 Lv, u64 Uv, meta_objects::meta_object_t Rec, window_fn_t Fn>
+struct single_state {
+  static constexpr u64 L = Lv;
+  static constexpr u64 U = Uv;
+  using rec = Rec;
+  using source = Rec;
+  using fn = Fn;
+};
+
+// Bind the slot layout only at entry or on POP_GEN. Subsequent single steps
+// never carry a generator, even across a chunk boundary.
+template <u64 L, u64 U, meta_objects::meta_object_t Rec, window_fn_t Fn>
+consteval auto single_entry() {
+  constexpr u64 base = lw::with_flag(L, lw::pop_gen, false);
+  if constexpr (requires { Fn::template single_looper<base, Rec>; })
+    return single_state<Fn::template single_looper<base, Rec>, U, Rec, Fn>{};
+  else
+    return single_state<base, U, Rec, Fn>{};
+}
+
+template <u64 L, u64 U, meta_objects::meta_object_t Rec,
+          meta_objects::meta_object_t Gen, window_fn_t Fn>
+using entry_state = decltype([] {
+  if constexpr (meta_objects::meta_empty_object_t<Gen>)
+    return single_entry<L, U, Rec, Fn>();
+  else
+    return state<L, U, Rec, Gen, Fn>{};
+}());
 
 // Value-plane condition carrier: a seed user word plus a window Fn. It is
 // deliberately NOT a meta object (no `apply` / `meta_set`), so the type-plane
@@ -162,7 +193,10 @@ constexpr bool next_delay_has(u16 mail, bool staged, bool has_pending,
 template <class S>
 inline constexpr u64 round_entry_word = [] {
   using fn = typename S::fn;
-  if constexpr (requires {
+  if constexpr (!requires { typename S::gen; } &&
+                requires { fn::template round_entry<S::L, S::U, typename S::rec>; })
+    return fn::template round_entry<S::L, S::U, typename S::rec>;
+  else if constexpr (requires {
                   fn::template round_entry<S::L, S::U, typename S::rec,
                                            typename S::gen>;
                 })
@@ -174,7 +208,10 @@ inline constexpr u64 round_entry_word = [] {
 template <class S>
 inline constexpr u64 round_entry_looper = [] {
   using fn = typename S::fn;
-  if constexpr (requires {
+  if constexpr (!requires { typename S::gen; } &&
+                requires { fn::template round_entry_looper<S::L, S::U, typename S::rec>; })
+    return fn::template round_entry_looper<S::L, S::U, typename S::rec>;
+  else if constexpr (requires {
                   fn::template round_entry_looper<S::L, S::U, typename S::rec,
                                                   typename S::gen>;
                 })
@@ -244,7 +281,9 @@ consteval auto execute_ext() {
       return std::type_identity<T>{};
   }())::type;
   constexpr u64 updated = [] {
-    if constexpr (op == isa::x_cmpt) {
+    if constexpr (op == isa::x_pop_gen) {
+      return lw::set_flag(L, lw::pop_gen);
+    } else if constexpr (op == isa::x_cmpt) {
       static_assert(lw::t_ready_v(L), "CMPT requires UPLCMPT in this step");
       using rhs = typename Fn::template operand<window, L, U, Obj>;
       return (L & ~lw::t_eq_mask) | lw::t_valid_mask |
@@ -517,15 +556,78 @@ struct step {
     }
   }();
 
-  using next = state<L4, U4, rec1, gen1, Fn>;
+  using next = decltype([] {
+    if constexpr (lw::flag_v(L4, lw::pop_gen))
+      return single_entry<L4, U4, rec1, Fn>();
+    else
+      return state<L4, U4, rec1, gen1, Fn>{};
+  }());
   static constexpr bool forward_direction =
       lw::flag_v(next::L, lw::forward_direction);
 };
 
+template <u64 L, u64 U, meta_objects::meta_object_t Rec, window_fn_t Fn>
+struct step<single_state<L, U, Rec, Fn>> {
+  using S = single_state<L, U, Rec, Fn>;
+  static constexpr bool enter2 = lw::pos_v(L) != lw::pos_max;
+  static constexpr u16 delay2 = round_delay<S>;
+  static constexpr bool has_delay2 = isa::is_delay(delay2);
+  static constexpr u16 seed2 = delay_seed(delay2, has_delay2, 2);
+  static constexpr u64 L2 = begin_window(round_entry_looper<S>, 2);
+  using w2 = window_exchange<enter2, delay_negotiates(delay2, has_delay2, 2),
+                             2, seed2, L2, round_entry_word<S>, Rec, Fn>;
+  static constexpr u64 L2a = w2::looper;
+  static constexpr u8 g2 = enter2 ? lw::gates_v(L2a) : u8{0};
+  using rec1 = typename gen_action<(g2 & gates::init) != 0,
+                                   (g2 & gates::rec) != 0, Rec>::type;
+
+  static constexpr bool enter3 = enter2 && (g2 & gates::finish) == 0;
+  static constexpr bool staged2 = staged_local_delay(w2::request, w2::staged);
+  static constexpr u16 delay3 =
+      next_delay_mail(uw::mail_v(w2::request), staged2, delay2, 2);
+  static constexpr bool has_delay3 = next_delay_has(delay3, staged2, has_delay2, 2);
+  static constexpr u16 seed3 = delay_seed(delay3, has_delay3, 3);
+  static constexpr u64 L3 = begin_window(L2a, 3);
+  using w3 = window_exchange<enter3, delay_negotiates(delay3, has_delay3, 3),
+                             3, seed3, L3, w2::word, rec1, Fn, typename w2::reg>;
+  static constexpr u64 R3 = w3::word;
+  static constexpr bool halt2 = !enter3 || (g2 & gates::cont) == 0;
+  static constexpr u8 final_g = enter3
+      ? static_cast<u8>(lw::gates_v(w3::looper) &
+                        ~meta_core64::select8(halt2, gates::stop_mask, 0))
+      : g2;
+  static constexpr bool cont = (final_g & gates::cont) != 0;
+  static constexpr bool obs = (final_g & gates::obs) != 0;
+  static constexpr bool observed = obs && cont;
+  static constexpr bool consume = (g2 & gates::consume) != 0;
+
+  static consteval auto forward_object() {
+    if constexpr (enter3 && (final_g & gates::fwd) != 0)
+      return std::type_identity<rec1>{};
+    else if constexpr ((g2 & gates::fwd) != 0)
+      return std::type_identity<Rec>{};
+    else
+      return std::type_identity<void>{};
+  }
+
+  static constexpr u64 L4 = lw::with_flag(
+      finish_round(enter3 ? w3::looper : L2a, final_g), lw::pop_gen, false);
+  static constexpr u64 U4 = cont ? stage_next_round(
+      stage_next_round(R3, w2::request, w2::staged), w3::request, w3::staged) : R3;
+  using next = single_state<L4, U4, rec1, Fn>;
+  static constexpr bool forward_direction = lw::flag_v(L4, lw::forward_direction);
+};
+
+template <u64 L, u64 U, meta_objects::meta_object_t Rec, window_fn_t Fn>
+struct step<state<L, U, Rec, meta_objects::meta_empty_o, Fn>>
+    : step<decltype(single_entry<L, U, Rec, Fn>())> {};
+
 // With identical default gates and no timers, the four settlements reduce to
 // one advance, one receive, and the same round tail.
 template <class S>
-  requires (round_delay<S> == isa::delay(0, gates::defaults, true, false) &&
+  requires (requires { typename S::gen; } &&
+            !meta_objects::meta_empty_object_t<typename S::gen> &&
+            round_delay<S> == isa::delay(0, gates::defaults, true, false) &&
             lw::t0_v(S::L) == 0 && lw::t1_v(S::L) == 0 &&
             lw::pos_v(S::L) != lw::pos_max)
 struct step<S> {

@@ -10,7 +10,7 @@
 // ============================================================================
 // meta_states: the public face of the two-word looper (meta_states_looper).
 //
-// One round is four monitor windows around the generator and receiver calls.
+// A round monitors the generator (W0/W1, if present) and receiver (W2/W3).
 // A condition is a value-plane Fn (`meta_core64::window_fn_t`) wrapped in the
 // `meta_loop64::window_condition<Seed, Fn>` carrier:
 //
@@ -237,7 +237,7 @@ using ignore_for_co = meta_loop64::window_condition<
 // I and ends the walk at round I + 1, and for_each_forward hands each round its
 // argument.
 //
-// The gates are the cheap shape: every round ends at pre_gen (FINISH), keeps
+// The gates are the cheap shape: every round ends at pre_rec (FINISH), keeps
 // CONT so the walk reaches round I, and CONSUME so each round takes one
 // argument. The generator / receiver never run — only the callback's argument
 // is needed, so the stream_timer receiver is a type-level placeholder.
@@ -247,7 +247,8 @@ constexpr decltype(auto) args_at(Tys&&... args) {
       I,
       static_cast<u8>(meta_core64::gates::finish | meta_core64::gates::cont |
                       meta_core64::gates::consume),
-      static_cast<u8>(meta_core64::gates::defaults | meta_core64::gates::finish)>;
+      static_cast<u8>(meta_core64::gates::cont | meta_core64::gates::obs |
+                      meta_core64::gates::consume | meta_core64::gates::finish)>;
   return run<cond, meta_iostream::stream_timer<sizeof...(Tys)>>
       ::for_each_forward(
           [](auto, auto&& value) -> decltype(auto) {

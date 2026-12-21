@@ -335,6 +335,10 @@ inline constexpr u64 fold_seed = fold_has_value_bit;
 //             Explicit gates still apply.
 template <meta_loop64::window_condition_t Con, u64 Fold>
 struct node_step_cond : meta_stream64::forward_operand<typename Con::function> {
+  template <u64 L, meta_object_t Rec>
+  static constexpr u64 single_looper =
+      meta_stream64::stream_cond64<>::template single_looper<L, Rec>;
+
   static constexpr bool has_value = pipe_control::fold_has_value(Fold);
   static constexpr bool upstream_died = pipe_control::fold_died(Fold);
   using fn = typename Con::function;
@@ -389,8 +393,15 @@ struct pipe_node_step {
   static constexpr bool fold_has_value_ = pipe_control::fold_has_value(Fold);
 
   using cond = node_step_cond<Con, Fold>;
-  using st = meta_loop64::step<meta_loop64::state<
-      L, with_pipe_upstream_died(U, cond::upstream_died), Rec, Gen, cond>>;
+  static constexpr u64 input = with_pipe_upstream_died(U, cond::upstream_died);
+  // The fold rebinds upstream every round. A popped slot stays disconnected.
+  using bound = decltype([] {
+    if constexpr (lw::flag_v(L, meta_stream64::details::no_generator_flag))
+      return meta_loop64::single_state<L, input, Rec, cond>{};
+    else
+      return meta_loop64::state<L, input, Rec, Gen, cond>{};
+  }());
+  using st = meta_loop64::step<bound>;
 
   // Death depends solely on the con clearing CONT.
   static constexpr bool just_died = !st::cont;
@@ -411,7 +422,7 @@ struct pipe_node_step {
   using node = pipe_node<Con, st::next::L, with_pipe_upstream_died(out_U, false),
                          typename st::next::rec>;
   using rec_out = typename st::next::rec;
-  using gen_out = typename st::next::gen;
+  using gen_out = typename st::next::source;
   static constexpr bool observed = [] {
     if constexpr (!st::halt2 && st::w3::staged &&
                   (cond::template stop_gates<3>(st::R3) & gates::cont) != 0) {
