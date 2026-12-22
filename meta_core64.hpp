@@ -212,6 +212,54 @@ constexpr u64 with_user(u64 w, u64 u) noexcept {
 }
 }  // namespace uw
 
+// ===== internal register word X =====
+// X is not part of the window Fn protocol. It is carried by the looper beside
+// L/U and memory; the current MOVSB/LDIW instructions manipulate it. It is
+// exposed here as eight 8-bit registers or four 16-bit H/L pairs:
+//   r0..r7 = X[0..7] bytes, R0={H:r1,L:r0}, ..., R3={H:r7,L:r6}
+namespace xw {
+inline constexpr unsigned byte_count = 8;
+inline constexpr unsigned word_count = 4;
+inline constexpr u64 byte_mask = 0xFF;
+
+// MOVSB's fixed byte-register roles.
+inline constexpr unsigned src_byte = 0;
+inline constexpr unsigned dst_byte = 1;
+inline constexpr unsigned count_byte = 2;
+inline constexpr unsigned flags_byte = 3;
+inline constexpr u8 direction_bit = u8{1} << 0;
+inline constexpr u8 count_high_bit = u8{1} << 1;
+
+constexpr u8 byte_v(u64 x, unsigned index) noexcept {
+  return static_cast<u8>((x >> (index * 8)) & byte_mask);
+}
+constexpr u64 with_byte(u64 x, unsigned index, u8 value) noexcept {
+  const u64 mask = byte_mask << (index * 8);
+  return (x & ~mask) | (u64{value} << (index * 8));
+}
+constexpr u16 word_v(u64 x, unsigned index) noexcept {
+  return static_cast<u16>((x >> (index * 16)) & 0xFFFF);
+}
+constexpr u64 with_word(u64 x, unsigned index, u16 value) noexcept {
+  const u64 mask = u64{0xFFFF} << (index * 16);
+  return (x & ~mask) | (u64{value} << (index * 16));
+}
+constexpr bool movsb_direction(u64 x) noexcept {
+  return (byte_v(x, flags_byte) & direction_bit) != 0;
+}
+constexpr unsigned movsb_count(u64 x) noexcept {
+  return unsigned{byte_v(x, count_byte)} |
+         (unsigned{(byte_v(x, flags_byte) & count_high_bit) != 0} << 8);
+}
+constexpr u64 with_movsb_count(u64 x, unsigned count) noexcept {
+  const u8 old_flags = byte_v(x, flags_byte);
+  const u8 flags = static_cast<u8>((old_flags & ~count_high_bit) |
+                                   ((count >> 8) != 0 ? count_high_bit : 0));
+  const u64 with_count = with_byte(x, count_byte, static_cast<u8>(count));
+  return with_byte(with_count, flags_byte, flags);
+}
+}  // namespace xw
+
 // ===== ISA: everything takes the one u16 MAIL =====
 namespace isa {
 inline constexpr u8 f_nop       = 0;
@@ -227,6 +275,9 @@ inline constexpr u8 x_uplcmpt = 0;
 inline constexpr u8 x_cmpt = 1;
 inline constexpr u8 x_clrcmpt = 2;
 inline constexpr u8 x_pop_gen = 3;
+inline constexpr u8 x_ldiw = 4;
+inline constexpr u8 x_movsb = 5;
+inline constexpr u8 x_movsb_batch = 6;
 inline constexpr u8 x_mem_sel = 20;  // FAMILY 6 opcode used by MEM.SEL
 
 // EXT.MEM (FAMILY 7):
@@ -298,6 +349,27 @@ constexpr u8 mem_width_code(u16 m) noexcept {
 }
 constexpr bool is_mem_sel(u16 m) noexcept {
   return is_ext_type(m) && opcode(m) == x_mem_sel;
+}
+constexpr bool is_ldiw(u16 m) noexcept {
+  return is_ext_type(m) && opcode(m) == x_ldiw;
+}
+constexpr bool is_movsb(u16 m) noexcept {
+  return is_ext_type(m) &&
+         (opcode(m) == x_movsb || opcode(m) == x_movsb_batch);
+}
+// LDIW is a two-word instruction: the prefix carries imm[6:0] in its operand;
+// the following payload word is data (not a MAIL instruction).
+constexpr u8 ldiw_imm_low(u16 m) noexcept {
+  return static_cast<u8>((m >> 8) & 0x7F);
+}
+constexpr u16 ldiw_payload_imm_high(u16 payload) noexcept {
+  return static_cast<u16>(payload & 0x1FF);
+}
+constexpr u8 ldiw_payload_reg(u16 payload) noexcept {
+  return static_cast<u8>((payload >> 9) & 0x3);
+}
+constexpr bool ldiw_payload_valid(u16 payload) noexcept {
+  return (payload & 0xF800) == 0;
 }
 constexpr u8 mem_segment(u16 m) noexcept {
   return is_mem_sel(m)
@@ -397,6 +469,9 @@ constexpr bool valid(u16 mail) noexcept {
     if (is_ext_mem(mail)) {
       return mem_field_valid(mem_width_code(mail), mem_offset(mail));
     }
+    if (opcode(mail) == x_ldiw) return true;
+    if (opcode(mail) == x_movsb || opcode(mail) == x_movsb_batch)
+      return (mail & 0x7F00) == 0;
     if (opcode(mail) == x_mem_sel) return (mail & 0x6000) == 0;
     return opcode(mail) <= x_pop_gen && (mail & 0x7F00) == 0;
   }
@@ -460,16 +535,23 @@ constexpr bool d_forward_direction_v(u64 d) noexcept {
 constexpr u8   d_reason_v(u64 d) noexcept { return static_cast<u8>(d >> d_reason_shift); }
 
 // ACK layout: FAMILY=f_ack, then ARG carries mirror(8) reason(2) t0(1) t1(1).
-constexpr u16 ack(u8 mirror, u8 reason, bool t0_active, bool t1_active) noexcept {
+// bit 15 is reserved for an internal payload request (LDIW's second word).
+inline constexpr u16 ack_payload_bit = u16{1} << 15;
+constexpr u16 ack(u8 mirror, u8 reason, bool t0_active, bool t1_active,
+                  bool payload = false) noexcept {
   const u32 t0 = (0u - u32{t0_active}) & (1u << 13);
   const u32 t1 = (0u - u32{t1_active}) & (1u << 14);
   return static_cast<u16>(u32{f_ack} | (u32{mirror} << 3) |
-                          (u32{reason} << 11) | t0 | t1);
+                          (u32{reason} << 11) | t0 | t1 |
+                          (payload ? u32{ack_payload_bit} : u32{0}));
 }
 constexpr u8 ack_mirror(u16 m) noexcept { return static_cast<u8>((m >> 3) & 0xFF); }
 constexpr u8 ack_reason(u16 m) noexcept { return static_cast<u8>((m >> 11) & 0x3); }
 constexpr bool ack_t0_active(u16 m) noexcept { return ((m >> 13) & 1) != 0; }
 constexpr bool ack_t1_active(u16 m) noexcept { return ((m >> 14) & 1) != 0; }
+constexpr bool ack_payload(u16 m) noexcept {
+  return is_ack(m) && (m & ack_payload_bit) != 0;
+}
 
 // Request identity: same key means the same request.
 constexpr u32 key_of(u16 mail) noexcept {

@@ -124,7 +124,7 @@ using transform = meta_objects::meta_object<
     meta_stream_algorithms_details::transform_fn<Fn>>;
 
 template<meta_function_t Pred,
-         meta_stream_algorithms_details::payload_receiver_t Receiver = meta_iostream::meta_iterator>
+         meta_stream_algorithms_details::payload_receiver_t Receiver>
 using filter = meta_objects::meta_ret_object<
     meta_stream_algorithms_details::filter_state<Receiver, meta_objects::u64{0}>,
     meta_stream_algorithms_details::filter_receive_fn<Pred>,
@@ -140,7 +140,7 @@ template<class List = exp_utilities::exp_list<>>
 using collect = typename meta_iostream::meta_ostream<List>::template meta_set<List>;
 
 template<std::size_t Count,
-         meta_stream_algorithms_details::payload_receiver_t Receiver = meta_iostream::meta_iterator>
+         meta_stream_algorithms_details::payload_receiver_t Receiver>
 using take = meta_objects::meta_ret_object<
     meta_stream_algorithms_details::take_state<Receiver, meta_objects::u64{Count}>,
     meta_stream_algorithms_details::take_fn,

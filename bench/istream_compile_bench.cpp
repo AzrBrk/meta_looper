@@ -40,7 +40,7 @@ struct condition {
 #endif
 
 using loop = run<meta_ios::stream_states_co<condition>,
-                 meta_iostream::meta_iterator, meta_iostream::meta_istream<input>>;
+                 meta_ios::transform<identity_fn>, meta_iostream::meta_istream<input>>;
 static_assert(loop::type::to_t::value == length - 1);
 static_assert(loop::type{}.index() == length);
 

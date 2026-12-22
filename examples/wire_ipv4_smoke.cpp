@@ -226,9 +226,8 @@ bool range_scenario() {
 
     auto it = range.begin();
     auto vit = values.begin();
-    meta_states::run<meta_ios::stream_states_co<>, meta_iterator,
-                     header_types>::for_each([&]<class Stream>(Stream) {
-      using field = typename Stream::to_t;      // 当前槽位类型（编译期）
+    meta_states::run<meta_ios::stream_states_co<>, header_types>::for_each([&]<class Stream>(Stream) {
+      using field = meta_objects::meta_produce_t<typename Stream::to>;
       // 两份 range 布局相同，第 s.index() 个槽位一一对应，直接推进两个迭代器。
       static_cast<field&>(*vit) = static_cast<field&>(*it);
       ++it;

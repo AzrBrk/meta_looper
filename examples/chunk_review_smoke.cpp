@@ -30,12 +30,12 @@ struct select_rounds {
 
 template <unsigned Mask>
 using loop = meta_states::run<
-    stream_states_co<select_rounds<Mask>>, meta_iterator,
+    stream_states_co<select_rounds<Mask>>, meta_ios::transform<identity_fn>,
     index_sequence_istream<7>>;
 
 template <unsigned Mask>
 using pipe = meta_pipe<index_sequence_istream<7>>::run<
-    meta_iterator, con<node_con<select_rounds<Mask>, true>>>;
+    meta_ios::transform<identity_fn>, con<node_con<select_rounds<Mask>, true>>>;
 
 consteval int last_round(unsigned mask, unsigned count) {
   int last = -1;

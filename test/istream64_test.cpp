@@ -58,13 +58,13 @@ static_assert(std::is_same_v<
 consteval bool positions() {
   std::size_t i = 0;
   bool forward_ok = true;
-  run<co, meta_iterator, meta_istream_list<A, B, C>>::for_each([&](auto s) {
+  run<co, meta_istream_list<A, B, C>>::for_each([&](auto s) {
     forward_ok = forward_ok && (s.index() == i) && (s.left() == 3 - i);
     ++i;
   });
   std::size_t j = 0;
   bool reverse_ok = true;
-  run<co, meta_iterator, meta_istream<exp_list<A, B, C>, false>>::for_each(
+  run<co, meta_istream<exp_list<A, B, C>, false>>::for_each(
       [&](auto s) {
         reverse_ok = reverse_ok && (s.index() == j) && (s.left() == 3 - j);
         ++j;

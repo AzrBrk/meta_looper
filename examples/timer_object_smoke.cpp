@@ -85,7 +85,7 @@ struct counter_init {
 
 bool run() {
     using counted = meta_states::run<meta_ios::stream_states_co<>,
-                                    meta_iostream::meta_iterator,
+                                    meta_ios::transform<identity_fn>,
                                     to_timer<meta_object<counter_init>, 3>>;
     std::size_t calls = 0;
     counted::for_each([&](auto) { ++calls; });

@@ -19,7 +19,7 @@ struct multi_fn {
 };
 
 using cond = meta_objects::meta_states_object<u64{0}, multi_fn>;
-using S = state<meta_ufco::control_o, cond, meta_iterator, index_sequence_istream<2>>;
+using S = state<meta_ufco::control_o, cond, meta_ostream<>::meta_set<exp_list<>>, index_sequence_istream<2>>;
 using st = step<S>;
 
 // Both timers were armed by the second instruction of the same window.

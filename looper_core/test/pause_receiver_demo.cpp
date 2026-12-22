@@ -38,7 +38,7 @@ struct pause_receiver {
 
 using gen3 = index_sequence_istream<3>;
 using cond = meta_objects::meta_states_object<u64{0}, pause_receiver<2>>;
-using S = state<meta_ufco::control_o, cond, meta_iterator, gen3>;
+using S = state<meta_ufco::control_o, cond, meta_ostream<>::meta_set<exp_list<>>, gen3>;
 
 using st0 = step<S>;
 static_assert((st0::g2 & gates::rec) == 0);   // round 0: receiver paused

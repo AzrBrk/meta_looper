@@ -57,7 +57,7 @@ static_assert(view_t::branch_t::value == 8);
 // ---- 支链可以继续接节点：fork 之后的 all_to 接在支链上 ----
 using chained_pipe = meta_pipe<source>::all_to<meta_wire_iterator<>>
                          ::fork<meta_aligned_iterator<>>
-                         ::all_to<meta_iterator>
+                         ::all_to<meta_ios::transform<identity_fn>>
                          ::run<>;
 using chained_view = typename chained_pipe::type;
 static_assert(chained_view::forked);

@@ -387,17 +387,6 @@ template <class TL, class pred>
 using meta_filter_ostream =
     meta_object<TL, filter_ostream_detail::add_filter_f<pred>>;
 
-namespace replace_able_ostream_detail {
-template <class this_obj, class T>
-using replace_this = T;
-
-// The state is replaced by whatever came in each step (an ostream with
-// replaceable state).
-using replace_able_ostream = meta_object<no_exist_type, binary<replace_this>>;
-}  // namespace replace_able_ostream_detail
-
-using meta_iterator = replace_able_ostream_detail::replace_able_ostream;
-
 namespace transform_iterator_detail {
 template <class F>
 struct transform_iterator_f {

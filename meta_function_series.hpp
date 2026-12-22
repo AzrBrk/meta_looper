@@ -85,6 +85,7 @@
 #include "meta_function_binder.hpp"
 #include "meta_states.hpp"
 #include "meta_stream.hpp"
+#include "meta_stream_algorithms.hpp"
 #include "meta_stream_control.hpp"
 
 // Stage objects live in one contiguous byte buffer: by default they are read back
@@ -260,14 +261,14 @@ class function_series {
 
 // Standard looper pipeline: index_sequence_istream<stage_count> produces exactly
 // N rounds and stream_states_co<> detects the end; the callback reads its stage
-// number from stage.index(), so the receiver only has to carry the round (no
-// collected list is ever read back).
+// number from stage.index(). The initialized source uses the normal first-round
+// generator delay, so it remains in the generator slot.
   using series_generator =
       meta_iostream::index_sequence_istream<stage_count>;
-  using series_receiver = meta_iostream::meta_iterator;
   using series_condition = meta_ios::stream_states_co<>;
   using series_loop =
-      meta_states::run<series_condition, series_receiver, series_generator>;
+      meta_states::run<series_condition, meta_ios::transform<identity_fn>,
+                       series_generator>;
 
     using stages_loop = meta_states::run<
       meta_ios::node_con<meta_stream64::unchanged, true>,

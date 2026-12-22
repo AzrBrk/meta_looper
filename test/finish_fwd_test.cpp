@@ -170,14 +170,14 @@ struct finish_at_pre_gen {
   }();
 };
 
-using S_fin = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+using S_fin = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>,
                     gen2, stream_cond64<finish_at_pre_gen>>;
 using stf = step<S_fin>;
 
 static_assert(stf::fin0);
 static_assert(!stf::enter1);           // 后续窗口不再进入
 static_assert(std::is_same_v<typename stf::next::gen, gen2>);       // 不推进
-static_assert(std::is_same_v<typename stf::next::rec, meta_iterator>); // 不接收
+static_assert(std::is_same_v<typename stf::next::rec, meta_ios::transform<identity_fn>>); // 不接收
 static_assert(lw::pos_v(stf::next::L) == 1);   // 只记账一次
 static_assert((lw::gates_v(stf::next::L) & gates::finish) == 0);  // 一次性
 
@@ -208,7 +208,7 @@ struct finish_at_pre_gen_trap {
   }();
 };
 
-using S_trap0 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+using S_trap0 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>,
                       gen2, stream_cond64<finish_at_pre_gen_trap>>;
 using stf0 = step<S_trap0>;
 static_assert(stf0::fin0 && !stf0::enter1);
@@ -237,12 +237,12 @@ struct finish_at_post_gen_trap {
   }();
 };
 
-using S_trap1 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+using S_trap1 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>,
                       gen2, stream_cond64<finish_at_post_gen_trap>>;
 using stf1 = step<S_trap1>;
 static_assert(!stf1::fin0 && stf1::fin1 && !stf1::enter2);
 static_assert(!stf1::cont);
-static_assert(std::is_same_v<typename stf1::next::rec, meta_iterator>);  // 不接收
+static_assert(std::is_same_v<typename stf1::next::rec, meta_ios::transform<identity_fn>>);  // 不接收
 static_assert(!stf1::observed);        // CONT 被用户清掉 → 不回调
 // CONSUME 仍按收尾窗口的门位字节算（这里用户保留了 CONSUME）：参数消耗只由
 // CONSUME 决定，不被 FINISH 截断"顺手"关掉。
@@ -264,7 +264,7 @@ struct finish_at_pre_rec_trap {
   }();
 };
 
-using S_trap2 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+using S_trap2 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>,
                       gen2, stream_cond64<finish_at_pre_rec_trap>>;
 using stf2 = step<S_trap2>;
 static_assert(!stf2::fin0 && !stf2::fin1 && stf2::fin2 && !stf2::enter3);
@@ -281,7 +281,7 @@ struct finish_at_post_rec {
   }();
 };
 
-using S_fin3 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator,
+using S_fin3 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>,
                      gen2, stream_cond64<finish_at_post_rec>>;
 using stf3 = step<S_fin3>;
 static_assert(!stf3::fin0 && !stf3::fin1 && !stf3::fin2);
@@ -350,7 +350,7 @@ template <class Stream>
 using first_index = std::integral_constant<int, Stream{}.index()>;
 
 consteval bool transformed_callbacks_stop_lazily() {
-  using R = meta_states::run<meta_ios::stream_states_co<>, meta_iterator, gen2>;
+  using R = meta_states::run<meta_ios::stream_states_co<>, meta_ios::transform<identity_fn>, gen2>;
   auto stop_on_first = [](std::integral_constant<int, 0>) {
     return meta_states_control::stop();
   };

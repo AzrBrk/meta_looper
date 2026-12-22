@@ -20,7 +20,7 @@ struct load_pos_fn {
 
 using cond_q = meta_objects::meta_states_object<u64{0}, load_pos_fn>;
 using gen2 = index_sequence_istream<2>;
-using S2 = state<meta_ufco::control_o, cond_q, meta_iterator, gen2>;
+using S2 = state<meta_ufco::control_o, cond_q, meta_ostream<>::meta_set<exp_list<>>, gen2>;
 
 using st0 = step<S2>;
 // The load landed the reply in the condition's user word (POS 0).

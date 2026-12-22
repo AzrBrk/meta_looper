@@ -44,6 +44,8 @@
 
 ## 1. 为什么要分块（实测数据）
 
+以下是移除 `meta_iterator` 之前的历史配置和数据，不代表当前透传接收器的实测。
+
 | 引擎 | 只算 `::type` | `::for_each`（void） |
 |---|---|---|
 | `meta_states::run<stream_states_co<>, meta_iterator, index_sequence<N>>` | 800 过 / 900 失败 | 430 过 / 450 失败 |
@@ -332,7 +334,7 @@ type_safe_aligned_smoke
    这是 by design（应该用 `node_con`），但值得在文档里点明。
 8. **`exp_list::pop_back` 已优化**：复用新公开的 `take<N, TL>`，用
    `std::tuple_element_t` 一次展开取前 N-1 个元素；2000 项完整编译约 7s
-   （旧实现 ~900 层就撞深度）。深流测试用 `meta_iterator` 只是习惯，不再是限制。
+   （旧实现 ~900 层就撞深度）。当时深流测试使用的 `meta_iterator` 已移除。
 
 ---
 

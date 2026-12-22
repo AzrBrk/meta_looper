@@ -6,6 +6,7 @@
 // 再在外面用 lambda 包 / 折叠语句一次性展开）。
 //
 // 自检：删掉类型层的展开、只留回调体，逻辑仍然完整 —— 那展开就是多余的。
+#include "meta_ios.hpp"
 #include "meta_states.hpp"
 #include "meta_stream_control.hpp"
 #include "type_safe_aligned_iterator.hpp"
@@ -25,7 +26,7 @@ std::uint32_t weighted_sum() {
   std::uint32_t sum = 0;
   int rejected = 0;
 
-  using loop = run<stream_states_co<>, meta_iterator, index_sequence_istream<5>>;
+  using loop = run<stream_states_co<>, meta_ios::transform<identity_fn>, index_sequence_istream<5>>;
   loop::for_each_forward(
       [&](auto stream, std::uint32_t v) {
         constexpr std::size_t slot = stream.index();  // 本轮槽位号（编译期）
@@ -62,7 +63,7 @@ std::uint32_t sum_range(std::byte const* data) {
 // 这里用它"边遍历边判定是否提前停"：最后一轮返回 stop_t，后面的轮次不执行。
 int count_until_limit() {
   int calls = 0;
-  using loop = run<stream_states_co<>, meta_iterator, index_sequence_istream<16>>;
+  using loop = run<stream_states_co<>, meta_ios::transform<identity_fn>, index_sequence_istream<16>>;
   loop::for_each([&](auto stream) {
     ++calls;
     // 每轮是独立实例，所以两行的返回类型可以不同；判定用 consteval 的槽位号。

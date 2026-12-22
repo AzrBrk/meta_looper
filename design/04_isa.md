@@ -6,7 +6,7 @@
 
 | 编码 | 宽度 | 实现 | 用在哪 |
 |---|---|---|---|
-| 16 位 MAIL | 16 | `meta_core64`（根目录） | **当前主路径**：两字模型 looper（`meta_loop64` / `meta_states`）的窗口内握手 |
+| 16 位 MAIL | 16 | `meta_core64`（根目录） | **当前主路径**：两字模型 looper（窗口函数可见 `L`/`U`；looper 内部另有第三字 `X`）的窗口内握手 |
 | 32 位指令 | 32 | `looper_core/meta_isa32.hpp` | 沙盒，暂停：UFCO 引擎的原型，实例化过多，待重新设计 |
 
 `FAMILY` 在两套里都占最高位那一段，其余位按族解释。
@@ -186,7 +186,8 @@ bit   0                                                          27
 
 ## 二、16 位 MAIL（`meta_core64`）
 
-两字模型 looper 的窗口内指令：user 发指令，looper 解码并回执。
+两字模型 looper 的窗口内指令：user 发指令，looper 解码并回执。窗口函数可见控制字
+仍是 `L` / `U`；looper 内部另有第三状态字 `X` 供 `LDIW` / `MOVSB` 使用。
 
 ### 帧格式（LSB 在左）
 
@@ -241,7 +242,8 @@ LSB    A0      A1      A2      A3      A4      A5      A6      A7   MSB
 | 3 | `GATES_ARM` | `count ∈ [1,3]`（更长计数走 `TIMER`） |
 | 4 | `ACK` | 仅 looper 写（回执） |
 | 5 | `DELAY_GATES` | `REC/GEN` 需 `CONT`；`A12` 选择本轮或下一轮 |
-| 6..7 | `EXT` | 未注册，使用即 `static_assert` |
+| 6 | `EXT`（FAMILY 6） | 类型/生成器 op 0..3；`LDIW` op 4（双字）；`MOVSB` op 5；`MOVSB.BATCH` op 6；`MEM.SEL` op 20 |
+| 7 | `EXT.MEM`（FAMILY 7） | SET/OR/AND/XOR 修改窗口内存字段 |
 
 16 位编码装表总是与门位同一条指令（`GATES_ARM`），**没有**独立的 `ARM` / `ARM2`：
 一条指令装两个槽需要的位宽超出 13 位 `ARG`，只有 32 位的 `ARM2` / `GATES_ARM2` 提供。
@@ -302,11 +304,11 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
 ```
 bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
     +-----------+-------------------------------+-------+---+---+---+
-    |    100    |         mirror A0..A7         |  rsn  | t0| t1| 0 |
+    |    100    |         mirror A0..A7         |  rsn  | t0| t1| P |
     +-----------+-------------------------------+-------+---+---+---+
 ```
 
-`A0..A7` = 被接受请求最终的门位镜像（`GATES`/`GATES_ARM` 的掩码、`NOP` 的默认全集、`TIMER` 为 0），`A8..A9` = `reason`，`A10` = 槽 0 在计时，`A11` = 槽 1 在计时，`A12` = 0。只有 looper 写这个字。
+`A0..A7` = 被接受请求最终的门位镜像（`GATES`/`GATES_ARM` 的掩码、`NOP` 的默认全集、`TIMER` 为 0），`A8..A9` = `reason`，`A10` = 槽 0 在计时，`A11` = 槽 1 在计时；`P` 是内部 `LDIW` payload 请求标记，普通 ACK 中为 0。
 
 **DELAY_GATES（opcode 5）** —— 把一条门位脉冲预置到本轮或下一轮的某个窗口
 
@@ -362,12 +364,31 @@ bit   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
     +-----------+-------+-------+-----------+-----------+----------+
 ```
 
-FAMILY 6 是原有类型/生成器 EXT（opcode 0..3，7 位操作数必须为零）以及
+FAMILY 6 是原有类型/生成器 EXT（opcode 0..3，7 位操作数必须为零）、
+`LDIW`（opcode 4，双字立即数装载）、`MOVSB` / `MOVSB.BATCH`（opcode 5/6）以及
 `MEM.SEL`（opcode 20，操作数低 5 位为段号、高 2 位为零）；其余 opcode 保留。
 FAMILY 7 是 `EXT.MEM` 修改指令：op 2 位（SET/OR/AND/XOR）、width 2 位
 （8/16/32/64 位）、segment 5 位（0..31）、byte offset 3 位（0..7）。字段必须满足
 `offset*8 + width <= 64`。无效 opcode、字段越界、越界段都由 `isa::valid`/执行处
 `static_assert` 拒绝，段数由窗口函数的内存声明决定。
+
+`LDIW` 的第一字是：
+
+```text
+bit   0..2      3..7        8..14            15
+      FAMILY 6  opcode=4   imm[6:0]         MORE
+```
+
+随后第二字是 payload（不是普通指令）：
+
+```text
+bit   0..8      9..10              11..15
+      imm[15:7] 目标寄存器 R0..R3   必须为 0
+```
+
+引擎用 ACK bit 15 请求该 payload；装载完成后若第一字 `MORE=1` 继续正常 EXT 链，否则
+结束本窗口。`MOVSB`/`MOVSB.BATCH` 操作的是 looper 内部第三状态字 `X`（不是 MAIL 的
+字段），其寄存器布局、方向、计数和窗口内存校验见 `meta_states_looper.md` §5.4。
 
 ### `reason`
 

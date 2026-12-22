@@ -1,6 +1,7 @@
 #include "meta_stream64.hpp"
 #include "meta_loop64.hpp"
 #include "meta_iostream.hpp"
+#include "meta_stream_algorithms.hpp"
 
 using namespace meta_core64;
 using namespace meta_loop64;
@@ -14,7 +15,7 @@ inline constexpr u8 staged = static_cast<u8>(
     gates::cont | gates::gen | gates::obs | gates::fwd | gates::consume);
 
 using gen4 = index_sequence_istream<4>;
-using rec4 = meta_iterator;
+using rec4 = meta_ios::transform<identity_fn>;
 
 inline constexpr u64 base_word = lw::make(gates::defaults, 0, 0, 0, 0);
 

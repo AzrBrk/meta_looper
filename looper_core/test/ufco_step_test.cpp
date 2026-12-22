@@ -20,7 +20,7 @@ struct yield_cond {
 using cond_o = meta_objects::meta_states_object<u64{0}, yield_cond>;
 using gen2 = index_sequence_istream<2>;
 
-using S0 = state<meta_ufco::control_o, cond_o, meta_iterator, gen2>;
+using S0 = state<meta_ufco::control_o, cond_o, meta_ostream<>::meta_set<exp_list<>>, gen2>;
 using st0 = step<S0>;
 
 static_assert(st0::entered);

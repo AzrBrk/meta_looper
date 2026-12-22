@@ -32,6 +32,10 @@
 初始化状态用 `initialized_meta_object_t` / `uninitialized_meta_object_t` 判断，
 不要自己写 `requires { typename T::type; }`。
 
+对象种类不规定槽位角色：`meta_object` 也能作为 generator 产出，`meta_ret_object`
+也能作为 receiver；后者只是额外提供 `ret` 映射。双槽执行先推进 generator 槽，
+再通过 `meta_object_invoke` 将其产物交给 receiver 槽，具体投影遵循下面的调用协议。
+
 ### 2.1 MSO 的双载体
 
 `meta_states_object` 入口接受 `auto Flags`。整数种子统一规范化为单个 `u64`，

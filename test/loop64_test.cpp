@@ -1,6 +1,7 @@
 #include "meta_stream64.hpp"
 #include "meta_loop64.hpp"
 #include "meta_iostream.hpp"
+#include "meta_stream_algorithms.hpp"
 
 using namespace meta_core64;
 using namespace meta_loop64;
@@ -21,7 +22,7 @@ struct stop_after_one {
 };
 
 using gen3 = index_sequence_istream<3>;
-using S0 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator, gen3,
+using S0 = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>, gen3,
                   stream_cond64<keep_going>>;
 
 // ---- 第 0 轮：generator delay（GEN 掉），第 1 轮恢复 ----
@@ -48,7 +49,7 @@ static_assert(runs_three_rounds());
 
 // ---- 用户 stop：只观察到 1 轮 ----
 consteval bool user_stop() {
-  using S = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_iterator, gen3,
+  using S = state<lw::make(gates::defaults, 0, 0, 0, 0), 0, meta_ios::transform<identity_fn>, gen3,
                   stream_cond64<stop_after_one>>;
   using R = run<S, 10>;
   static_assert(R::calls == 1);
@@ -77,7 +78,7 @@ struct must_not_run {
 
 consteval bool pos_overflow_halts() {
   using S_term = state<lw::make(gates::defaults, 0, 0, 0, lw::pos_max), 0,
-                       meta_iterator, gen3, stream_cond64<must_not_run>>;
+                       meta_ios::transform<identity_fn>, gen3, stream_cond64<must_not_run>>;
   using st = step<S_term>;
   static_assert(!st::cont && !st::observed && !st::consume);
   static_assert(lw::pos_v(st::next::L) == lw::pos_max);
@@ -85,7 +86,7 @@ consteval bool pos_overflow_halts() {
 
   using S_last = state<lw::make(gates::defaults, 0, 0, 0,
                                 static_cast<u16>(lw::pos_max - 1)),
-                       0, meta_iterator, gen3, stream_cond64<keep_going>>;
+                       0, meta_ios::transform<identity_fn>, gen3, stream_cond64<keep_going>>;
   using st_last = step<S_last>;
   static_assert(lw::pos_v(st_last::next::L) == lw::pos_max);
   using st_next = step<typename st_last::next>;
@@ -123,7 +124,7 @@ struct compare_windows {
   }();
 };
 
-using comparison = step<state<S0::L, 0, meta_iterator, gen3, stream_cond64<compare_windows>>>;
+using comparison = step<state<S0::L, 0, meta_ios::transform<identity_fn>, gen3, stream_cond64<compare_windows>>>;
 static_assert((comparison::g2 & gates::rec) == 0);
 static_assert((comparison::L3a & lw::type_mask) == 0);
 
@@ -153,11 +154,11 @@ struct chained_compare {
     }
   }();
 };
-using chained = step<state<S0::L, 0, meta_iterator, gen3, chained_compare>>;
+using chained = step<state<S0::L, 0, meta_ios::transform<identity_fn>, gen3, chained_compare>>;
 static_assert(lw::t_valid_v(chained::L3a) && !lw::t_eq_v(chained::L3a));
 static_assert((chained::next::L & lw::type_mask) == 0);
 static_assert(uw::user_v(chained::next::U) == 1);
-static_assert(!isa::valid(isa::ext(4)) && !isa::valid(isa::ext(0) | 0x100));
+static_assert(!isa::valid(isa::ext(7)) && !isa::valid(isa::ext(0) | 0x100));
 
 struct full_budget {
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>
@@ -169,7 +170,7 @@ struct full_budget {
       return ops::user(U, uw::user_v(U) + 1);
   }();
 };
-using budget = step<state<S0::L, 0, meta_iterator, gen3, stream_cond64<full_budget>>>;
+using budget = step<state<S0::L, 0, meta_ios::transform<identity_fn>, gen3, stream_cond64<full_budget>>>;
 static_assert(uw::user_v(budget::R0) == 16);
 static_assert((budget::g0 & gates::gen) == 0);
 static_assert(!lw::ext_v(budget::L0a) && lw::fuel_v(budget::L0a) == 0);
@@ -188,8 +189,8 @@ struct pop_before_receive {
     }
   }();
 };
-using popped = step<state<S0::L, 0, meta_iterator, gen3, pop_before_receive>>;
-using received = meta_objects::meta_object_invoke<meta_iterator, meta_invoke<gen3>>;
+using popped = step<state<S0::L, 0, meta_ios::transform<identity_fn>, gen3, pop_before_receive>>;
+using received = meta_objects::meta_object_invoke<meta_ios::transform<identity_fn>, meta_invoke<gen3>>;
 static_assert(std::same_as<popped::next, single_state<popped::next::L,
     popped::next::U, received, pop_before_receive>>);
 using after_pop = step<popped::next>;

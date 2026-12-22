@@ -28,7 +28,7 @@ struct skip_mid_fn {
 };
 
 using loop_t =
-    meta_states::run<meta_ios::stream_states_co<skip_mid_fn>, meta_iterator,
+    meta_states::run<meta_ios::stream_states_co<skip_mid_fn>, meta_ios::transform<identity_fn>,
                      index_sequence_istream<5>>;
 
 constexpr int last_forward() {
