@@ -158,7 +158,7 @@ using chained = step<state<S0::L, 0, meta_ios::transform<identity_fn>, gen3, cha
 static_assert(lw::t_valid_v(chained::L3a) && !lw::t_eq_v(chained::L3a));
 static_assert((chained::next::L & lw::type_mask) == 0);
 static_assert(uw::user_v(chained::next::U) == 1);
-static_assert(!isa::valid(isa::ext(4)) && !isa::valid(isa::ext(0) | 0x100));
+static_assert(!isa::valid(isa::ext(7)) && !isa::valid(isa::ext(0) | 0x100));
 
 struct full_budget {
   template <u8 W, u64 L, u64 U, meta_objects::meta_object_t Obj>

@@ -82,6 +82,9 @@ static_assert(observed() == 1);
 （`run::type` / `for_each` 的 `stream`）用 `memory_bank.segments[i]` 暴露完整内存，
 `memory_value` 是当前选中段值，详见
 [looper 使用手册 §5.2](meta_states_looper.md)。
+looper 内部另有第三状态字 `X`（8 个 8 位寄存器，或 4 个 16 位 H/L 寄存器），窗口函数
+不能读取它；`LDIW` 双字立即数装载和 `MOVSB` / `MOVSB.BATCH` 可按 `X` 中的指针在
+窗口内存间复制字节，详见手册 §5.4。
 若按窗口号写特化，使用 `meta_states::states_executor`，未定制的窗口可继承 `ret_origin<Window>`。
 
 ### 执行契约
@@ -1239,9 +1242,12 @@ series 的额外开销主要是每段的存活位检查、返回值写入缓冲�
 
 `flags_operator<Value>` and `meta_states_object<Value, Fn>` accept two carriers:
 
-- `u64`: one native word; every bit operation is a native integer op. The looper and
-  each pipe node use **two explicit u64 words** (looper word + user word) for control,
-  separately from the flags of any meta object they carry as data.
+- `u64`: one native word; every bit operation is a native integer op. Window functions
+  see **two explicit u64 words** (looper word + user word) for control; the looper also
+  carries an internal third register word `X` for `LDIW`/`MOVSB`, not exposed to the
+  window Fn. Pipe nodes still use two explicit words per node.
+- The looper's internal `X` register word is part of the state but never part of the
+  window function signature or the flags of any meta object carried as data.
 - `segment_bank<N>`: N independent u64 segments for wide state; there is deliberately
   no implicit conversion between the bank and the u64 carrier.
 

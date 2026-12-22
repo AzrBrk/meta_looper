@@ -18,7 +18,7 @@ static_assert(isa::valid(isa::mem_ext(isa::mem_op_set, 0, 0, 0)));
 static_assert(isa::valid(isa::mem_ext(isa::mem_op_xor, 3, 31, 0)));
 static_assert(isa::valid(isa::mem_sel_ext(31)));
 static_assert(!isa::valid(isa::mem_sel_ext(0) | 0x2000));
-static_assert(!isa::valid(isa::ext(4)));  // FAMILY 6 keeps only 0..3
+static_assert(!isa::valid(isa::ext(7)));  // opcode 7 is still unused
 static_assert(!isa::valid(isa::ext(3) | (u16{1} << 8)));  // POP_GEN needs operand 0
 static_assert(!isa::valid(isa::mem_ext(isa::mem_op_set, 1, 0, 7)));
 static_assert(!isa::valid(isa::mem_ext(isa::mem_op_set, 2, 0, 5)));

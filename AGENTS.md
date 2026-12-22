@@ -5,8 +5,9 @@
 本库故意不走“把状态塞进模板形参、到处收集类型列表再展开”的经典 TMP 路线。先按下面
 这台机器理解问题，再读硬性规则；否则很容易把 receiver 已经给出的信息再造一遍。
 
-- **`L` / `U` flags 是控制状态的唯一载体。** 轮次、窗口、门位、预算这些会变的东西
-  只在 flags 位域里；模板形参只带类型或一次性的编译期外形（规则 2）。
+- **`L` / `U` flags 是窗口函数可见控制状态的唯一载体。** 轮次、窗口、门位、预算这些会变
+  的东西只在 flags 位域里；looper 内部另有第三状态字 `X`（窗口函数不可见，规则 2）。
+  模板形参只带类型或一次性的编译期外形。
 - **receiver 是带静态类型的游标，窗口函数收得到完整 `Obj`。** 正常走到 W3（`post_rec`）
   时，`Obj` 已经是本轮接收后的 receiver，其 payload 用 `meta_produce_t<Obj>` 取出。
   以 `meta_aligned_iterator` 为例：
@@ -43,7 +44,7 @@
 | 轮次由类型层展开，所以业务逻辑也写进类型层 | 轮次由类型实例化展开，业务用普通语句写在窗口函数或 `for_each` 回调体里（规则 8） |
 | 布局自己算：手写 offset 数组/递归，再按 `pos` 查表 | 用 `meta_aligned_iterator` 等现成 receiver；类型和偏移从 payload 来，不再另造一份 |
 | 对齐就是 `max(align, alignof(T))` | 先读定义：`meta_aligned_iterator<A>` 的 `A == 0` 才按 `alignof(T)`，非零 `A` 是固定槽边界（1 = packed），不是下界 |
-| 状态用 `size_t`/`bool` 模板形参或 `constexpr struct` 带 | 控制状态进 `L`/`U` 位域，数据进 memory，类型信息走 receiver/元对象（规则 2） |
+| 状态用 `size_t`/`bool` 模板形参或 `constexpr struct` 带 | 窗口可见控制状态进 `L`/`U` 位域，内部寄存器状态进 `X`，数据进 memory，类型信息走 receiver/元对象（规则 2） |
 
 ### 动手前的硬检查
 
@@ -86,8 +87,8 @@
    **状态只准进主 flags，严禁散成一堆模板实参**（`meta_states_looper` / `meta_pipe` 等
    基础组件）。数值 / 布尔**状态**——轮次、剩余预算、当前 phase、计时器计数、方向、
    是否跨 chunk、是否已发射 / 已送达——必须有唯一的家：looper word 的位域
-   （`meta_core64::lw`）或 user word 的 `USER` 状态块（`uw::with_user` / `user_v`），
-   读写走位运算 / 常量掩码。
+   （`meta_core64::lw`）、user word 的 `USER` 状态块（`uw::with_user` / `user_v`），
+   或内部控制字 `X`（见下）；读写走位运算 / 常量掩码。
    - **严禁**出现“主 flags 里只有几位状态，外面却拖着一大堆 `std::size_t` / `bool` /
      `u8` 模板参数”的形态。那是把同一个状态机拆成两套：跨窗口 / 跨 chunk / 跨层的
      传递必然漏同步，类模板名按状态组合膨胀，实例化量随状态位数 2^n 翻倍——正是本条
@@ -117,8 +118,8 @@
      `if constexpr` 取值仍要逐成员穿透，位运算 / 常量掩码统一读写的好处全部丢掉，
      而且结构体 NTTP 的跨编译器一致性和编译开销都更糟。多字段就是**扩 `u64` 位域**，
      按 `meta_core64::lw` / `uw` 的样式给每段写 `*_shift` / `*_mask` / `*_v` /
-     `with_*` 访问器；真的超过 64 位，说明状态设计该分层（拆成 looper word + user word，
-     像现在的两字模型），而不是塞进结构体。
+     `with_*` 访问器；真的超过 64 位，说明状态设计该分层（拆成 looper word +
+     user word + 内部控制字，像现在的 `L` / `U` / `X` 模型），而不是塞进结构体。
      允许的载体只有一个 `u64` 值本身，以及协议里包着这个值的 `flags_operator<u64>` /
      `meta_states_object<u64, Fn>`——它们不是一个字段集合，仍然只有一份位图。
    - **窗口扩展内存是受控的数据面例外**：窗口函数可声明
@@ -126,8 +127,14 @@
      `meta_states_looper` 读取它作为初值并加载为
      `window_memory_state<N>`（`segment_bank<N>` + 当前选中段号），随 `L` / `U`
      一起跨窗口、跨轮、跨 chunk 传递。它只承载数据，不得存放门位或控制状态；
-     控制仍只走 `L` / `U`。整张 bank 不进入 `value` 参数：`value` 和
+     控制走 `L` / `U` / 内部 `X`（`X` 不对窗口函数开放）。整张 bank 不进入 `value` 参数：`value` 和
      `memory_value` 只接收当前选中段的 `u64`，换段必须通过 `EXT.MEM.SEL` 指令。
+   - **第三个内部控制字 `X`**：除 `L` / `U` 外，looper 状态还携带一个仅供引擎和
+     ISA 指令使用的 `u64 X`。它按 `r0..r7`（8 位）或 `R0..R3`（16 位，按 H/L
+     字节）寄存器视图使用，当前承载 `LDIW` / `MOVSB` 的指针对、计数和方向，
+     剩余寄存器/位留给后续内部控制。`X` 随 `L` / `U` / Memory 一起跨窗口、跨轮、
+     跨 chunk，**不进入任何 window Fn 的 `value` 参数，也不允许窗口函数直接
+     读写**；窗口函数只能通过指令影响它。窗口内存仍然只承载数据。
 3. **禁止 `std::conditional_t` 这类“两个分支都要实例化”的类型选择**：未选中的分支一旦
    本身不合法，编译就会炸。用 `select_if_t`（惰性 thunk）、`if constexpr` 或偏特化。
 4. **修改前先读 `meta_states_looper.md` 的使用说明**；发现文档和实际行为不符，先改文档；
@@ -250,6 +257,10 @@
      必须用 `window_fn_t`。EXT.MEM 的写值由 `Fn::memory_value<W,L,U,Obj,Memory>` 提供。
      包装器用 `memory_source` 暴露内层 Fn，以便入口追溯 `Fn::memory`；不支持该协议的
      包装器/管道入口会被状态协议拒绝。
+   - 内部第三状态字 `X` 不改变上述窗口函数协议；它不出现在任何 `value` /
+     `memory_value` 签名里。双字 `LDIW` 的第二个字通过 ACK bit 15 的内部
+     payload 标记向 Fn 请求（`isa::ack_payload`）；只有发出 `LDIW` 的 Fn 需要在
+     `value` 里识别该标记并返回第二个字，既有 Fn 不受影响。
    - 以下位置**无法**用 concept 表达，必须在声明处写注释说明，不得当成漏约束：
      `meta_core64::communicate` 的 `Obj` 在本层只透传给 Fn、从不检查（core64 不依赖
      `meta_objects`），真实对象由 `meta_loop64` / `meta_states_looper` 绑定时约束；

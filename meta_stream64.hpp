@@ -93,6 +93,31 @@ constexpr u64 mem_sel(u64 word, u8 segment, bool more = false) noexcept {
   return uw::with_mail(word, isa::mem_sel_ext(segment, more));
 }
 
+// LDIW is a two-word instruction. The Fn returns ldiw_prefix first; on the
+// following payload-request call (ACK payload marker) it returns ldiw_payload.
+constexpr u64 ldiw_prefix(u64 word, u16 imm, bool more = false) noexcept {
+  using namespace meta_core64;
+  const u16 mail = static_cast<u16>(
+      isa::ext(isa::x_ldiw, more) |
+      static_cast<u16>(static_cast<u16>(imm & 0x7F) << 8));
+  return uw::with_mail(word, mail);
+}
+constexpr u64 ldiw_payload(u64 word, u8 reg, u16 imm) noexcept {
+  using namespace meta_core64;
+  const u16 payload = static_cast<u16>(
+      isa::ldiw_payload_imm_high(static_cast<u16>(imm >> 7)) |
+      static_cast<u16>(static_cast<u16>(reg & 0x3) << 9));
+  return uw::with_mail(word, payload);
+}
+constexpr u64 movsb(u64 word, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::ext(isa::x_movsb, more));
+}
+constexpr u64 movsb_batch(u64 word, bool more = false) noexcept {
+  using namespace meta_core64;
+  return uw::with_mail(word, isa::ext(isa::x_movsb_batch, more));
+}
+
 // Build a GATES instruction, keeping the 48 user bits. A direction bit already
 // present on the word is carried along (it is set-only in the ISA).
 constexpr u64 gates(u64 word, u8 g) noexcept {
@@ -572,12 +597,17 @@ struct stream_cond_value_base<Fn, Advance, false> {
 
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj>
   static constexpr u64 value = [] {
+    if constexpr (meta_core64::isa::ack_payload(meta_core64::uw::mail_v(U))) {
+      return meta_core64::window_value_call<Fn, false, 0>
+          ::template value<Window, L, U, Obj>;
+    } else {
     constexpr u8 mask = details::lifecycle_stop_mask<Window, Obj>(L, U);
     if constexpr ((mask & meta_core64::gates::cont) != 0)
       return details::stop_word(L, U, mask);
     else
       return details::stream_value_word<Window, L, U, Obj,
                                         request<Window, L, U, Obj>>();
+    }
   }();
 };
 
@@ -592,12 +622,17 @@ struct stream_cond_value_base<Fn, Advance, true> {
   template <u8 Window, u64 L, u64 U, meta_objects::meta_object_t Obj,
             u64 Memory>
   static constexpr u64 value = [] {
+    if constexpr (meta_core64::isa::ack_payload(meta_core64::uw::mail_v(U))) {
+      return meta_core64::window_value_call<Fn, true, Memory>
+          ::template value<Window, L, U, Obj>;
+    } else {
     constexpr u8 mask = details::lifecycle_stop_mask<Window, Obj>(L, U);
     if constexpr ((mask & meta_core64::gates::cont) != 0)
       return details::stop_word(L, U, mask);
     else
       return details::stream_value_word<
           Window, L, U, Obj, request<Window, L, U, Obj, Memory>>();
+    }
   }();
 };
 

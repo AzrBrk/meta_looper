@@ -46,6 +46,7 @@ namespace lw = meta_core64::lw;
 namespace gates = meta_core64::gates;
 namespace isa = meta_core64::isa;
 namespace uw = meta_core64::uw;
+namespace xw = meta_core64::xw;
 
 // ===== window extended memory =====
 // A bank of u64 segments plus the currently selected segment. A window Fn's
@@ -193,11 +194,12 @@ struct window_binding {
 
 template <u64 Lv, u64 Uv, meta_objects::meta_object_t Rec,
           meta_objects::meta_object_t Gen, class Fn,
-          auto Memory = window_memory_state<0>{}>
+          auto Memory = window_memory_state<0>{}, u64 Xv = 0>
   requires window_fn_for_memory_t<Fn, Memory>
 struct state : window_memory_bank_holder<Memory> {
   static constexpr u64 L = Lv;
   static constexpr u64 U = Uv;
+  static constexpr u64 X = Xv;
   using rec = Rec;
   using gen = Gen;
   using source = Gen;
@@ -212,11 +214,12 @@ struct state : window_memory_bank_holder<Memory> {
 };
 
 template <u64 Lv, u64 Uv, meta_objects::meta_object_t Rec, class Fn,
-          auto Memory = window_memory_state<0>{}>
+          auto Memory = window_memory_state<0>{}, u64 Xv = 0>
   requires window_fn_for_memory_t<Fn, Memory>
 struct single_state : window_memory_bank_holder<Memory> {
   static constexpr u64 L = Lv;
   static constexpr u64 U = Uv;
+  static constexpr u64 X = Xv;
   using rec = Rec;
   using source = Rec;
   using fn = Fn;
@@ -232,26 +235,26 @@ struct single_state : window_memory_bank_holder<Memory> {
 // Bind the slot layout only at entry or on POP_GEN. Subsequent single steps
 // never carry a generator, even across a chunk boundary.
 template <u64 L, u64 U, meta_objects::meta_object_t Rec, class Fn,
-          auto Memory = window_memory_state<0>{}>
+          auto Memory = window_memory_state<0>{}, u64 X = 0>
   requires window_fn_for_memory_t<Fn, Memory>
 consteval auto single_entry() {
   constexpr u64 base = lw::with_flag(L, lw::pop_gen, false);
   if constexpr (requires { Fn::template single_looper<base, Rec>; })
     return single_state<Fn::template single_looper<base, Rec>, U, Rec, Fn,
-                        Memory>{};
+                        Memory, X>{};
   else
-    return single_state<base, U, Rec, Fn, Memory>{};
+    return single_state<base, U, Rec, Fn, Memory, X>{};
 }
 
 template <u64 L, u64 U, meta_objects::meta_object_t Rec,
           meta_objects::meta_object_t Gen, class Fn,
-          auto Memory = window_memory_state<0>{}>
+          auto Memory = window_memory_state<0>{}, u64 X = 0>
   requires window_fn_for_memory_t<Fn, Memory>
 using entry_state = decltype([] {
   if constexpr (meta_objects::meta_empty_object_t<Gen>)
-    return single_entry<L, U, Rec, Fn, Memory>();
+    return single_entry<L, U, Rec, Fn, Memory, X>();
   else
-    return state<L, U, Rec, Gen, Fn, Memory>{};
+    return state<L, U, Rec, Gen, Fn, Memory, X>{};
 }());
 
 // Value-plane condition carrier: a seed user word plus a window Fn. It is
@@ -429,16 +432,34 @@ constexpr u64 finish_round(u64 looper, u8 final_g) noexcept {
 // Only EXT instantiates this path. The register is a type, not a value or a
 // sentinel: void is a valid operand. All control bits live in L. Window memory
 // travels beside the request/register; it is data state, not a control bit.
-template <u64 L, u64 U, class T, auto Memory>
+template <u64 L, u64 U, class T, auto Memory, u64 X = 0>
 struct ext_result {
   static constexpr u64 control = L & ~(lw::ext_mask | lw::fuel_mask);
   static constexpr u64 request = U;
   using type = T;
   static constexpr auto memory = Memory;
+  static constexpr u64 x = X;
 };
 
+template <class Memory>
+consteval Memory movsb_copy_bytes(Memory memory, unsigned src, unsigned dst,
+                                  unsigned count, bool backward) {
+  for (unsigned i = 0; i < count; ++i) {
+    const unsigned si = backward ? src - i : src + i;
+    const unsigned di = backward ? dst - i : dst + i;
+    const unsigned ss = si / 8;
+    const unsigned so = (si % 8) * 8;
+    const unsigned ds = di / 8;
+    const unsigned doff = (di % 8) * 8;
+    const u64 byte = (memory.bank.segments[ss] >> so) & 0xFF;
+    memory.bank.segments[ds] =
+        (memory.bank.segments[ds] & ~(u64{0xFF} << doff)) | (byte << doff);
+  }
+  return memory;
+}
+
 template <u64 L, u64 U, meta_objects::meta_object_t Obj, class Fn, class T,
-          auto Memory>
+          auto Memory, u64 X = 0>
   requires window_fn_for_memory_t<Fn, Memory>
 consteval auto execute_ext() {
   constexpr u16 mail = uw::mail_v(U);
@@ -448,9 +469,66 @@ consteval auto execute_ext() {
   constexpr bool has_memory = window_memory_size_v<memory_type> > 0;
   constexpr bool mem_inst = isa::is_ext_mem(mail);
   constexpr bool sel_inst = isa::is_mem_sel(mail);
+  constexpr bool mb_inst = isa::is_movsb(mail);
+  constexpr bool mb_step = op == isa::x_movsb;
+  constexpr unsigned mb_count = xw::movsb_count(X);
+  constexpr bool mb_backward = xw::movsb_direction(X);
+  constexpr u8 mb_src = xw::byte_v(X, xw::src_byte);
+  constexpr u8 mb_dst = xw::byte_v(X, xw::dst_byte);
+  constexpr unsigned mb_capacity =
+      static_cast<unsigned>(memory_type::segment_count) * 8u;
   static_assert(isa::valid(mail), "invalid EXT instruction");
+  if constexpr (isa::is_ldiw(mail)) {
+    static_assert(lw::fuel_v(L) > 0, "LDIW payload exhausted window fuel");
+    if constexpr (lw::fuel_v(L) > 0) {
+      constexpr u64 next_l = lw::with_fuel(L, lw::fuel_v(L) - 1);
+      using binding = window_binding<Fn, Memory>;
+      constexpr u16 payload_ack_mail = isa::ack(
+          0, isa::reason_ok, lw::t0_v(next_l) != 0,
+          lw::t1_v(next_l) != 0, true);
+      constexpr u64 payload_ack = uw::with_mail(U, payload_ack_mail);
+      constexpr u64 reply = meta_core64::window_value_call<
+          Fn, binding::has_memory, binding::memory_value>
+          ::template value<window, next_l, payload_ack, Obj>;
+      constexpr u16 payload = uw::mail_v(reply);
+      static_assert(isa::ldiw_payload_valid(payload),
+                    "LDIW payload reserved bits must be zero");
+      constexpr u8 reg_index = isa::ldiw_payload_reg(payload);
+      constexpr u16 imm = static_cast<u16>(
+          (isa::ldiw_payload_imm_high(payload) << 7) |
+          isa::ldiw_imm_low(mail));
+      constexpr u64 next_x = xw::with_word(X, reg_index, imm);
+      if constexpr (!isa::more(mail)) {
+        return ext_result<L, uw::with_mail(reply, mail), T, Memory,
+                          next_x>{};
+      } else {
+        static_assert(lw::fuel_v(L) > 1, "LDIW MORE exhausted window fuel");
+        if constexpr (lw::fuel_v(L) > 1) {
+          constexpr u64 after = lw::with_fuel(L, lw::fuel_v(L) - 2);
+          constexpr u64 ack = uw::with_mail(reply, isa::ack(
+              0, isa::reason_ok, lw::t0_v(after) != 0,
+              lw::t1_v(after) != 0));
+          constexpr u64 next_reply = meta_core64::window_value_call<
+              Fn, binding::has_memory, binding::memory_value>
+              ::template value<window, after, ack, Obj>;
+          constexpr u16 last = uw::mail_v(next_reply);
+          if constexpr (isa::is_ext(last)) {
+            return execute_ext<after, next_reply, Obj, Fn, T, Memory,
+                               next_x>();
+          } else {
+            static_assert(isa::valid(last), "invalid instruction after LDIW");
+            if constexpr (isa::is_ack(last))
+              return ext_result<after, uw::with_mail(next_reply, mail), T,
+                                Memory, next_x>{};
+            else
+              return ext_result<after, next_reply, T, Memory, next_x>{};
+          }
+        }
+      }
+    }
+  } else {
   using reg = typename decltype([] {
-    if constexpr (mem_inst || sel_inst)
+    if constexpr (mem_inst || sel_inst || mb_inst)
       return std::type_identity<T>{};
     else if constexpr (op == isa::x_uplcmpt)
       return std::type_identity<typename Fn::template operand<window, L, U, Obj>>{};
@@ -460,7 +538,34 @@ consteval auto execute_ext() {
       return std::type_identity<T>{};
   }())::type;
   constexpr auto next_memory = [] {
-    if constexpr (mem_inst || sel_inst) {
+    if constexpr (mb_inst) {
+      static_assert(has_memory, "MOVSB requires window memory");
+      if constexpr (has_memory) {
+        static_assert(mb_count <= mb_capacity,
+                      "MOVSB count exceeds window memory capacity");
+        static_assert(mb_src < mb_capacity && mb_dst < mb_capacity,
+                      "MOVSB address out of range");
+        if constexpr (mb_step) {
+          static_assert(mb_count > 0, "MOVSB requires non-zero count");
+          return movsb_copy_bytes(Memory, mb_src, mb_dst, 1, mb_backward);
+        } else if constexpr (mb_count == 0) {
+          return Memory;
+        } else if constexpr (mb_backward) {
+          static_assert(mb_src + 1 >= mb_count && mb_dst + 1 >= mb_count,
+                        "MOVSB backward range out of range");
+          return movsb_copy_bytes(Memory, mb_src, mb_dst, mb_count,
+                                  mb_backward);
+        } else {
+          static_assert(mb_src + mb_count <= mb_capacity &&
+                            mb_dst + mb_count <= mb_capacity,
+                        "MOVSB forward range out of range");
+          return movsb_copy_bytes(Memory, mb_src, mb_dst, mb_count,
+                                  mb_backward);
+        }
+      } else {
+        return Memory;
+      }
+    } else if constexpr (mem_inst || sel_inst) {
       static_assert(has_memory, "EXT.MEM requires window memory");
       if constexpr (has_memory) {
         constexpr u8 segment = isa::mem_segment(mail);
@@ -512,7 +617,7 @@ consteval auto execute_ext() {
     }
   }();
   constexpr u64 updated = [] {
-    if constexpr (mem_inst || sel_inst) {
+    if constexpr (mem_inst || sel_inst || mb_inst) {
       // EXT.MEM preserves the type register and its flags.
       return L;
     } else if constexpr (op == isa::x_pop_gen) {
@@ -530,9 +635,35 @@ consteval auto execute_ext() {
       return L;
     }
   }();
+  constexpr u64 next_x = [] {
+    if constexpr (mb_inst) {
+      if constexpr (mb_step) {
+        const u8 new_src = static_cast<u8>(
+            mb_src + (mb_backward ? u8{255} : u8{1}));
+        const u8 new_dst = static_cast<u8>(
+            mb_dst + (mb_backward ? u8{255} : u8{1}));
+        const u64 with_src = xw::with_byte(X, xw::src_byte, new_src);
+        const u64 with_dst = xw::with_byte(with_src, xw::dst_byte, new_dst);
+        return xw::with_movsb_count(with_dst, mb_count - 1);
+      } else if constexpr (mb_count == 0) {
+        return X;
+      } else {
+        const unsigned delta = mb_backward ? 256u - mb_count : mb_count;
+        const u8 new_src = static_cast<u8>(
+            (static_cast<unsigned>(mb_src) + delta) & 0xFFu);
+        const u8 new_dst = static_cast<u8>(
+            (static_cast<unsigned>(mb_dst) + delta) & 0xFFu);
+        const u64 with_src = xw::with_byte(X, xw::src_byte, new_src);
+        const u64 with_dst = xw::with_byte(with_src, xw::dst_byte, new_dst);
+        return xw::with_movsb_count(with_dst, 0);
+      }
+    } else {
+      return X;
+    }
+  }();
   if constexpr (!isa::more(mail) || lw::fuel_v(L) == 0) {
     static_assert(!isa::more(mail), "EXT MORE exhausted window fuel");
-    return ext_result<updated, U, reg, next_memory>{};
+    return ext_result<updated, U, reg, next_memory, next_x>{};
   } else {
     constexpr u64 next = lw::with_fuel(updated, lw::fuel_v(L) - 1);
     constexpr u64 ack = uw::with_mail(U, isa::ack(
@@ -543,15 +674,16 @@ consteval auto execute_ext() {
         ::template value<window, next, ack, Obj>;
     constexpr u16 last = uw::mail_v(reply);
     if constexpr (isa::is_ext(last)) {
-      return execute_ext<next, reply, Obj, Fn, reg, next_memory>();
+      return execute_ext<next, reply, Obj, Fn, reg, next_memory, next_x>();
     } else {
       static_assert(isa::valid(last), "invalid instruction after EXT");
       if constexpr (isa::is_ack(last))
         return ext_result<next, uw::with_mail(reply, mail), reg,
-                          next_memory>{};
+                          next_memory, next_x>{};
       else
-        return ext_result<next, reply, reg, next_memory>{};
+        return ext_result<next, reply, reg, next_memory, next_x>{};
     }
+  }
   }
 }
 
@@ -580,7 +712,8 @@ consteval u64 constrain_gates(u64 applied) {
 // freshly staged delay); `word` is the settled one the next window inherits.
 template <bool Enter, bool Negotiate, u8 Window, u16 Seed, u64 Looper,
           u64 PrevRequest, meta_objects::meta_object_t Obj, class Fn,
-          class T = void, auto Memory = window_memory_state<0>{}>
+          class T = void, auto Memory = window_memory_state<0>{},
+          u64 X = 0>
   requires window_fn_for_memory_t<Fn, Memory>
 struct window_exchange {
   using reg = T;
@@ -589,13 +722,15 @@ struct window_exchange {
   static constexpr u64 looper  = Looper;
   static constexpr bool staged = false;
   static constexpr auto memory = Memory;
+  static constexpr u64 x = X;
 };
 
 template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
-          meta_objects::meta_object_t Obj, class Fn, class T, auto Memory>
+          meta_objects::meta_object_t Obj, class Fn, class T, auto Memory,
+          u64 X>
   requires window_fn_for_memory_t<Fn, Memory>
 struct window_exchange<true, true, Window, Seed, Looper, PrevRequest, Obj, Fn,
-                       T, Memory> {
+                       T, Memory, X> {
   using reg = T;
   using binding = window_binding<Fn, Memory>;
   static constexpr u64 seed_word = uw::with_mail(PrevRequest, Seed);
@@ -614,21 +749,23 @@ struct window_exchange<true, true, Window, Seed, Looper, PrevRequest, Obj, Fn,
   static constexpr u64 looper = constrain_gates<Fn, Obj, Seed, Looper, word>(applied);
   static constexpr bool staged = true;
   static constexpr auto memory = Memory;
+  static constexpr u64 x = X;
 };
 
 template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
-          meta_objects::meta_object_t Obj, class Fn, class T, auto Memory>
+          meta_objects::meta_object_t Obj, class Fn, class T, auto Memory,
+          u64 X>
   requires window_fn_for_memory_t<Fn, Memory> &&
       (isa::is_ext(uw::mail_v(meta_core64::communicate<
           Looper, uw::with_mail(PrevRequest, Seed), Obj,
           typename window_binding<Fn, Memory>::adapter>())))
 struct window_exchange<true, true, Window, Seed, Looper, PrevRequest, Obj, Fn,
-                       T, Memory> {
+                       T, Memory, X> {
   using binding = window_binding<Fn, Memory>;
   static constexpr u64 initial = meta_core64::communicate<
       Looper, uw::with_mail(PrevRequest, Seed), Obj, typename binding::adapter>();
   static constexpr u64 start = settle(Looper, Seed) | lw::ext_mask | lw::fuel_mask;
-  using execution = decltype(execute_ext<start, initial, Obj, Fn, T, Memory>());
+  using execution = decltype(execute_ext<start, initial, Obj, Fn, T, Memory, X>());
   using reg = typename execution::type;
   static constexpr u64 request = execution::request;
   static constexpr u16 settled = settled_mail(uw::mail_v(request), Window, Seed);
@@ -638,19 +775,22 @@ struct window_exchange<true, true, Window, Seed, Looper, PrevRequest, Obj, Fn,
   static constexpr u64 looper = constrain_gates<Fn, Obj, Seed, Looper, word>(applied);
   static constexpr bool staged = true;
   static constexpr auto memory = execution::memory;
+  static constexpr u64 x = execution::x;
 };
 
 template <u8 Window, u16 Seed, u64 Looper, u64 PrevRequest,
-          meta_objects::meta_object_t Obj, class Fn, class T, auto Memory>
+          meta_objects::meta_object_t Obj, class Fn, class T, auto Memory,
+          u64 X>
   requires window_fn_for_memory_t<Fn, Memory>
 struct window_exchange<true, false, Window, Seed, Looper, PrevRequest, Obj, Fn,
-                       T, Memory> {
+                       T, Memory, X> {
   using reg = T;
   static constexpr u64 request = uw::with_mail(PrevRequest, Seed);
   static constexpr u64 word    = request;
   static constexpr u64 looper  = settle(Looper, settled_mail(Seed, Window));
   static constexpr bool staged = false;
   static constexpr auto memory = Memory;
+  static constexpr u64 x = X;
 };
 
 template <class S>
@@ -674,7 +814,7 @@ struct step {
   using w0 = window_exchange<!position_halt,
                              delay_negotiates(delay0, has_delay0, 0),
                              0, seed0, L0, U0, typename S::gen, cond, void,
-                             S::memory>;
+                             S::memory, S::X>;
   static constexpr u64 R0 = w0::word;
   static constexpr u64 L0a = w0::looper;
   static constexpr u8 g0 = lw::gates_v(L0a);
@@ -707,7 +847,7 @@ struct step {
   static constexpr u64 U1 = uw::with_mail(R0, seed1);
   using w1 = window_exchange<!fin0, delay_negotiates(delay1, has_delay1, 1), 1,
                              seed1, L1, U1, gen1, cond, typename w0::reg,
-                             w0::memory>;
+                             w0::memory, w0::x>;
   static constexpr u64 R1 = w1::word;
   static constexpr u64 L1a = w1::looper;
   static constexpr u8 g1_raw = lw::gates_v(L1a);
@@ -734,7 +874,7 @@ struct step {
   using w2 = window_exchange<!fin0 && !fin1,
                              delay_negotiates(delay2, has_delay2, 2), 2,
                              seed2, L2, U2, typename S::rec, cond,
-                             typename w1::reg, w1::memory>;
+                             typename w1::reg, w1::memory, w1::x>;
   static constexpr u64 R2 = w2::word;
   static constexpr u64 L2a =
       lw::with_gates(w2::looper,
@@ -762,7 +902,7 @@ struct step {
   using w3 = window_exchange<!fin0 && !fin1 && !fin2,
                              delay_negotiates(delay3, has_delay3, 3), 3,
                              seed3, L3, U3, rec1, cond, typename w2::reg,
-                             w2::memory>;
+                             w2::memory, w2::x>;
   static constexpr u64 R3 = w3::word;
   static constexpr u64 L3a = w3::looper;
   static constexpr bool halt2 = !enter3 || (g2 & gates::cont) == 0;
@@ -817,19 +957,19 @@ struct step {
 
   using next = decltype([] {
     if constexpr (lw::flag_v(L4, lw::pop_gen))
-      return single_entry<L4, U4, rec1, Fn, w3::memory>();
+      return single_entry<L4, U4, rec1, Fn, w3::memory, w3::x>();
     else
-      return state<L4, U4, rec1, gen1, Fn, w3::memory>{};
+      return state<L4, U4, rec1, gen1, Fn, w3::memory, w3::x>{};
   }());
   static constexpr bool forward_direction =
       lw::flag_v(next::L, lw::forward_direction);
 };
 
 template <u64 L, u64 U, meta_objects::meta_object_t Rec, class Fn,
-          auto Memory>
+          auto Memory, u64 X>
   requires window_fn_for_memory_t<Fn, Memory>
-struct step<single_state<L, U, Rec, Fn, Memory>> {
-  using S = single_state<L, U, Rec, Fn, Memory>;
+struct step<single_state<L, U, Rec, Fn, Memory, X>> {
+  using S = single_state<L, U, Rec, Fn, Memory, X>;
   static constexpr bool enter2 = lw::pos_v(L) != lw::pos_max;
   static constexpr u16 delay2 = round_delay<S>;
   static constexpr bool has_delay2 = isa::is_delay(delay2);
@@ -837,7 +977,7 @@ struct step<single_state<L, U, Rec, Fn, Memory>> {
   static constexpr u64 L2 = begin_window(round_entry_looper<S>, 2);
   using w2 = window_exchange<enter2, delay_negotiates(delay2, has_delay2, 2),
                              2, seed2, L2, round_entry_word<S>, Rec, Fn, void,
-                             Memory>;
+                             Memory, X>;
   static constexpr u64 L2a = w2::looper;
   static constexpr u8 g2 = enter2 ? lw::gates_v(L2a) : u8{0};
   using rec1 = typename gen_action<(g2 & gates::init) != 0,
@@ -852,7 +992,7 @@ struct step<single_state<L, U, Rec, Fn, Memory>> {
   static constexpr u64 L3 = begin_window(L2a, 3);
   using w3 = window_exchange<enter3, delay_negotiates(delay3, has_delay3, 3),
                              3, seed3, L3, w2::word, rec1, Fn, typename w2::reg,
-                             w2::memory>;
+                             w2::memory, w2::x>;
   static constexpr u64 R3 = w3::word;
   static constexpr bool halt2 = !enter3 || (g2 & gates::cont) == 0;
   static constexpr u8 final_g = enter3
@@ -877,15 +1017,15 @@ struct step<single_state<L, U, Rec, Fn, Memory>> {
       finish_round(enter3 ? w3::looper : L2a, final_g), lw::pop_gen, false);
   static constexpr u64 U4 = cont ? stage_next_round(
       stage_next_round(R3, w2::request, w2::staged), w3::request, w3::staged) : R3;
-  using next = single_state<L4, U4, rec1, Fn, w3::memory>;
+  using next = single_state<L4, U4, rec1, Fn, w3::memory, w3::x>;
   static constexpr bool forward_direction = lw::flag_v(L4, lw::forward_direction);
 };
 
 template <u64 L, u64 U, meta_objects::meta_object_t Rec, class Fn,
-          auto Memory>
+          auto Memory, u64 X>
   requires window_fn_for_memory_t<Fn, Memory>
-struct step<state<L, U, Rec, meta_objects::meta_empty_o, Fn, Memory>>
-    : step<decltype(single_entry<L, U, Rec, Fn, Memory>())> {};
+struct step<state<L, U, Rec, meta_objects::meta_empty_o, Fn, Memory, X>>
+    : step<decltype(single_entry<L, U, Rec, Fn, Memory, X>())> {};
 
 // With identical default gates and no timers, the four settlements reduce to
 // one advance, one receive, and the same round tail.
